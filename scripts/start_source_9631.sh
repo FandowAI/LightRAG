@@ -13,6 +13,9 @@ if [[ -s "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
 fi
 
 set -a
+# The standalone batch manager reads LIGHTRAG_API_KEY directly from its
+# process environment before the normal server config loader runs.
+source "$ROOT/.env"
 source "$ENV_FILE"
 set +a
 mkdir -p "$(dirname "$PID_FILE")" "$(dirname "$LOG_FILE")"
