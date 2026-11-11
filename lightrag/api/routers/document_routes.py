@@ -2687,9 +2687,9 @@ def _resolve_text_chunking(
 ) -> tuple[str, dict]:
     """Freeze a ``chunking`` request into ``(process_options, chunk_options)``.
 
-    When ``chunking`` is ``None`` this reproduces today's behavior exactly:
-    fixed-token strategy with the snapshot built from
-    ``rag.addon_params['chunker']``.
+    Managed batches inherit their compiled default when ``chunking`` is absent.
+    Other callers retain fixed-token defaults. Explicit per-request strategies
+    always take precedence and are frozen into the accepted document snapshot.
 
     Otherwise the validated, strategy-specific params are merged into the
     selected strategy's sub-dict. ``chunk_token_size`` rides along inside
@@ -2708,6 +2708,9 @@ def _resolve_text_chunking(
             this synchronously so the failure surfaces as HTTP 422 before any
             background work is scheduled.
     """
+    if chunking is None and os.getenv("LIGHTRAG_MANAGED_BATCH_ID"):
+        strategy = os.getenv("LIGHTRAG_BATCH_CHUNKING_STRATEGY", "paragraph_semantic")
+        chunking = TextChunkingConfig(strategy=strategy)
     if chunking is None:
         # No request-driven config: reproduce today's behavior verbatim,
         # including not introducing new validation on the default path.

@@ -1,0 +1,113 @@
+version: 1
+config_root: /root/MasterRAG/runtime/source-batch-control/9631/config
+runtime_root: /root/MasterRAG/runtime/source-batch-control/9631/runtime
+ui_directory: /root/MasterRAG/LightRAG/lightrag/api/webui
+recipe_file: /root/MasterRAG/runtime/source-batch-control/9631/recipe.yaml
+rag:
+  parse_engine: native
+  chunking_strategy: paragraph_semantic
+  chunk_size: 2000
+  chunk_overlap_size: 100
+  max_parallel_insert: 20
+  max_parallel_parse_native: 5
+  embedding_profile: embedding-v1
+  model_profiles:
+    primary: chat-v1
+  role_profiles:
+    extract: primary
+    keyword: primary
+    query: primary
+  role_concurrency:
+    query: 8
+    extract: 100
+    keyword: 8
+retrieval:
+  ordinary:
+    mode: mix
+    top_k: 40
+    chunk_top_k: 20
+    max_entity_tokens: 6000
+    max_relation_tokens: 8000
+    max_total_tokens: 30000
+  batch:
+    graph_depth: 2
+    rag_top_k: 10
+    near_dedup: true
+    near_threshold: 0.995
+bridge:
+  environment_id: workflow-v1
+  credential_id: workflow-keys
+  input_ids:
+  - documents
+  - query-results
+  records_path: []
+  max_input_bytes: 67108864
+  max_records: 10000
+  max_active_jobs: 1
+  timeout_seconds: null
+runtime:
+  project_directory: /root/MasterRAG/LightRAG
+  python: /root/MasterRAG/LightRAG/.venv/bin/python
+  storage_mode: local
+  storage_credentials_file: /root/MasterRAG/LightRAG/.env
+  max_processes: 8
+  startup_timeout: 120
+  stop_timeout: 30
+  heartbeat_seconds: 1
+  health_timeout: 10
+environments:
+  workflow-v1:
+    project_directory: /root/MasterRAG/data-work-flow
+    python: /root/MasterRAG/data-work-flow/.venv-qa/bin/python
+    code_revision: bbafde58194cc989d4b0420ebfbf6fe112cb60d4
+    dependency_revision: a6928605ebdb19b46326416cdb02ad865af08456553e780ac8f8ab46894d9f9b
+credentials:
+  system-model-keys: /root/MasterRAG/LightRAG/.env
+  workflow-keys: /root/MasterRAG/config/qa.credentials.env
+inputs:
+  documents:
+  - /root/MasterRAG/test-services/lightrag-9631/documents
+  query-results:
+  - /root/MasterRAG/test-services/lightrag-9631/query-results
+profiles:
+  chat-v1:
+    binding: openai
+    model_name: qwen3.8-flash
+    api_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    max_async: 15
+    timeout: 180
+    credential_id: system-model-keys
+    key_name_of_api_key: LLM_BINDING_API_KEY
+  embedding-v1:
+    binding: openai
+    model_name: Qwen3-VL-Embedding-8B
+    api_url: http://127.0.0.1:9622/v1
+    max_async: 20
+    timeout: 180
+    credential_id: system-model-keys
+    key_name_of_api_key: EMBEDDING_BINDING_API_KEY
+    dimensions: 4096
+    batch_size: 32
+    max_tokens: 8192
+  embedding-small-v1:
+    binding: openai
+    model_name: Qwen3-Embedding-0.6B
+    api_url: http://127.0.0.1:9623/v1
+    max_async: 20
+    timeout: 180
+    credential_id: system-model-keys
+    key_name_of_api_key: EMBEDDING_BINDING_API_KEY
+    dimensions: 1024
+    batch_size: 3
+    max_tokens: 8192
+grants:
+- actor: api-key
+  actions:
+  - '*'
+  resources:
+  - '*'
+- actor: user-8c6976e5b5410415bde908bd4dee15df
+  actions:
+  - '*'
+  resources:
+  - '*'
