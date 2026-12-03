@@ -592,6 +592,37 @@ class ReprocessResponse(BaseModel):
     )
 
 
+class ReprocessFailedRequest(BaseModel):
+    """Optional scope for a manual retry of failed documents.
+
+    When ``doc_ids`` is omitted, the endpoint keeps its existing behavior and
+    retries every eligible failed document. When supplied, only IDs currently
+    in FAILED status are considered; other selected IDs are ignored.
+    """
+
+    doc_ids: Optional[List[str]] = Field(
+        default=None,
+        description=(
+            "Document IDs to retry. Omit to retry all failed documents; when "
+            "provided, only selected FAILED documents are retried."
+        ),
+    )
+
+    @field_validator("doc_ids", mode="after")
+    @classmethod
+    def validate_doc_ids(cls, doc_ids: Optional[List[str]]) -> Optional[List[str]]:
+        if doc_ids is None:
+            return None
+        if not doc_ids:
+            raise ValueError("Document IDs list cannot be empty")
+        validated_ids = [doc_id.strip() for doc_id in doc_ids]
+        if any(not doc_id for doc_id in validated_ids):
+            raise ValueError("Document ID cannot be empty")
+        if len(validated_ids) != len(set(validated_ids)):
+            raise ValueError("Document IDs must be unique")
+        return validated_ids
+
+
 class CancelPipelineResponse(BaseModel):
     """Response model for pipeline cancellation operation
 
@@ -6981,10 +7012,14 @@ def create_document_routes(
     )
     async def reprocess_failed_documents(
         managed_tasks: set = Depends(get_managed_background_tasks),
+        request: Optional[ReprocessFailedRequest] = None,
     ):
         """
         Reprocess existing failed, pending, or interrupted document records
-        without scanning the input directory for new files.
+        without scanning the input directory for new files. If ``request``
+        contains ``doc_ids``, only selected documents currently in FAILED
+        status are retried; the pending/interrupted recovery behavior remains
+        available when the request body is omitted.
 
         Pure storage-driven recovery: this endpoint publishes a sticky manual
         retry request into the workspace ingress and drives the processing
@@ -7081,6 +7116,11 @@ def create_document_routes(
                 ingress,
                 request_id,
                 state,
+                retry_doc_ids=(
+                    tuple(request.doc_ids)
+                    if request is not None and request.doc_ids is not None
+                    else None
+                ),
             )
 
         async def _work():
