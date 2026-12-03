@@ -266,9 +266,7 @@ def load_deployment(path: Path):
         source_prompt_roots=(recipe_file.parent / "prompts",),
         workspace_profile_file=profile_path,
     )
-    deployment = BatchDeployment(
-        control, policy, workspace_profile_file=profile_path
-    )
+    deployment = BatchDeployment(control, policy, workspace_profile_file=profile_path)
     from .provider_quota.core import configuration
 
     control.provider_limits = configuration(settings.provider_limits)

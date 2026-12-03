@@ -102,7 +102,11 @@ async def _select_related(title, seeds, candidates, complete):
         "examples": [row["quote"][:450] for row in seeds[:4]],
         "candidates": [
             {k: row[k] for k in ("id", "subject", "predicate")}
-            | {"quote": row["quote"][:450], "file": row["file_path"][:200], "scope": row.get("scope", "")[:140]}
+            | {
+                "quote": row["quote"][:450],
+                "file": row["file_path"][:200],
+                "scope": row.get("scope", "")[:140],
+            }
             for row in candidates
         ],
     }
@@ -133,7 +137,9 @@ class TopicHistoryService:
         self.store = store
         self.governance_model = GovernanceCompletion()
         self.wake = asyncio.Event()
-        writer_limit = self.governance_model.concurrency if self.governance_model.rewrite else 8
+        writer_limit = (
+            self.governance_model.concurrency if self.governance_model.rewrite else 8
+        )
         self.generation_concurrency = max(
             1, min(writer_limit, get_env_value("KNOWLEDGE_TOPIC_WORKERS", 2, int))
         )
@@ -216,8 +222,11 @@ class TopicHistoryService:
             return await self.candidates(key, term, topic=topic)
 
         report = await generate_topic_report(
-            topic["title"], members,
-            self.governance_model.complete if self.governance_model.rewrite else self.complete,
+            topic["title"],
+            members,
+            self.governance_model.complete
+            if self.governance_model.rewrite
+            else self.complete,
             search=search,
         )
         await write_ledger(self.store.finish_topic_generation, key, rev, token, report)
@@ -288,7 +297,9 @@ class TopicHistoryService:
             return await asyncio.to_thread(register)
         except Exception as exc:  # noqa: BLE001 - the restart sweep requeues unobserved jobs
             logger.warning(
-                "Issue indexing for chunk job %s deferred (%s)", job["id"], type(exc).__name__
+                "Issue indexing for chunk job %s deferred (%s)",
+                job["id"],
+                type(exc).__name__,
             )
             return 0
         finally:
@@ -334,9 +345,13 @@ class TopicHistoryService:
         nearby_ballot = any(BALLOT_MARKER.search(row["text"]) for row in adjacent)
         # Several contrary claims can originate in the very same chunk. They
         # have no outside neighbour and still deserve one semantic scope check.
-        local_pairs = await asyncio.to_thread(
-            self.store.local_case_pairs, [row["id"] for row in rows]
-        ) if len(rows) > 1 else []
+        local_pairs = (
+            await asyncio.to_thread(
+                self.store.local_case_pairs, [row["id"] for row in rows]
+            )
+            if len(rows) > 1
+            else []
+        )
         pair_claims = {cid for pair in local_pairs for cid in pair}
         if (
             not other
@@ -437,7 +452,9 @@ class TopicHistoryService:
     async def promote_issues(self, issue_ids, job=None):
         """Each issue has one durable source handoff, including all its members."""
         for issue_id in dict.fromkeys(issue_ids):
-            await write_ledger(self.issues.promote, issue_id, self.promote_min_docs, job)
+            await write_ledger(
+                self.issues.promote, issue_id, self.promote_min_docs, job
+            )
         self.wake.set()
 
     async def run_discovery(self):
@@ -516,19 +533,31 @@ class TopicHistoryService:
     async def _supplement_topic(self, topic, token):
         """Supplement this leased source snapshot, then let additions start a new edition."""
         tid, revision = topic["id"], topic["revision"]
-        if not await asyncio.to_thread(self.issues.topic_supplement_needed, tid, revision):
+        if not await asyncio.to_thread(
+            self.issues.topic_supplement_needed, tid, revision
+        ):
             return True
         candidates = await self.candidates(tid, topic=topic)
         existing = {m["id"] for m in topic["members"]}
         fresh = _diverse_claims([r for r in candidates if r["id"] not in existing], 36)
-        ids = await _select_related(topic["title"], topic["members"], fresh, self.complete) if fresh else []
-        return await write_ledger(self.issues.complete_supplement, tid, revision, token, ids)
+        ids = (
+            await _select_related(
+                topic["title"], topic["members"], fresh, self.complete
+            )
+            if fresh
+            else []
+        )
+        return await write_ledger(
+            self.issues.complete_supplement, tid, revision, token, ids
+        )
 
     async def run(self):
         while True:
             self.wake.clear()
             try:
-                job = await asyncio.to_thread(self.store.take_topic_generation, self.generation_concurrency)
+                job = await asyncio.to_thread(
+                    self.store.take_topic_generation, self.generation_concurrency
+                )
                 if job:
                     topic, token = job
                     key, rev = topic["id"], topic["revision"]

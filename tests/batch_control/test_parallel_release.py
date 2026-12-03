@@ -117,7 +117,7 @@ def test_parallel_workers_keep_results_and_configuration_application_independent
         parameters["scenario_instructions"] = label
         defaults = defaults.model_copy(update={"recipe": recipe})
         control.defaults = change(defaults, "rag", max_parallel_insert=2 + index)
-        batch = control.create("user", "Same display name", label)
+        batch = control.create("user", f"Batch {label}", label)
         document = control.read("user", batch["id"])[2]
         saved = control.save(
             "user",

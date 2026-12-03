@@ -21,7 +21,9 @@ from urllib.request import Request, urlopen
 DEFAULT_ENTITIES = ["商标续展", "宽展期", "总经办"]
 
 
-def post_json(base_url: str, path: str, payload: dict[str, Any], timeout: int) -> dict[str, Any]:
+def post_json(
+    base_url: str, path: str, payload: dict[str, Any], timeout: int
+) -> dict[str, Any]:
     request = Request(
         f"{base_url.rstrip('/')}{path}",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -57,9 +59,7 @@ def analyze_graph_response(
     relationships = data.get("relationships") or []
     chunks = data.get("chunks") or []
     names = {
-        entity.get("entity_name")
-        for entity in entities
-        if entity.get("entity_name")
+        entity.get("entity_name") for entity in entities if entity.get("entity_name")
     }
     root = metadata.get("root_entity") or requested_entity
 
@@ -68,7 +68,9 @@ def analyze_graph_response(
             f"request status is {response.get('status')!r}: {response.get('message', '')}"
         )
     if metadata.get("query_mode") != "graph":
-        failures.append(f"query_mode is {metadata.get('query_mode')!r}, expected 'graph'")
+        failures.append(
+            f"query_mode is {metadata.get('query_mode')!r}, expected 'graph'"
+        )
     if root not in names:
         failures.append(f"root entity {root!r} is missing from returned entities")
 
@@ -109,8 +111,7 @@ def analyze_graph_response(
     all_relations_were_intentionally_removed = (
         allow_relationless_after_dedup
         and candidate_relationships > 0
-        and len(deduplicated_relationships)
-        + len(skipped_disconnected_relationships)
+        and len(deduplicated_relationships) + len(skipped_disconnected_relationships)
         >= candidate_relationships
     )
     if (
@@ -134,9 +135,7 @@ def analyze_graph_response(
         "returned_relationships": len(relationships),
         "returned_chunks": len(chunks),
         "deduplicated_relationships": len(deduplicated_relationships),
-        "skipped_disconnected_relationships": len(
-            skipped_disconnected_relationships
-        ),
+        "skipped_disconnected_relationships": len(skipped_disconnected_relationships),
         "is_truncated": bool(metadata.get("is_truncated")),
     }
     return failures, warnings, counts
@@ -146,7 +145,9 @@ def parse_depths(value: str) -> list[int]:
     try:
         depths = [int(item.strip()) for item in value.split(",") if item.strip()]
     except ValueError as exc:
-        raise argparse.ArgumentTypeError("depths must be comma-separated integers") from exc
+        raise argparse.ArgumentTypeError(
+            "depths must be comma-separated integers"
+        ) from exc
     if not depths or any(depth < 0 or depth > 5 for depth in depths):
         raise argparse.ArgumentTypeError("every depth must be between 0 and 5")
     return depths
@@ -190,7 +191,9 @@ def main() -> int:
                 "max_total_tokens": 30000,
             }
             try:
-                response = post_json(args.base_url, "/query/data", payload, args.timeout)
+                response = post_json(
+                    args.base_url, "/query/data", payload, args.timeout
+                )
                 failures, warnings, counts = analyze_graph_response(
                     entity, depth, response
                 )
@@ -237,10 +240,10 @@ def main() -> int:
             args.base_url, "/query/data/batch", batch_payload, args.timeout
         )
         if batch_response.get("status") not in {"success", "partial_success"}:
-            batch_failures.append(
-                f"batch status is {batch_response.get('status')!r}"
-            )
-        result_entities = [item.get("entity") for item in batch_response.get("results", [])]
+            batch_failures.append(f"batch status is {batch_response.get('status')!r}")
+        result_entities = [
+            item.get("entity") for item in batch_response.get("results", [])
+        ]
         if result_entities != args.entities:
             batch_failures.append(
                 f"result order {result_entities!r} does not match input order"
@@ -297,7 +300,9 @@ def main() -> int:
         print(f"Full report: {args.output.resolve()}")
 
     print()
-    print(f"OVERALL: {'PASS' if failure_count == 0 else 'FAIL'} ({failure_count} issue(s))")
+    print(
+        f"OVERALL: {'PASS' if failure_count == 0 else 'FAIL'} ({failure_count} issue(s))"
+    )
     return 0 if failure_count == 0 else 1
 
 

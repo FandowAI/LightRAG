@@ -189,7 +189,9 @@ def extraction_prompts(chunk: dict) -> tuple[str, str]:
         PROMPTS["entity_extraction_json_system_prompt"].format(**context),
         PROMPTS["entity_extraction_json_user_prompt"].format(
             **context,
-            input_text=strip_internal_multimodal_markup_for_extraction(chunk["content"]),
+            input_text=strip_internal_multimodal_markup_for_extraction(
+                chunk["content"]
+            ),
             heading_context_block=heading_block,
         ),
     )
@@ -198,7 +200,9 @@ def extraction_prompts(chunk: dict) -> tuple[str, str]:
 async def extract_entities() -> None:
     from openai import AsyncOpenAI
 
-    runs = [load_json(OUT / "runs" / f"doc{i}_{s}.json") for i in (1, 2) for s in STRATEGIES]
+    runs = [
+        load_json(OUT / "runs" / f"doc{i}_{s}.json") for i in (1, 2) for s in STRATEGIES
+    ]
     jobs: dict[str, tuple[str, str]] = {}
     for run in runs:
         for chunk in run["chunks"]:
@@ -206,10 +210,14 @@ async def extract_entities() -> None:
             key = hashlib.sha256("\0".join(prompts).encode()).hexdigest()
             chunk["extraction_key"] = key
             jobs[key] = prompts
-    print(f"{sum(len(r['chunks']) for r in runs)} chunks, {len(jobs)} unique prompts", flush=True)
+    print(
+        f"{sum(len(r['chunks']) for r in runs)} chunks, {len(jobs)} unique prompts",
+        flush=True,
+    )
 
     cache = OUT / "responses"
     cache.mkdir(parents=True, exist_ok=True)
+
     def needs_extraction(key: str) -> bool:
         path = cache / f"{key}.json"
         if not path.exists():
@@ -240,8 +248,12 @@ async def extract_entities() -> None:
                             {"role": "user", "content": prompts[1]},
                         ],
                         response_format={"type": "json_object"},
-                        max_tokens=int(os.getenv("EXTRACT_OPENAI_LLM_MAX_TOKENS", "8192")),
-                        reasoning_effort=os.getenv("EXTRACT_OPENAI_LLM_REASONING_EFFORT", "low"),
+                        max_tokens=int(
+                            os.getenv("EXTRACT_OPENAI_LLM_MAX_TOKENS", "8192")
+                        ),
+                        reasoning_effort=os.getenv(
+                            "EXTRACT_OPENAI_LLM_REASONING_EFFORT", "low"
+                        ),
                     )
                     choice = response.choices[0]
                     raw = choice.message.content or ""
@@ -252,13 +264,18 @@ async def extract_entities() -> None:
                             "finish_reason": choice.finish_reason,
                             "parsed": parsed,
                             "raw": raw,
-                            "usage": response.usage.model_dump() if response.usage else None,
+                            "usage": response.usage.model_dump()
+                            if response.usage
+                            else None,
                         },
                     )
                     break
                 except Exception as exc:
                     if attempt == 2:
-                        save_json(cache / f"{key}.json", {"error": f"{type(exc).__name__}: {exc}"})
+                        save_json(
+                            cache / f"{key}.json",
+                            {"error": f"{type(exc).__name__}: {exc}"},
+                        )
                     else:
                         await asyncio.sleep(2**attempt)
             done += 1
@@ -270,22 +287,35 @@ async def extract_entities() -> None:
     finally:
         await client.close()
     for run in runs:
-        save_json(OUT / "runs" / f"doc{FILES.index(DATA / run['document']) + 1}_{run['strategy']}.json", run)
+        save_json(
+            OUT
+            / "runs"
+            / f"doc{FILES.index(DATA / run['document']) + 1}_{run['strategy']}.json",
+            run,
+        )
 
 
 def make_report() -> None:
-    runs = [load_json(OUT / "runs" / f"doc{i}_{s}.json") for i in (1, 2) for s in STRATEGIES]
+    runs = [
+        load_json(OUT / "runs" / f"doc{i}_{s}.json") for i in (1, 2) for s in STRATEGIES
+    ]
     rows = []
     entities_by_run = {}
     for run in runs:
         name = f"{'修复版' if '修复' in run['document'] else '原版'}-{run['strategy']}"
-        entity_rows = defaultdict(lambda: {"types": Counter(), "chunks": [], "descriptions": []})
+        entity_rows = defaultdict(
+            lambda: {"types": Counter(), "chunks": [], "descriptions": []}
+        )
         failures = []
         total_mentions = 0
         for index, chunk in enumerate(run["chunks"], 1):
             response = load_json(OUT / "responses" / f"{chunk['extraction_key']}.json")
             parsed = response.get("parsed") or {}
-            if response.get("error") or response.get("finish_reason") != "stop" or not parsed:
+            if (
+                response.get("error")
+                or response.get("finish_reason") != "stop"
+                or not parsed
+            ):
                 failures.append(index)
             for entity in parsed.get("entities", []):
                 if not isinstance(entity, dict):
@@ -312,17 +342,19 @@ def make_report() -> None:
         entities_by_run[name] = {r["name"] for r in records}
         save_json(OUT / "entities" / f"{name}.json", records)
         tokens = [c["tokens"] for c in run["chunks"]]
-        rows.append({
-            "name": name,
-            "chunks": len(tokens),
-            "min": min(tokens),
-            "median": round(statistics.median(tokens)),
-            "max": max(tokens),
-            "short_under_300": sum(t < 300 for t in tokens),
-            "entities": len(records),
-            "mentions": total_mentions,
-            "failed_chunks": failures,
-        })
+        rows.append(
+            {
+                "name": name,
+                "chunks": len(tokens),
+                "min": min(tokens),
+                "median": round(statistics.median(tokens)),
+                "max": max(tokens),
+                "short_under_300": sum(t < 300 for t in tokens),
+                "entities": len(records),
+                "mentions": total_mentions,
+                "failed_chunks": failures,
+            }
+        )
     save_json(OUT / "summary.json", rows)
     by_name = {row["name"]: row for row in rows}
     lines = [
@@ -348,16 +380,25 @@ def make_report() -> None:
         "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for strategy in STRATEGIES:
-        a, b = entities_by_run[f"原版-{strategy}"], entities_by_run[f"修复版-{strategy}"]
+        a, b = (
+            entities_by_run[f"原版-{strategy}"],
+            entities_by_run[f"修复版-{strategy}"],
+        )
         lines.append(
             f"| {strategy} | {by_name[f'原版-{strategy}']['chunks']} | "
             f"{by_name[f'修复版-{strategy}']['chunks']} | {len(a)} | {len(b)} | "
             f"{len(a & b)} | {len(a - b)} | {len(b - a)} |"
         )
-    p_original = next(r for r in runs if r["strategy"] == "P" and "修复" not in r["document"])
+    p_original = next(
+        r for r in runs if r["strategy"] == "P" and "修复" not in r["document"]
+    )
     p_fixed = next(r for r in runs if r["strategy"] == "P" and "修复" in r["document"])
-    p_original_parents = sum(bool(c.get("heading", {}).get("parent_headings")) for c in p_original["chunks"])
-    p_fixed_parents = sum(bool(c.get("heading", {}).get("parent_headings")) for c in p_fixed["chunks"])
+    p_original_parents = sum(
+        bool(c.get("heading", {}).get("parent_headings")) for c in p_original["chunks"]
+    )
+    p_fixed_parents = sum(
+        bool(c.get("heading", {}).get("parent_headings")) for c in p_fixed["chunks"]
+    )
     total_failures = sum(len(row["failed_chunks"]) for row in rows)
     lines += [
         "",
@@ -396,11 +437,26 @@ def make_report() -> None:
         "",
     ]
     (OUT / "comparison.md").write_text("\n".join(lines), encoding="utf-8")
-    chunk_lines = ["# 完整切块横向对照", "", "同一行块号只是各文档内部顺序，不保证内容语义对齐。", ""]
+    chunk_lines = [
+        "# 完整切块横向对照",
+        "",
+        "同一行块号只是各文档内部顺序，不保证内容语义对齐。",
+        "",
+    ]
     for strategy in STRATEGIES:
-        original = next(r for r in runs if r["strategy"] == strategy and "修复" not in r["document"])
-        fixed = next(r for r in runs if r["strategy"] == strategy and "修复" in r["document"])
-        chunk_lines.extend([f"## {strategy}", "", "<table><thead><tr><th>块号</th><th>原版</th><th>标题修复版</th></tr></thead><tbody>"])
+        original = next(
+            r for r in runs if r["strategy"] == strategy and "修复" not in r["document"]
+        )
+        fixed = next(
+            r for r in runs if r["strategy"] == strategy and "修复" in r["document"]
+        )
+        chunk_lines.extend(
+            [
+                f"## {strategy}",
+                "",
+                "<table><thead><tr><th>块号</th><th>原版</th><th>标题修复版</th></tr></thead><tbody>",
+            ]
+        )
         for i in range(max(len(original["chunks"]), len(fixed["chunks"]))):
             cells = []
             for run in (original, fixed):
@@ -409,22 +465,32 @@ def make_report() -> None:
                     continue
                 chunk = run["chunks"][i]
                 heading = format_heading_context(chunk)
-                title = f"<strong>{html.escape(heading)}</strong><br>" if heading else ""
+                title = (
+                    f"<strong>{html.escape(heading)}</strong><br>" if heading else ""
+                )
                 cells.append(
-                    f"<td>{title}{chunk['tokens']} token<pre style=\"white-space:pre-wrap\">"
+                    f'<td>{title}{chunk["tokens"]} token<pre style="white-space:pre-wrap">'
                     f"{html.escape(chunk['content'])}</pre></td>"
                 )
             chunk_lines.append(f"<tr><td>{i + 1}</td>{''.join(cells)}</tr>")
         chunk_lines.extend(["</tbody></table>", ""])
-    (OUT / "chunks_side_by_side.md").write_text("\n".join(chunk_lines), encoding="utf-8")
+    (OUT / "chunks_side_by_side.md").write_text(
+        "\n".join(chunk_lines), encoding="utf-8"
+    )
 
     all_entities = sorted(set().union(*entities_by_run.values()))
-    columns = [f"{doc}-{strategy}" for doc in ("原版", "修复版") for strategy in STRATEGIES]
-    with (OUT / "entity_matrix.csv").open("w", encoding="utf-8-sig", newline="") as handle:
+    columns = [
+        f"{doc}-{strategy}" for doc in ("原版", "修复版") for strategy in STRATEGIES
+    ]
+    with (OUT / "entity_matrix.csv").open(
+        "w", encoding="utf-8-sig", newline=""
+    ) as handle:
         writer = csv.writer(handle)
         writer.writerow(["实体", *columns])
         for entity in all_entities:
-            writer.writerow([entity, *(int(entity in entities_by_run[col]) for col in columns)])
+            writer.writerow(
+                [entity, *(int(entity in entities_by_run[col]) for col in columns)]
+            )
     entity_lines = [
         "# 实体横向矩阵",
         "",
@@ -436,12 +502,17 @@ def make_report() -> None:
     for entity in all_entities:
         entity_lines.append(
             f"| {entity.replace('|', '&#124;')} | "
-            + " | ".join("✓" if entity in entities_by_run[col] else "" for col in columns)
+            + " | ".join(
+                "✓" if entity in entities_by_run[col] else "" for col in columns
+            )
             + " |"
         )
     entity_lines.extend(["", "## 各策略独有实体", ""])
     for strategy in STRATEGIES:
-        a, b = entities_by_run[f"原版-{strategy}"], entities_by_run[f"修复版-{strategy}"]
+        a, b = (
+            entities_by_run[f"原版-{strategy}"],
+            entities_by_run[f"修复版-{strategy}"],
+        )
         entity_lines += [
             f"### {strategy}",
             "",
@@ -450,7 +521,9 @@ def make_report() -> None:
             f"仅修复版（{len(b - a)}）：{'、'.join(sorted(b - a)) or '无'}",
             "",
         ]
-    (OUT / "entities_side_by_side.md").write_text("\n".join(entity_lines), encoding="utf-8")
+    (OUT / "entities_side_by_side.md").write_text(
+        "\n".join(entity_lines), encoding="utf-8"
+    )
     print(f"report: {OUT / 'comparison.md'}", flush=True)
 
 

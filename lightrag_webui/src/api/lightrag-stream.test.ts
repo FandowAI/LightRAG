@@ -10,7 +10,10 @@ import { isAuthenticationRequiredError } from './errors'
 // Loaded BEFORE any mock.module call, because the real '@/lib/constants' pulls
 // '@/lib/utils' and the constants overlay below must spread the real exports.
 const originalFetch = globalThis.fetch
-const realConstants = await import('@/lib/constants')
+// Copy the exports: Bun updates the imported namespace when installing a mock.
+const realConstants = { ...await import('@/lib/constants') }
+const originalLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+const originalSessionStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
 
 const storageData = new Map<string, string>()
 const storageMock = {
@@ -149,6 +152,8 @@ beforeAll(async () => {
 afterAll(() => {
   mock.module('@/lib/constants', () => realConstants)
   globalThis.fetch = originalFetch
+  if (originalLocalStorage) Object.defineProperty(globalThis, 'localStorage', originalLocalStorage)
+  if (originalSessionStorage) Object.defineProperty(globalThis, 'sessionStorage', originalSessionStorage)
   restoreMocks?.()
 })
 

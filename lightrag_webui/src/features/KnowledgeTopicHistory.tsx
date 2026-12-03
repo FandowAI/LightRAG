@@ -244,12 +244,12 @@ export default function KnowledgeTopicHistory() {
           </div>
           {onlyDisagreements && !loading && !disagreements.length && <p role="status" className="p-3 text-sm text-muted-foreground">{t('cpt.noDisagreements')}</p>}
           <div className="divide-y">{visibleTopics.map(topic =>
-          <button key={topic.id} className={'block w-full break-words p-3 text-left text-sm hover:bg-muted ' + (selected === topic.id ? 'border-l-2 border-primary bg-muted font-medium' : '')}
-            aria-current={selected === topic.id || undefined} disabled={creating} onClick={() => select(topic.id)}>
-            {topic.focus_kind && <span className="mb-1 block text-xs text-muted-foreground">{topic.focus_kind}</span>}
-            <span>{topic.focus_question || topic.title}</span>
-            {topic.merged_into && <span className="block text-xs text-muted-foreground">{t('cpt.correct.redirect', { id: topic.merged_into })}</span>}
-          </button>)}</div>
+            <button key={topic.id} className={'block w-full break-words p-3 text-left text-sm hover:bg-muted ' + (selected === topic.id ? 'border-l-2 border-primary bg-muted font-medium' : '')}
+              aria-current={selected === topic.id || undefined} disabled={creating} onClick={() => select(topic.id)}>
+              {topic.focus_kind && <span className="mb-1 block text-xs text-muted-foreground">{topic.focus_kind}</span>}
+              <span>{topic.focus_question || topic.title}</span>
+              {topic.merged_into && <span className="block text-xs text-muted-foreground">{t('cpt.correct.redirect', { id: topic.merged_into })}</span>}
+            </button>)}</div>
           {totalPages > 1 && <div className="flex flex-wrap items-center justify-between gap-1 border-t p-2">
             <Button size="sm" variant="outline" disabled={page === 1} onClick={() => setBrowsingPage(page - 1)}>{t('pagination.prevPage')}</Button>
             <span aria-live="polite" className="text-xs tabular-nums text-muted-foreground">{t('cpt.topicPage', { page, total: totalPages })}</span>

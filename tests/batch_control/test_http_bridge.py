@@ -100,9 +100,15 @@ async def test_cpt_batch_export_uses_only_scoped_child_credentials(mailbox):
         return {"workspace": batch["workspace"]}
 
     row = store.submit(
-        "user", batch["id"], lease, "GET", "/knowledge-conflicts/cpt/export", "",
+        "user",
+        batch["id"],
+        lease,
+        "GET",
+        "/knowledge-conflicts/cpt/export",
+        "",
         [["Authorization", "Bearer manager"], ["X-API-Key", "manager"]],
-        b"", revision=batch["active"],
+        b"",
+        revision=batch["active"],
     )
     assert store.claim({**spec, "generation": spec["generation"] + 1}) is None
     await HttpRunner(app, spec).execute(store.claim(spec))
@@ -208,7 +214,15 @@ def test_claim_is_lease_bound_and_configuration_pending_closes_admission(mailbox
             "user", batch["id"], lease, "GET", "/health", "", [], b"", revision="stale"
         )
     row = store.submit(
-        "user", batch["id"], lease, "GET", "/health", "", [], b"", revision=batch["active"]
+        "user",
+        batch["id"],
+        lease,
+        "GET",
+        "/health",
+        "",
+        [],
+        b"",
+        revision=batch["active"],
     )
     assert store.claim({**spec, "generation": 999}) is None
     claimed = store.claim(spec)
@@ -226,7 +240,14 @@ def test_claim_is_lease_bound_and_configuration_pending_closes_admission(mailbox
     )
     with pytest.raises(Conflict):
         store.submit(
-            "user", batch["id"], lease, "POST", "/documents/upload", "", [], b"file",
+            "user",
+            batch["id"],
+            lease,
+            "POST",
+            "/documents/upload",
+            "",
+            [],
+            b"file",
             revision=batch["active"],
         )
 
@@ -234,14 +255,37 @@ def test_claim_is_lease_bound_and_configuration_pending_closes_admission(mailbox
 def test_lost_generation_retires_running_and_queued_http_without_replaying(mailbox):
     _, _, batch, runtime, lease, store, spec = mailbox
     running = store.submit(
-        "user", batch["id"], lease, "POST", "/documents/text", "", [], b"text",
+        "user",
+        batch["id"],
+        lease,
+        "POST",
+        "/documents/text",
+        "",
+        [],
+        b"text",
         revision=batch["active"],
     )
     queued = store.submit(
-        "user", batch["id"], lease, "GET", "/graphs", "", [], b"", revision=batch["active"]
+        "user",
+        batch["id"],
+        lease,
+        "GET",
+        "/graphs",
+        "",
+        [],
+        b"",
+        revision=batch["active"],
     )
     completed = store.submit(
-        "user", batch["id"], lease, "GET", "/health", "", [], b"", revision=batch["active"]
+        "user",
+        batch["id"],
+        lease,
+        "GET",
+        "/health",
+        "",
+        [],
+        b"",
+        revision=batch["active"],
     )
     store.update(
         batch["id"], completed["id"], lease.generation, state="completed", status=200
@@ -288,7 +332,14 @@ async def test_stream_is_visible_before_the_child_response_finishes(mailbox):
         return StreamingResponse(chunks(), media_type="application/x-ndjson")
 
     row = store.submit(
-        "user", batch["id"], lease, "GET", "/query/stream", "", [], b"",
+        "user",
+        batch["id"],
+        lease,
+        "GET",
+        "/query/stream",
+        "",
+        [],
+        b"",
         revision=batch["active"],
     )
     claimed = store.claim(spec)
@@ -325,7 +376,14 @@ async def test_changed_request_bytes_fail_before_the_business_handler(mailbox):
         return {"accepted": True}
 
     row = store.submit(
-        "user", batch["id"], lease, "POST", "/documents/upload", "", [], b"original",
+        "user",
+        batch["id"],
+        lease,
+        "POST",
+        "/documents/upload",
+        "",
+        [],
+        b"original",
         revision=batch["active"],
     )
     claimed = store.claim(spec)
@@ -338,7 +396,14 @@ async def test_changed_request_bytes_fail_before_the_business_handler(mailbox):
 def test_application_waits_for_http_work_without_signalling_the_worker(mailbox):
     control, policy, batch, runtime, lease, store, _ = mailbox
     row = store.submit(
-        "user", batch["id"], lease, "GET", "/graphs", "label=*", [], b"",
+        "user",
+        batch["id"],
+        lease,
+        "GET",
+        "/graphs",
+        "label=*",
+        [],
+        b"",
         revision=batch["active"],
     )
     document = control.read("user", batch["id"])[2]

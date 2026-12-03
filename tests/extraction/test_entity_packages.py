@@ -1,4 +1,4 @@
-"""One complete neighborhood per package, with conservative duplicate removal."""
+"""One complete neighborhood per package, retaining all recalled source records."""
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -206,7 +206,7 @@ async def test_long_chunk_is_never_split_or_truncated():
 
 
 @pytest.mark.asyncio
-async def test_whole_package_dedup_preserves_all_entity_links_and_graph_relations():
+async def test_identical_sources_keep_their_own_entity_links_and_graph_relations():
     nodes, edges, chunks = graph([("a", "b"), ("b", "c"), ("c", "d")])
     chunks["cb"]["content"] = chunks["cd"]["content"] = (
         "同一条业务经验必须统一保留来源。"
@@ -224,14 +224,16 @@ async def test_whole_package_dedup_preserves_all_entity_links_and_graph_relation
     )
     package = result["packages"][0]
     assert len(result["packages"]) == 1
-    assert result["summary"]["exact_merges"] == 1
     assert len(package["relationships"]) == 3
-    assert package["text"].count(chunks["cb"]["content"]) == 1
+    assert package["text"].count(chunks["cb"]["content"]) == 2
     kept = next(c for c in package["chunks"] if c["chunk_id"] == "cb")
-    assert {"b", "d"} <= set(kept["via_entities"])
+    assert "b" in kept["via_entities"]
     assert set(kept["origins"]) == {"entity", "relation", "vector"}
-    assert {p["chunk_id"] for p in kept["provenance"]} == {"cb", "cd"}
-    assert kept["variants"][0]["content"] == chunks["cd"]["content"]
+    assert {p["chunk_id"] for p in kept["provenance"]} == {"cb"}
+    other = next(c for c in package["chunks"] if c["chunk_id"] == "cd")
+    assert other["content"] == chunks["cd"]["content"]
+    assert "d" in other["via_entities"]
+    assert {p["chunk_id"] for p in other["provenance"]} == {"cd"}
 
 
 @pytest.mark.asyncio
@@ -252,17 +254,20 @@ async def test_no_completed_evidence_produces_no_empty_package():
 
 
 @pytest.mark.asyncio
-async def test_equivalent_near_duplicates_merge_but_original_variants_remain():
+async def test_near_duplicates_keep_separate_originals_without_model_confirmation():
     left = record("one", "公司应先完成流程梳理，再逐步推进信息化。" * 8)
     right = record("two", "公司应先完成流程梳理，再逐步推进信息化！" * 8)
     judge = AsyncMock(side_effect=approval)
     kept, audit = await deduplicate(
         [left, right], PackageSettings(near_threshold=0.92), judge
     )
-    assert len(kept) == 1 and audit[0]["action"] == "merged"
-    assert {p["chunk_id"] for p in kept[0]["provenance"]} == {"one", "two"}
-    assert kept[0]["variants"][0]["content"] == right["content"]
-    judge.assert_awaited_once()
+    assert [item["content"] for item in kept] == [left["content"], right["content"]]
+    assert [item["provenance"] for item in kept] == [
+        left["provenance"],
+        right["provenance"],
+    ]
+    assert audit == []
+    judge.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -299,11 +304,11 @@ async def test_high_similarity_does_not_override_unique_information():
     kept, audit = await deduplicate(
         [left, right], PackageSettings(near_threshold=0.92), judge
     )
-    assert len(kept) == 2 and audit[0]["action"] == "kept"
+    assert len(kept) == 2 and audit == []
 
 
 @pytest.mark.asyncio
-async def test_judge_failure_keeps_both_and_reports_failure():
+async def test_unavailable_legacy_judge_does_not_affect_source_retention():
     left = record("one", "企业流程应围绕核心价值持续改进。" * 8)
     right = record("two", left["content"].replace("。", "！"))
     kept, audit = await deduplicate(
@@ -311,7 +316,7 @@ async def test_judge_failure_keeps_both_and_reports_failure():
         PackageSettings(near_threshold=0.92),
         AsyncMock(side_effect=RuntimeError("provider")),
     )
-    assert len(kept) == 2 and audit[0]["reason"] == "equivalence_check_failed"
+    assert len(kept) == 2 and audit == []
 
 
 class KV:

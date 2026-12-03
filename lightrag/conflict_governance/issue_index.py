@@ -137,9 +137,11 @@ def issue_terms(*texts, limit=MAX_TERMS_PER_CLAIM):
 
 def _interleave_unique(groups):
     """Preserve rank within each input while sharing a finite recall budget."""
-    return list(dict.fromkeys(
-        item for rank in zip_longest(*groups) for item in rank if item is not None
-    ))
+    return list(
+        dict.fromkeys(
+            item for rank in zip_longest(*groups) for item in rank if item is not None
+        )
+    )
 
 
 def locate_quote(text: str, quote: str) -> str | None:
@@ -162,7 +164,9 @@ def _clip(value, size):
     return value[:size]
 
 
-_NAMED_OPTION = re.compile(r'“([^”\n]{2,80})”|「([^」\n]{2,80})」|\x22([^\x22\n]{2,80})\x22')
+_NAMED_OPTION = re.compile(
+    r"“([^”\n]{2,80})”|「([^」\n]{2,80})」|\x22([^\x22\n]{2,80})\x22"
+)
 
 
 def _ballot_subject(db, issue_id, quote):
@@ -171,14 +175,19 @@ def _ballot_subject(db, issue_id, quote):
     A naked '全票通过' or another agenda's vote in the same minutes must not
     create a claim. Prefer the actual named options over broad issue words.
     """
-    if (not BALLOT_MARKER.search(quote)
+    if (
+        not BALLOT_MARKER.search(quote)
         or re.search(r"建议表决|待表决|若表决|拟表决", quote)
-        or re.search(r"[。！？!?]\s*[^”」\s]", quote)):
+        or re.search(r"[。！？!?]\s*[^”」\s]", quote)
+    ):
         return None
-    title = db.execute("SELECT title FROM issue_candidates WHERE id=?", (issue_id,)).fetchone()[0]
+    title = db.execute(
+        "SELECT title FROM issue_candidates WHERE id=?", (issue_id,)
+    ).fetchone()[0]
     members = db.execute(
         """SELECT c.subject,c.value,c.quote FROM issue_members m JOIN claims c ON c.id=m.claim_id
-           WHERE m.issue_id=?""", (issue_id,)
+           WHERE m.issue_id=?""",
+        (issue_id,),
     ).fetchall()
     discussion = "\n".join([title, *(row["quote"] for row in members)])
     named = [m.group(m.lastindex) for m in _NAMED_OPTION.finditer(discussion)]
@@ -218,7 +227,9 @@ class IssueIndex(IssueReviewMixin):
     def __init__(self, store):
         self.store = store
         with store._db() as db:
-            db.executescript(SCHEMA + REVIEW_SCHEMA + NEIGHBOR_SCHEMA + CPT_DISCOVERY_RECEIPTS_SCHEMA)
+            db.executescript(
+                SCHEMA + REVIEW_SCHEMA + NEIGHBOR_SCHEMA + CPT_DISCOVERY_RECEIPTS_SCHEMA
+            )
 
     # --- section: deterministic indexing
     def index_claims(self, rows, meta=None):
@@ -267,9 +278,7 @@ class IssueIndex(IssueReviewMixin):
                     )
                 ),
             )
-            db.execute(
-                "INSERT INTO issue_indexed_claims VALUES(?,?)", (claim_id, now)
-            )
+            db.execute("INSERT INTO issue_indexed_claims VALUES(?,?)", (claim_id, now))
             touched.add(issue_id)
         return touched
 
@@ -346,10 +355,15 @@ class IssueIndex(IssueReviewMixin):
             claim_terms = []
             for row in rows:
                 row = dict(row)
-                claim_terms.append(issue_terms(
-                    row.get("subject"), row.get("predicate"), row.get("value"),
-                    row.get("scope"), row.get("quote"),
-                ))
+                claim_terms.append(
+                    issue_terms(
+                        row.get("subject"),
+                        row.get("predicate"),
+                        row.get("value"),
+                        row.get("scope"),
+                        row.get("quote"),
+                    )
+                )
             terms = _interleave_unique(claim_terms)
             limited = len(terms) > MAX_TERMS_PER_QUERY
             scores = defaultdict(float)
@@ -365,7 +379,7 @@ class IssueIndex(IssueReviewMixin):
                 for (issue_id,) in postings:
                     if issue_id not in own_ids:
                         scores[issue_id] += weight
-            ranked = sorted(scores, key=lambda i: (-scores[i], i))[:limit + 1]
+            ranked = sorted(scores, key=lambda i: (-scores[i], i))[: limit + 1]
             # A SQL IN over all neighbour IDs loses their retrieval rank. Take
             # an indexed, bounded issue list per source chunk, then share slots
             # so one dense passage cannot consume the whole semantic budget.
@@ -588,10 +602,14 @@ class IssueIndex(IssueReviewMixin):
     # --- section: applying a model decision
     @staticmethod
     def _require_lease(db, job):
-        if job is not None and not db.execute(
-            """SELECT 1 FROM issue_jobs WHERE job_id=? AND state='running'
-            AND token=? AND deadline>?""",(job["job_id"],job["token"],time.time())
-        ).fetchone():
+        if (
+            job is not None
+            and not db.execute(
+                """SELECT 1 FROM issue_jobs WHERE job_id=? AND state='running'
+            AND token=? AND deadline>?""",
+                (job["job_id"], job["token"], time.time()),
+            ).fetchone()
+        ):
             raise ValueError("Issue discovery lease is no longer current")
 
     def apply_discovery(self, decisions, job=None):
@@ -602,9 +620,13 @@ class IssueIndex(IssueReviewMixin):
             self._require_lease(db, job)
             for decision in decisions:
                 target = decision.get("issue_id")
-                if target is not None and not db.execute(
-                    "SELECT 1 FROM issue_candidates WHERE id=? AND status IN ('open','promoted')", (target,)
-                ).fetchone():
+                if (
+                    target is not None
+                    and not db.execute(
+                        "SELECT 1 FROM issue_candidates WHERE id=? AND status IN ('open','promoted')",
+                        (target,),
+                    ).fetchone()
+                ):
                     continue
                 if target is None:
                     target = self._candidate_of(db, decision["claim_ids"][0])
@@ -636,7 +658,10 @@ class IssueIndex(IssueReviewMixin):
                             AND claim_id=?""",
                             (reason, target, claim_id),
                         )
-                if not any(self._candidate_of(db, cid) == target for cid in decision["claim_ids"]):
+                if not any(
+                    self._candidate_of(db, cid) == target
+                    for cid in decision["claim_ids"]
+                ):
                     # A withdrawn, excluded or already-promoted source cannot
                     # write new evidence into an unrelated topic via a ballot.
                     continue
@@ -671,16 +696,23 @@ class IssueIndex(IssueReviewMixin):
             source_scopes = [r[0] for r in db.execute(scopes, (source,))]
             if source_scopes and any(
                 distinct_organizational_scope(a, b)
-                for (b,) in db.execute(scopes, (target,)) for a in source_scopes
+                for (b,) in db.execute(scopes, (target,))
+                for a in source_scopes
             ):
                 db.execute(
                     """INSERT OR IGNORE INTO issue_membership_reviews(claim_id,candidates,reason)
-                       VALUES(?,?,?)""", (claim_id, json.dumps([target]), "两份原文的适用人员或部门不同，需要确认是否为同一事项。")
+                       VALUES(?,?,?)""",
+                    (
+                        claim_id,
+                        json.dumps([target]),
+                        "两份原文的适用人员或部门不同，需要确认是否为同一事项。",
+                    ),
                 )
                 return
         if db.execute(
             """SELECT 1 FROM issue_members m JOIN issue_membership_reviews r USING(claim_id)
-               WHERE m.issue_id=? AND r.claim_id IS NOT ? LIMIT 1""", (source, reviewed_claim)
+               WHERE m.issue_id=? AND r.claim_id IS NOT ? LIMIT 1""",
+            (source, reviewed_claim),
         ).fetchone():
             return
         status = db.execute(
@@ -692,12 +724,15 @@ class IssueIndex(IssueReviewMixin):
         topic = db.execute(
             "SELECT promoted_topic FROM issue_candidates WHERE id=?", (target,)
         ).fetchone()[0]
-        if topic is not None and db.execute(
-            """SELECT 1 FROM history_members h JOIN issue_members m
+        if (
+            topic is not None
+            and db.execute(
+                """SELECT 1 FROM history_members h JOIN issue_members m
             ON m.claim_id=h.claim_id WHERE h.topic_id=? AND h.selected=0
             AND m.issue_id=?""",
-            (topic, source),
-        ).fetchone():
+                (topic, source),
+            ).fetchone()
+        ):
             # A reviewer excluded part of this cluster from the target topic.
             return
         db.execute(
@@ -749,31 +784,49 @@ class IssueIndex(IssueReviewMixin):
                WHERE m.selected=0 AND m.topic_id=(
                    SELECT promoted_topic FROM issue_candidates WHERE id=?
                ) AND c.job_id=? AND c.start_offset<? AND c.start_offset+length(c.quote)>?""",
-            (issue_id, row["id"], start+len(quote), start),
+            (issue_id, row["id"], start + len(quote), start),
         ).fetchone():
             return None
         claim_row = db.execute(
             """SELECT c.* FROM claims c WHERE c.job_id=? AND c.start_offset=? AND c.quote=?
-               ORDER BY c.id LIMIT 1""", (row["id"], start, quote),
+               ORDER BY c.id LIMIT 1""",
+            (row["id"], start, quote),
         ).fetchone()
         if claim_row is None:
             end = start + len(quote)
             boundaries = "。！？!?；;：:\n\r"
-            if ((start and row["text"][start-1] not in boundaries + " \t")
-                or (end < len(row["text"]) and quote[-1] not in boundaries
-                    and row["text"][end] not in boundaries + " \t")):
+            if (start and row["text"][start - 1] not in boundaries + " \t") or (
+                end < len(row["text"])
+                and quote[-1] not in boundaries
+                and row["text"][end] not in boundaries + " \t"
+            ):
                 return None
             # Persist the verbatim ballot at its exact source location before
             # it becomes an eligible member for generating the paragraph.
-            claim = {"subject": subject, "predicate": "决定性记录", "value": quote,
-                     "scope": "", "quote": quote}
+            claim = {
+                "subject": subject,
+                "predicate": "决定性记录",
+                "value": quote,
+                "scope": "",
+                "quote": quote,
+            }
             claim_id = db.execute(
                 """INSERT INTO claims(job_id,topic,subject,predicate,value,scope,quote,start_offset)
                    VALUES(?,?,?,?,?,'',?,?)""",
-                (row["id"], match_key(claim), subject, claim["predicate"], quote, quote, start),
+                (
+                    row["id"],
+                    match_key(claim),
+                    subject,
+                    claim["predicate"],
+                    quote,
+                    quote,
+                    start,
+                ),
             ).lastrowid
             claim["id"] = claim_id
-            db.execute("INSERT INTO issue_claim_meta VALUES(?, 'decision', '')", (claim_id,))
+            db.execute(
+                "INSERT INTO issue_claim_meta VALUES(?, 'decision', '')", (claim_id,)
+            )
             self._index_rows(db, [claim], {claim_id: ("decision", "")})
         else:
             claim_id = claim_row["id"]
@@ -830,25 +883,42 @@ class IssueIndex(IssueReviewMixin):
         if docs == 1 and len(passages) > 1:
             # Extraction can split one sentence into a proposal and its reason,
             # or a pilot and an operating detail. It is still one original.
-            texts = dict(db.execute(
-                "SELECT id,text FROM jobs WHERE id IN (SELECT value FROM json_each(?))",
-                (json.dumps(sorted({r["job_id"] for r in rows})),),
-            ))
+            texts = dict(
+                db.execute(
+                    "SELECT id,text FROM jobs WHERE id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(sorted({r["job_id"] for r in rows})),),
+                )
+            )
             passages = set()
             sentence_end = re.compile(r"[。！？!?\n]|\.(?=\s|$)")
             for r in rows:
                 raw, start = texts[r["job_id"]], r["start_offset"]
-                left = max((m.end() for m in sentence_end.finditer(raw, 0, start)), default=0)
+                left = max(
+                    (m.end() for m in sentence_end.finditer(raw, 0, start)), default=0
+                )
                 endmark = sentence_end.search(raw, start)
                 end = endmark.end() if endmark else len(raw)
                 location = r["document_offset"]
-                passages.add((raw[left:end].strip(), None if location is None else location-start+left))
+                passages.add(
+                    (
+                        raw[left:end].strip(),
+                        None if location is None else location - start + left,
+                    )
+                )
         decisive = any(row["role"] in DECISIVE_ROLES for row in rows)
         worthy = bool(candidate["title"].strip()) or decisive or docs >= 2
         title = candidate["title"].strip()
         if not title and rows:
             seed = rows[0]
-            if seed["predicate"] in {"观点", "主张", "看法", "提议", "内容", "提出", "提议内容"}:
+            if seed["predicate"] in {
+                "观点",
+                "主张",
+                "看法",
+                "提议",
+                "内容",
+                "提出",
+                "提议内容",
+            }:
                 title = seed["value"].strip("。")
             else:
                 title = f"{seed['subject']}：{seed['predicate']}"
@@ -897,14 +967,23 @@ class IssueIndex(IssueReviewMixin):
                        WHERE m.claim_id=cid.value AND i.status='promoted' AND i.promoted_topic!=?)""",
                 (json.dumps(claim_ids), topic_id, topic_id),
             ).fetchall()
-            scopes = [r[0] for r in db.execute(
-                """SELECT DISTINCT c.scope FROM history_members m JOIN claims c ON c.id=m.claim_id
-                   WHERE m.topic_id=? AND m.selected=1 AND c.scope!=''""", (topic_id,)
-            )]
-            self.store._offer(db, topic_id, [
-                cid for cid, scope in eligible
-                if not any(distinct_organizational_scope(scope, s) for s in scopes)
-            ])
+            scopes = [
+                r[0]
+                for r in db.execute(
+                    """SELECT DISTINCT c.scope FROM history_members m JOIN claims c ON c.id=m.claim_id
+                   WHERE m.topic_id=? AND m.selected=1 AND c.scope!=''""",
+                    (topic_id,),
+                )
+            ]
+            self.store._offer(
+                db,
+                topic_id,
+                [
+                    cid
+                    for cid, scope in eligible
+                    if not any(distinct_organizational_scope(scope, s) for s in scopes)
+                ],
+            )
             current = db.execute(
                 "SELECT revision FROM history_topics WHERE id=?", (topic_id,)
             ).fetchone()[0]
@@ -952,7 +1031,8 @@ class IssueIndex(IssueReviewMixin):
                        AND NOT EXISTS (SELECT 1 FROM history_members excluded
                          JOIN issue_members m ON m.claim_id=excluded.claim_id
                          WHERE m.issue_id=a.issue_id AND excluded.topic_id=l.topic_id AND excluded.selected=0)
-                       LIMIT 2""", (issue_id,),
+                       LIMIT 2""",
+                    (issue_id,),
                 ).fetchall()
                 if len(manual) == 1:
                     tid = manual[0][0]
@@ -1029,9 +1109,9 @@ class IssueIndex(IssueReviewMixin):
                         "SELECT status,count(*) FROM issue_candidates GROUP BY status"
                     )
                 ),
-                "members": db.execute(
-                    "SELECT count(*) FROM issue_members"
-                ).fetchone()[0],
+                "members": db.execute("SELECT count(*) FROM issue_members").fetchone()[
+                    0
+                ],
                 "evidence": db.execute(
                     "SELECT count(*) FROM issue_evidence"
                 ).fetchone()[0],
@@ -1096,8 +1176,14 @@ class IssueIndex(IssueReviewMixin):
                 if not isinstance(entry, dict):
                     raise ValueError("Each decisive entry must be an object")
                 chunk_id, quote = entry.get("chunk_id"), entry.get("quote")
-                if chunk_id not in chunk_ids or not isinstance(quote, str) or not quote.strip():
-                    raise ValueError("Decisive evidence cites an unknown chunk or empty quote")
+                if (
+                    chunk_id not in chunk_ids
+                    or not isinstance(quote, str)
+                    or not quote.strip()
+                ):
+                    raise ValueError(
+                        "Decisive evidence cites an unknown chunk or empty quote"
+                    )
                 evidence.append(
                     {"chunk_id": chunk_id, "quote": _clip(" ".join(quote.split()), 600)}
                 )

@@ -5,8 +5,39 @@ This file provides command-line options and fixtures for test configuration.
 """
 
 import logging
+import sys
+from copy import deepcopy
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _isolate_prompt_globals():
+    """Server startup installs workspace prompts in process-wide dictionaries."""
+    # The setup-wizard suite never imports the core package.
+    if "lightrag.prompt" not in sys.modules:
+        yield
+        return
+
+    from lightrag.prompt import PROMPTS
+    from lightrag.prompt_multimodal import MULTIMODAL_PROMPTS
+    from lightrag.parser.docx.smart_heading import title_block
+    from lightrag.prompt_admin_cache import (
+        prompt_admin_cache_digest,
+        set_prompt_admin_cache_digest,
+    )
+
+    original = deepcopy(PROMPTS)
+    multimodal = deepcopy(MULTIMODAL_PROMPTS)
+    cache_digest = prompt_admin_cache_digest()
+    title_system, title_user = title_block._SYSTEM_PROMPT, title_block._USER_TEMPLATE
+    yield
+    PROMPTS.clear()
+    PROMPTS.update(original)
+    MULTIMODAL_PROMPTS.clear()
+    MULTIMODAL_PROMPTS.update(multimodal)
+    title_block._SYSTEM_PROMPT, title_block._USER_TEMPLATE = title_system, title_user
+    set_prompt_admin_cache_digest(cache_digest)
 
 
 @pytest.fixture

@@ -31,7 +31,7 @@ def task(control, batch, request="task"):
 
 async def test_artifact_catalog_and_download_never_accept_another_batch_task(setup):
     control, policy, _, _ = setup
-    batch, peer = [control.create("user", "Batch", key) for key in ("a", "b")]
+    batch, peer = [control.create("user", f"Batch {key}", key) for key in ("a", "b")]
     record = task(control, batch)
     service = ChainService(control, policy, actor="user")
     with pytest.raises(Conflict):
@@ -117,7 +117,7 @@ def test_failed_task_without_workflow_results_has_an_empty_catalog(setup):
 
 async def test_worker_logs_use_the_task_generation_and_require_audit_permission(setup):
     control, policy, _, runtime = setup
-    batch, peer = [control.create("user", "Batch", key) for key in ("a", "b")]
+    batch, peer = [control.create("user", f"Batch {key}", key) for key in ("a", "b")]
     lease = runtime.start(batch["id"], batch["active"])
     record = task(control, batch)
     TaskStore(control.registry).admit(batch["id"], record["task_id"], lease)

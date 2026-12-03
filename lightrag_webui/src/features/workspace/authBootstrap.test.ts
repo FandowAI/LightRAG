@@ -79,6 +79,7 @@ afterAll(() => {
 afterEach(() => {
   data.clear()
   useWorkspaceRetrievalHistoryStore.getState().clearHistory()
+  useAuthStore.setState({ isAuthenticated: false, isGuestMode: false, username: null })
 })
 
 /** The state a browser is in after a named user used it. */

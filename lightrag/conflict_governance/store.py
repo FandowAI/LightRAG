@@ -117,13 +117,24 @@ def _scalar_field(claim):
     # Legacy pair adjudication is useful for a concrete measured field. A
     # date or vote count embedded in a speaker's argument is not such a field.
     if claim["predicate"].strip().casefold() in {
-        "观点", "主张", "看法", "提议", "意见", "作用", "理由", "内容", "opinion",
+        "观点",
+        "主张",
+        "看法",
+        "提议",
+        "意见",
+        "作用",
+        "理由",
+        "内容",
+        "opinion",
     }:
         return False
     value = unicodedata.normalize("NFKC", claim["value"]).strip()
-    return bool(re.fullmatch(
-        r"[¥￥$€£]?\s*[+−-]?\d[\d,]*(?:\.\d+)?\s*(?:[%％]|元|万元|亿元|人|天|年|票|个月|小时|次)?", value
-    ))
+    return bool(
+        re.fullmatch(
+            r"[¥￥$€£]?\s*[+−-]?\d[\d,]*(?:\.\d+)?\s*(?:[%％]|元|万元|亿元|人|天|年|票|个月|小时|次)?",
+            value,
+        )
+    )
 
 
 class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
@@ -135,7 +146,9 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._db() as db:
             db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(_SCHEMA + TOPIC_SCHEMA + CASE_HISTORY_SCHEMA + source_inventory.SCHEMA)
+            db.executescript(
+                _SCHEMA + TOPIC_SCHEMA + CASE_HISTORY_SCHEMA + source_inventory.SCHEMA
+            )
 
     @contextmanager
     def _db(self, *, write=False):
@@ -153,46 +166,83 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
     def stage(self, doc_id, file_path, chunks, *, expected_chunks=None):
         self._register(doc_id, file_path, chunks, "staged", expected_chunks)
 
-    def enqueue(self, doc_id, file_path, chunks, *, expected_chunks=None, recovery=False, fence=None):
-        self._register(doc_id, file_path, chunks, "queued", expected_chunks, recovery, fence)
+    def enqueue(
+        self,
+        doc_id,
+        file_path,
+        chunks,
+        *,
+        expected_chunks=None,
+        recovery=False,
+        fence=None,
+    ):
+        self._register(
+            doc_id, file_path, chunks, "queued", expected_chunks, recovery, fence
+        )
 
     @staticmethod
     def _source_generation(db, doc_id):
-        return tuple(db.execute("SELECT count(*),max(id) FROM jobs WHERE doc_id=?", (doc_id,)).fetchone())
+        return tuple(
+            db.execute(
+                "SELECT count(*),max(id) FROM jobs WHERE doc_id=?", (doc_id,)
+            ).fetchone()
+        )
 
     def recovery_fence(self, doc_id):
         with self._db() as db:
             return self._source_generation(db, doc_id)
 
-    def _register(self, doc_id, file_path, chunks, state, expected_chunks, recovery=False, fence=None):
+    def _register(
+        self,
+        doc_id,
+        file_path,
+        chunks,
+        state,
+        expected_chunks,
+        recovery=False,
+        fence=None,
+    ):
         with self._db(write=True) as db:
             if recovery:
-                if db.execute("SELECT 1 FROM cpt_withdrawn_documents WHERE doc_id=?", (doc_id,)).fetchone():
+                if db.execute(
+                    "SELECT 1 FROM cpt_withdrawn_documents WHERE doc_id=?", (doc_id,)
+                ).fetchone():
                     return
                 if fence is not None and fence != self._source_generation(db, doc_id):
                     raise ValueError("Source changed during evidence recovery")
                 if expected_chunks != len(chunks):
-                    raise ValueError("Recovery requires the complete committed chunk manifest")
+                    raise ValueError(
+                        "Recovery requires the complete committed chunk manifest"
+                    )
             if expected_chunks is not None and expected_chunks == len(chunks):
-                previous = db.execute("SELECT chunk_id,text FROM jobs WHERE doc_id=?", (doc_id,))
+                previous = db.execute(
+                    "SELECT chunk_id,text FROM jobs WHERE doc_id=?", (doc_id,)
+                )
                 changed = source_inventory.replaces_version(previous, chunks)
                 if changed and state == "staged":
                     return  # The current version remains authoritative until commit.
                 if changed:
                     self._withdraw_document(db, doc_id)
             if state != "staged":
-                db.execute("DELETE FROM cpt_withdrawn_documents WHERE doc_id=?", (doc_id,))
+                db.execute(
+                    "DELETE FROM cpt_withdrawn_documents WHERE doc_id=?", (doc_id,)
+                )
                 db.execute("DELETE FROM cpt_recovery_gaps WHERE doc_id=?", (doc_id,))
-            source_inventory.register_chunks(db, doc_id, file_path, chunks, state, expected_chunks)
+            source_inventory.register_chunks(
+                db, doc_id, file_path, chunks, state, expected_chunks
+            )
 
     def declare_document(self, doc_id, expected_chunks):
         with self._db(write=True) as db:
-            if db.execute("SELECT 1 FROM cpt_withdrawn_documents WHERE doc_id=?", (doc_id,)).fetchone():
+            if db.execute(
+                "SELECT 1 FROM cpt_withdrawn_documents WHERE doc_id=?", (doc_id,)
+            ).fetchone():
                 return False
             db.execute(
                 """INSERT INTO cpt_document_inventory VALUES(?,?)
                 ON CONFLICT(doc_id) DO UPDATE SET expected_chunks=excluded.expected_chunks
-                WHERE expected_chunks!=excluded.expected_chunks""", (doc_id, expected_chunks)
+                WHERE expected_chunks!=excluded.expected_chunks""",
+                (doc_id, expected_chunks),
             )
             return True
 
@@ -203,11 +253,19 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
             elif not db.execute(
                 "SELECT 1 FROM cpt_withdrawn_documents WHERE doc_id=?", (doc_id,)
             ).fetchone():
-                db.execute("INSERT OR REPLACE INTO cpt_recovery_gaps VALUES(?,?)", (doc_id, error))
+                db.execute(
+                    "INSERT OR REPLACE INTO cpt_recovery_gaps VALUES(?,?)",
+                    (doc_id, error),
+                )
 
     def recovery_gaps(self):
         with self._db() as db:
-            return [row[0] for row in db.execute("SELECT doc_id FROM cpt_recovery_gaps ORDER BY doc_id")]
+            return [
+                row[0]
+                for row in db.execute(
+                    "SELECT doc_id FROM cpt_recovery_gaps ORDER BY doc_id"
+                )
+            ]
 
     def queued_chunk_ids(self, doc_id):
         with self._db() as db:
@@ -221,7 +279,9 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
 
     def joint_claims_for_job(self, job_id):
         with self._db() as db:
-            row = db.execute("SELECT payload FROM cpt_joint_claims WHERE job_id=?", (job_id,)).fetchone()
+            row = db.execute(
+                "SELECT payload FROM cpt_joint_claims WHERE job_id=?", (job_id,)
+            ).fetchone()
             return row[0] if row else None
 
     def discard_staged(self, doc_id, chunk_ids):
@@ -295,7 +355,9 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
         with self._db(write=True) as db:
             retried = db.execute("""UPDATE jobs SET state='queued',deadline=0,attempts=0,error=NULL
                 WHERE state='failed'""").rowcount
-            if db.execute("SELECT 1 FROM sqlite_master WHERE name='issue_jobs'").fetchone():
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='issue_jobs'"
+            ).fetchone():
                 retried += db.execute("""UPDATE issue_jobs SET state='queued',attempts=0,deadline=0,
                     error=NULL,token=NULL WHERE state='failed'""").rowcount
             return retried
@@ -323,14 +385,17 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
             return []
         ids = json.dumps(claim_ids)
         with self._db() as db:
-            return [tuple(row) for row in db.execute(
-                """SELECT k.lhs,k.rhs FROM cases k
+            return [
+                tuple(row)
+                for row in db.execute(
+                    """SELECT k.lhs,k.rhs FROM cases k
                    JOIN claims l ON l.id=k.lhs JOIN claims r ON r.id=k.rhs
                    WHERE k.lhs IN (SELECT value FROM json_each(?))
                      AND k.rhs IN (SELECT value FROM json_each(?))
                      AND k.status='open' AND l.quote!=r.quote ORDER BY k.lhs,k.rhs""",
-                (ids, ids),
-            )]
+                    (ids, ids),
+                )
+            ]
 
     def finish(self, job, claims, queue_debates=False, *, discover_issues=False):
         with self._db(write=True) as db:
@@ -371,7 +436,8 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
                 # simultaneous completions observe each other in commit order.
                 for peer in db.execute(
                     """SELECT * FROM claims WHERE topic=? AND scope=? AND id<?
-                       ORDER BY id DESC LIMIT 8""", (topic, claim.get("scope", ""), claim_id)
+                       ORDER BY id DESC LIMIT 8""",
+                    (topic, claim.get("scope", ""), claim_id),
                 ):
                     if discover_issues and not _scalar_field(peer):
                         continue
@@ -423,13 +489,18 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
         ).fetchall()
         for review in db.execute(
             """SELECT w.id review_id,k.* FROM withdrawal_reviews w JOIN cases k ON k.id=w.prior_case
-               WHERE w.withdrawn_doc=?""", (doc_id,)
+               WHERE w.withdrawn_doc=?""",
+            (doc_id,),
         ):
             case = self._case(db, review)
-            db.execute("INSERT OR IGNORE INTO cpt_withdrawal_evidence VALUES(?,?)",
-                       (review["review_id"], json.dumps(case, ensure_ascii=False)))
+            db.execute(
+                "INSERT OR IGNORE INTO cpt_withdrawal_evidence VALUES(?,?)",
+                (review["review_id"], json.dumps(case, ensure_ascii=False)),
+            )
         db.execute("DELETE FROM jobs WHERE doc_id=?", (doc_id,))
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name='issue_evidence'").fetchone():
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='issue_evidence'"
+        ).fetchone():
             db.execute("DELETE FROM issue_evidence WHERE doc_id=?", (doc_id,))
         db.execute("DELETE FROM cpt_document_inventory WHERE doc_id=?", (doc_id,))
         db.execute("DELETE FROM cpt_recovery_gaps WHERE doc_id=?", (doc_id,))
@@ -446,8 +517,16 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
                 ORDER BY w.id LIMIT ? OFFSET ?""",
                 (limit, offset),
             )
-            return [{**row, "evidence": json.loads(row["evidence"]) if row["evidence"] else None,
-                     "claim": self._claim(db, row["claim_id"])} for row in rows]
+            return [
+                {
+                    **row,
+                    "evidence": json.loads(row["evidence"])
+                    if row["evidence"]
+                    else None,
+                    "claim": self._claim(db, row["claim_id"]),
+                }
+                for row in rows
+            ]
 
     def confirm_survivor(self, review_id, actor, rationale):
         if not actor.strip() or not rationale.strip():
@@ -473,7 +552,9 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
 
     def clear(self):
         with self._db(write=True) as db:
-            if db.execute("SELECT 1 FROM sqlite_master WHERE name='issue_candidates'").fetchone():
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='issue_candidates'"
+            ).fetchone():
                 db.execute("DELETE FROM issue_candidates")
             db.execute("DELETE FROM history_topics")
             db.execute("DELETE FROM jobs")
@@ -723,7 +804,9 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
                 return self._case(db, row)
             if row["status"] != "open":
                 raise ValueError("Case has already been resolved")
-            self._record_case_decision(db, case_id, action, rationale, actor, merged_text)
+            self._record_case_decision(
+                db, case_id, action, rationale, actor, merged_text
+            )
             self._save_human_finding(db, row, action, merged_text)
             return self._case(
                 db, db.execute("SELECT * FROM cases WHERE id=?", (case_id,)).fetchone()

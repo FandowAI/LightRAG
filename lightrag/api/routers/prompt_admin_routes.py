@@ -35,7 +35,10 @@ def create_prompt_admin_routes(manager: PromptAdmin, api_key: str | None) -> API
 
     def writable() -> None:
         if not (utils_api.auth_configured or api_key):
-            raise HTTPException(403, "Configure AUTH_ACCOUNTS or LIGHTRAG_API_KEY before editing prompts")
+            raise HTTPException(
+                403,
+                "Configure AUTH_ACCOUNTS or LIGHTRAG_API_KEY before editing prompts",
+            )
         if not manager.write_enabled:
             raise HTTPException(409, "Prompt editing requires one server worker")
 
@@ -53,13 +56,17 @@ def create_prompt_admin_routes(manager: PromptAdmin, api_key: str | None) -> API
     @router.get("", dependencies=[Depends(auth)])
     def snapshot() -> dict[str, Any]:
         data = manager.snapshot()
-        data["write_enabled"] = bool(data["write_enabled"] and (utils_api.auth_configured or api_key))
+        data["write_enabled"] = bool(
+            data["write_enabled"] and (utils_api.auth_configured or api_key)
+        )
         return data
 
     @router.get("/{group}/history", dependencies=[Depends(auth)])
     def history(group: str) -> list[dict[str, Any]]:
         if not (utils_api.auth_configured or api_key):
-            raise HTTPException(403, "Configure authentication before viewing prompt history")
+            raise HTTPException(
+                403, "Configure authentication before viewing prompt history"
+            )
         try:
             return manager.history(group)
         except ValueError as exc:
@@ -68,7 +75,9 @@ def create_prompt_admin_routes(manager: PromptAdmin, api_key: str | None) -> API
     @router.get("/{group}/versions", dependencies=[Depends(auth)])
     def versions(group: str) -> list[dict[str, Any]]:
         if not (utils_api.auth_configured or api_key):
-            raise HTTPException(403, "Configure authentication before viewing prompt versions")
+            raise HTTPException(
+                403, "Configure authentication before viewing prompt versions"
+            )
         try:
             return manager.versions(group)
         except ValueError as exc:
@@ -108,7 +117,9 @@ def create_prompt_admin_routes(manager: PromptAdmin, api_key: str | None) -> API
     def rollback(group: str, body: RollbackRequest, request: Request) -> dict[str, Any]:
         writable()
         try:
-            return manager.rollback(group, body.target_version, body.revision, actor(request))
+            return manager.rollback(
+                group, body.target_version, body.revision, actor(request)
+            )
         except PromptEditorConflict as exc:
             raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:

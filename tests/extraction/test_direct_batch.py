@@ -1,4 +1,4 @@
-"""Retrieved originals go straight to dedup and export, without source review."""
+"""Retrieved originals go straight to export without semantic dedup or review."""
 
 import asyncio
 import json
@@ -12,7 +12,6 @@ from lightrag.entity_packages import (
     PackageSettings,
     assemble,
     deduplicate,
-    equivalence_judge,
 )
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
@@ -88,21 +87,20 @@ async def test_ordinary_similarity_does_not_trigger_dedup_model():
     assert PackageSettings().near_threshold == 0.995
 
 
-async def test_dedup_confirmation_has_one_shared_hard_budget_and_no_review_queue():
-    role = AsyncMock(return_value='{"equivalent":false,"reason":"Different context"}')
-    judge = equivalence_judge(
-        SimpleNamespace(role_llm_funcs={"extract": role}), max_checks=2
-    )
-    left = {"content": "A" * 100, "provenance": []}
-    right = {"content": "A" * 99 + ".", "provenance": []}
-    for _ in range(5):
-        result = await judge(left, right)
-        assert result["equivalent"] is False
-    assert role.await_count == 2 and judge.llm_calls == 2
-    assert result["reason"] == "confirmation_budget_exhausted"
+async def test_legacy_dedup_callback_cannot_remove_recalled_evidence():
+    judge = AsyncMock(return_value={"equivalent": True})
+    records = [
+        {"chunk_id": "a", "content": "Identical original.", "provenance": []},
+        {"chunk_id": "b", "content": "Identical original.", "provenance": []},
+    ]
+    kept, audit = await deduplicate(records, PackageSettings(), judge)
+    assert [item["chunk_id"] for item in kept] == ["a", "b"]
+    assert [item["content"] for item in kept] == ["Identical original."] * 2
+    assert audit == []
+    judge.assert_not_awaited()
 
 
-async def test_model_failure_preserves_near_duplicates_without_review():
+async def test_packaging_does_not_depend_on_an_available_dedup_model():
     left = {
         "chunk_id": "a",
         "content": "Business explanation. " * 80,
@@ -117,4 +115,4 @@ async def test_model_failure_preserves_near_duplicates_without_review():
         [left, right], PackageSettings(), AsyncMock(side_effect=TimeoutError())
     )
     assert len(kept) == 2
-    assert audit[0]["reason"] == "equivalence_check_failed"
+    assert audit == []

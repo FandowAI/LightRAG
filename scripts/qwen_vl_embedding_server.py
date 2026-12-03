@@ -51,7 +51,9 @@ class TransformerTextEncoder:
         )
 
         if not torch.cuda.is_available():
-            raise RuntimeError("CUDA is unavailable; start this service on the GPU host")
+            raise RuntimeError(
+                "CUDA is unavailable; start this service on the GPU host"
+            )
         if not MODEL_PATH.is_dir():
             raise FileNotFoundError(f"Model directory is missing: {MODEL_PATH}")
 
@@ -153,11 +155,15 @@ def format_response(
     }
 
 
-def create_app(encoder_factory: Callable[[], TransformerTextEncoder] | None = None) -> FastAPI:
+def create_app(
+    encoder_factory: Callable[[], TransformerTextEncoder] | None = None,
+) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.encoder = (
-            encoder_factory() if encoder_factory is not None else TransformerTextEncoder()
+            encoder_factory()
+            if encoder_factory is not None
+            else TransformerTextEncoder()
         )
         app.state.inference_lock = asyncio.Lock()
         yield
@@ -190,7 +196,9 @@ def create_app(encoder_factory: Callable[[], TransformerTextEncoder] | None = No
                 vectors = np.concatenate(vector_batches, axis=0)
         except Exception as exc:
             logger.exception("Qwen embedding inference failed")
-            raise HTTPException(status_code=500, detail="Embedding inference failed") from exc
+            raise HTTPException(
+                status_code=500, detail="Embedding inference failed"
+            ) from exc
 
         if vectors.shape != (len(texts), dimensions):
             raise HTTPException(status_code=500, detail="Unexpected embedding shape")

@@ -37,9 +37,15 @@ def load_zh_templates(project_defaults: dict[str, Any]) -> dict[str, Any]:
             if len(source_lines) != len(target_lines) or [
                 index for index, line in enumerate(source_lines) if not line.strip()
             ] != [index for index, line in enumerate(target_lines) if not line.strip()]:
-                raise ValueError(f"Chinese prompt {key} changed the line or blank-line structure")
-            source_fields = sorted(name for _, name, _, _ in Formatter().parse(source) if name)
-            target_fields = sorted(name for _, name, _, _ in Formatter().parse(target) if name)
+                raise ValueError(
+                    f"Chinese prompt {key} changed the line or blank-line structure"
+                )
+            source_fields = sorted(
+                name for _, name, _, _ in Formatter().parse(source) if name
+            )
+            target_fields = sorted(
+                name for _, name, _, _ in Formatter().parse(target) if name
+            )
             if source_fields != target_fields:
                 raise ValueError(f"Chinese prompt {key} changed format placeholders")
             if source.endswith("\n") != target.endswith("\n"):

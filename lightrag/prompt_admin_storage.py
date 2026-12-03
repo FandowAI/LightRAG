@@ -80,15 +80,22 @@ class PromptSqliteStore:
                 """
             )
             existing = connection.execute(
-                "SELECT revision FROM prompt_state WHERE workspace = ?", (self.workspace,)
+                "SELECT revision FROM prompt_state WHERE workspace = ?",
+                (self.workspace,),
             ).fetchone()
             if existing is None:
                 state: dict[str, Any] = {
-                    "revision": 0, "active": {}, "drafts": {}, "draft_bases": {}, "history": []
+                    "revision": 0,
+                    "active": {},
+                    "drafts": {},
+                    "draft_bases": {},
+                    "history": [],
                 }
                 if self.legacy_path.exists():
                     loaded = json.loads(self.legacy_path.read_text(encoding="utf-8"))
-                    if not isinstance(loaded, dict) or not isinstance(loaded.get("active"), dict):
+                    if not isinstance(loaded, dict) or not isinstance(
+                        loaded.get("active"), dict
+                    ):
                         raise ValueError("Invalid legacy prompt editor profile")
                     state = {
                         "revision": int(loaded.get("revision", 0)),
@@ -113,7 +120,9 @@ class PromptSqliteStore:
                 )
         return self.load()
 
-    def _insert_initial_state(self, connection: sqlite3.Connection, state: dict[str, Any]) -> None:
+    def _insert_initial_state(
+        self, connection: sqlite3.Connection, state: dict[str, Any]
+    ) -> None:
         connection.execute(
             "INSERT INTO prompt_state (workspace, revision) VALUES (?, ?)",
             (self.workspace, state["revision"]),
@@ -129,7 +138,12 @@ class PromptSqliteStore:
             """INSERT INTO prompt_drafts (workspace, group_id, fields_json, base_json)
                VALUES (?, ?, ?, ?)""",
             (
-                (self.workspace, group, self._encode(fields), self._encode(state["draft_bases"].get(group, {})))
+                (
+                    self.workspace,
+                    group,
+                    self._encode(fields),
+                    self._encode(state["draft_bases"].get(group, {})),
+                )
                 for group, fields in state["drafts"].items()
             ),
         )
@@ -142,21 +156,28 @@ class PromptSqliteStore:
 
     def _history_row(self, entry: dict[str, Any]) -> tuple[Any, ...]:
         return (
-            self.workspace, entry["revision"], entry["at"], entry["action"],
-            entry["group"], entry["actor"], self._encode(entry["fields"]),
+            self.workspace,
+            entry["revision"],
+            entry["at"],
+            entry["action"],
+            entry["group"],
+            entry["actor"],
+            self._encode(entry["fields"]),
         )
 
     def load(self) -> dict[str, Any]:
         with closing(self._connect()) as connection:
             row = connection.execute(
-                "SELECT revision FROM prompt_state WHERE workspace = ?", (self.workspace,)
+                "SELECT revision FROM prompt_state WHERE workspace = ?",
+                (self.workspace,),
             ).fetchone()
             if row is None:
                 raise ValueError("Prompt database has no workspace state")
             active = {
                 item["prompt_key"]: json.loads(item["value_json"])
                 for item in connection.execute(
-                    "SELECT prompt_key, value_json FROM prompt_active WHERE workspace = ?", (self.workspace,)
+                    "SELECT prompt_key, value_json FROM prompt_active WHERE workspace = ?",
+                    (self.workspace,),
                 )
             }
             drafts: dict[str, Any] = {}
@@ -169,9 +190,12 @@ class PromptSqliteStore:
                 bases[item["group_id"]] = json.loads(item["base_json"])
             history = [
                 {
-                    "revision": item["revision"], "at": item["at"],
-                    "action": item["action"], "group": item["group_id"],
-                    "actor": item["actor"], "fields": json.loads(item["fields_json"]),
+                    "revision": item["revision"],
+                    "at": item["at"],
+                    "action": item["action"],
+                    "group": item["group_id"],
+                    "actor": item["actor"],
+                    "fields": json.loads(item["fields_json"]),
                 }
                 for item in connection.execute(
                     """SELECT revision, at, action, group_id, actor, fields_json
@@ -180,13 +204,16 @@ class PromptSqliteStore:
                 )
             ]
             return {
-                "revision": row["revision"], "active": active,
-                "drafts": drafts, "draft_bases": bases, "history": history,
+                "revision": row["revision"],
+                "active": active,
+                "drafts": drafts,
+                "draft_bases": bases,
+                "history": history,
             }
 
     def write(self, previous: dict[str, Any], state: dict[str, Any]) -> None:
         old_history = previous["history"]
-        if state["history"][:len(old_history)] != old_history:
+        if state["history"][: len(old_history)] != old_history:
             raise ValueError("Prompt history must remain append-only")
         with closing(self._connect()) as connection, connection:
             cursor = connection.execute(
@@ -195,7 +222,9 @@ class PromptSqliteStore:
                 (state["revision"], self.workspace, previous["revision"]),
             )
             if cursor.rowcount != 1:
-                raise StalePromptRevision("Prompt profile changed; reload before editing")
+                raise StalePromptRevision(
+                    "Prompt profile changed; reload before editing"
+                )
             for key in previous["active"].keys() - state["active"].keys():
                 connection.execute(
                     "DELETE FROM prompt_active WHERE workspace = ? AND prompt_key = ?",
@@ -217,18 +246,28 @@ class PromptSqliteStore:
                 )
             for group, fields in state["drafts"].items():
                 base = state["draft_bases"].get(group, {})
-                if fields != previous["drafts"].get(group) or base != previous["draft_bases"].get(group):
+                if fields != previous["drafts"].get(group) or base != previous[
+                    "draft_bases"
+                ].get(group):
                     connection.execute(
                         """INSERT INTO prompt_drafts (workspace, group_id, fields_json, base_json)
                            VALUES (?, ?, ?, ?)
                            ON CONFLICT (workspace, group_id) DO UPDATE SET
                              fields_json = excluded.fields_json,
                              base_json = excluded.base_json""",
-                        (self.workspace, group, self._encode(fields), self._encode(base)),
+                        (
+                            self.workspace,
+                            group,
+                            self._encode(fields),
+                            self._encode(base),
+                        ),
                     )
             connection.executemany(
                 """INSERT INTO prompt_history
                    (workspace, revision, at, action, group_id, actor, fields_json)
                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (self._history_row(entry) for entry in state["history"][len(old_history):]),
+                (
+                    self._history_row(entry)
+                    for entry in state["history"][len(old_history) :]
+                ),
             )

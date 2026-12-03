@@ -392,7 +392,9 @@ def test_existing_runtime_exit_interrupts_tasks_without_replaying_paid_work(
 
 def test_real_workers_consume_durable_tasks_and_keep_batches_isolated(chain_setup):
     control, policy, *_ = chain_setup
-    batches = [control.create("user", "Batch", key) for key in ("first", "second")]
+    batches = [
+        control.create("user", f"Batch {key}", key) for key in ("first", "second")
+    ]
     service = ChainService(control, policy, actor="user")
     tasks = [
         service.submit(batch["id"], command(batch, kind="distillation"))
@@ -509,7 +511,7 @@ async def test_retrieval_source_requires_matching_batch_and_untampered_publicati
     from tests.extraction.test_batch_retrieval import package
 
     control, policy, *_ = chain_setup
-    a, b = [control.create("user", "Batch", key) for key in ("a", "b")]
+    a, b = [control.create("user", f"Batch {key}", key) for key in ("a", "b")]
 
     async def retrieve(rag, center, settings):
         return package(center)
@@ -757,6 +759,7 @@ async def test_native_ingest_to_retrieval_to_cli_receipt_uses_one_batch_rag(
         ),
         tokenizer=Tokenizer("offline-character", CharacterTokenizer()),
         entity_extract_max_gleaning=0,
+        entity_extraction_use_json=True,
         max_parallel_insert=1,
     )
     await rag.initialize_storages()
@@ -772,7 +775,7 @@ async def test_native_ingest_to_retrieval_to_cli_receipt_uses_one_batch_rag(
     try:
         await asyncio.wait_for(TaskEngine(app, spec, task).execute(), timeout=30)
         result = service.get(batch["id"], task["task_id"])
-        assert result["state"] == "completed", result
+        assert result["state"] == "completed", json.dumps(result, indent=2)
         assert result["result"]["ingest"]["documents"][0]["status"] == "processed"
         assert result["result"]["retrieval"]["package_count"] == 1
         workflow = result["result"]["distillation"]

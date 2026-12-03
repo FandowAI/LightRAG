@@ -287,7 +287,7 @@ async def test_graph_query_supports_the_streaming_answer_path():
 
 
 @pytest.mark.asyncio
-async def test_graph_batch_deduplicates_relations_in_input_order():
+async def test_graph_batch_retains_shared_relations_for_each_root():
     class _BatchRag:
         chunk_entity_relation_graph = _Graph()
         text_chunks = _KV(
@@ -317,21 +317,18 @@ async def test_graph_batch_deduplicates_relations_in_input_order():
     assert [item["entity"] for item in result["results"]] == ["A", "B"]
     second = result["results"][1]["data"]
     assert {item["entity_name"] for item in second["data"]["entities"]} == {
+        "A",
         "B",
         "C",
         "D",
     }
     assert {
         (item["src_id"], item["tgt_id"]) for item in second["data"]["relationships"]
-    } == {("B", "C"), ("B", "D")}
-    assert second["metadata"]["deduplicated_relationships"] == [
-        make_relation_chunk_key("A", "B")
-    ]
-    assert result["metadata"]["unique_relationships"] == 3
+    } == {("A", "B"), ("B", "C"), ("B", "D")}
 
 
 @pytest.mark.asyncio
-async def test_graph_batch_prunes_only_paths_through_an_earlier_root():
+async def test_graph_batch_retains_paths_through_an_earlier_root():
     class _PathGraph(_Graph):
         def __init__(self):
             self.nodes = {
@@ -404,6 +401,9 @@ async def test_graph_batch_prunes_only_paths_through_an_earlier_root():
 
     second = result["results"][1]["data"]
     assert {item["entity_name"] for item in second["data"]["entities"]} == {
+        "A",
+        "B",
+        "C",
         "E",
         "F",
         "G",
@@ -411,13 +411,5 @@ async def test_graph_batch_prunes_only_paths_through_an_earlier_root():
     assert {
         tuple(sorted((item["src_id"], item["tgt_id"])))
         for item in second["data"]["relationships"]
-    } == {("E", "F"), ("E", "G")}
-    assert set(second["metadata"]["deduplicated_relationships"]) == {
-        make_relation_chunk_key("A", "B"),
-        make_relation_chunk_key("B", "C"),
-        make_relation_chunk_key("B", "E"),
-    }
+    } == {("A", "B"), ("B", "C"), ("B", "E"), ("E", "F"), ("E", "G")}
     assert second["metadata"]["skipped_disconnected_relationships"] == []
-    assert result["metadata"]["returned_relationships"] == 8
-    assert result["metadata"]["unique_relationships"] == 6
-    assert result["metadata"]["repeated_relationships"] == 2

@@ -620,6 +620,7 @@ class _FakeLightRAG:
     def __init__(self, **kwargs):
         type(self).last_init_kwargs = dict(kwargs)
         type(self).last_instance = self
+        self.user_prompt_prefix = kwargs.get("user_prompt_prefix", "")
         self.role_config_snapshot = {}
         for role, cfg in (kwargs.get("role_llm_configs") or {}).items():
             metadata = dict(getattr(cfg, "metadata", None) or {})
@@ -638,6 +639,9 @@ class _FakeLightRAG:
         self.rerank_queue_status_snapshot = {}
 
     def register_role_llm_builder(self, _builder) -> None:
+        return None
+
+    def _refresh_addon_params_cache(self) -> None:
         return None
 
     def set_role_llm_metadata(self, _role: str, **_metadata) -> None:

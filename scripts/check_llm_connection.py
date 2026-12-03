@@ -19,7 +19,9 @@ def main() -> None:
     base_url = os.getenv("LLM_BINDING_HOST")
     api_key = os.getenv("LLM_BINDING_API_KEY")
     if not all((model, base_url, api_key)):
-        raise SystemExit("Set LLM_MODEL, LLM_BINDING_HOST, and LLM_BINDING_API_KEY in .env")
+        raise SystemExit(
+            "Set LLM_MODEL, LLM_BINDING_HOST, and LLM_BINDING_API_KEY in .env"
+        )
 
     client = OpenAI(api_key=api_key, base_url=base_url, timeout=60.0)
     response = client.chat.completions.create(
@@ -28,7 +30,9 @@ def main() -> None:
         max_tokens=256,
     )
     choice = response.choices[0]
-    print(f"LLM request succeeded: model={response.model}, finish_reason={choice.finish_reason}")
+    print(
+        f"LLM request succeeded: model={response.model}, finish_reason={choice.finish_reason}"
+    )
     print(choice.message.content or "(No visible text returned)")
 
 

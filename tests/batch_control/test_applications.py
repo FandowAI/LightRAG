@@ -69,7 +69,7 @@ def application(setup, batch, saved):
 
 def test_restart_promotes_only_verified_generation_and_leaves_other_batch_alone(setup):
     control, _, backend, runtime = setup
-    a, b = [control.create("user", "Batch", key) for key in ("a", "b")]
+    a, b = [control.create("user", f"Batch {key}", key) for key in ("a", "b")]
     original = runtime.start(a["id"], a["active"])
     other = runtime.start(b["id"], b["active"])
     saved = desired(control, a)
@@ -135,12 +135,18 @@ def test_apply_waits_for_current_task_and_retires_queued_old_revision(setup):
 
 def test_failed_preflight_retains_verified_old_process_and_reopens_admission(
     setup,
+    monkeypatch,
 ):
     control, _, backend, runtime = setup
     batch = control.create("user", "Batch", "create")
     lease = runtime.start(batch["id"], batch["active"])
-    saved = desired(control, batch, chunking_strategy="unsupported_chunker")
+    saved = desired(control, batch)
     service = application(setup, batch, saved)
+
+    def fail_preflight(*args):
+        raise ValueError("Runtime preflight failed")
+
+    monkeypatch.setattr(service, "preflight", fail_preflight)
     assert service.step(batch["id"], saved["operation"])["state"] == "rolled_back"
     assert backend.signals == [] and runtime.inspect(batch["id"]) == lease
     assert control.registry.get(batch["id"])["active"] == batch["active"]
@@ -249,7 +255,9 @@ def test_real_apply_restarts_only_target_and_commits_after_actual_health_proof(
 
     control, policy, *_ = chain_setup
     runtime = RuntimeSupervisor(control, policy, actor="user")
-    a, b = [control.create("user", "Batch", name) for name in ("first", "second")]
+    a, b = [
+        control.create("user", f"Batch {name}", name) for name in ("first", "second")
+    ]
     before, other = [runtime.start(batch["id"], batch["active"]) for batch in (a, b)]
     try:
         saved = desired(control, a)
@@ -362,7 +370,7 @@ async def test_settings_html_and_assets_preserve_proxy_prefix(tmp_path):
 
     assets = tmp_path / "assets"
     assets.mkdir()
-    (tmp_path / "batch-settings.html").write_text(
+    (tmp_path / "batch-manager.html").write_text(
         '<html><!-- __LIGHTRAG_RUNTIME_CONFIG__ --><script src="./assets/settings.js"></script></html>'
     )
     (assets / "settings.js").write_text("export const settings = true")

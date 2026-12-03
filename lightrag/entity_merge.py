@@ -93,7 +93,9 @@ class EntityMergeManager:
                 "enabled": False,
                 "method": "vector_similarity",
                 "uncertain_policy": "keep_separate",
-                "registry": self.enterprise.registry.public_snapshot() if getattr(self, "enterprise", None) else None,
+                "registry": self.enterprise.registry.public_snapshot()
+                if getattr(self, "enterprise", None)
+                else None,
             },
             "workspace": self.workspace,
             "revision": row["revision"] if row else 0,
@@ -331,13 +333,18 @@ class EntityMergeManager:
         decisions: list[dict[str, Any]] = []
         if not already_resolved:
             resolved, decisions = await self.resolve(chunk_results)
-        status, status_lock = kwargs.get("pipeline_status"), kwargs.get("pipeline_status_lock")
+        status, status_lock = (
+            kwargs.get("pipeline_status"),
+            kwargs.get("pipeline_status_lock"),
+        )
         if status is not None and status_lock is not None:
             async with status_lock:
                 if status.get("cancellation_requested"):
                     from lightrag.exceptions import PipelineCancelledException
 
-                    raise PipelineCancelledException("Cancelled before identity results reached the graph")
+                    raise PipelineCancelledException(
+                        "Cancelled before identity results reached the graph"
+                    )
         await merge_nodes_and_edges(chunk_results=resolved, **kwargs)
         await self.sync_candidates(resolved)
         stats = {
@@ -353,11 +360,22 @@ class EntityMergeManager:
         }
 
         if getattr(self, "enterprise", None):
-            stats.update({
-                reason: sum(item["reason"] == reason for item in decisions)
-                for reason in ("verified_registry", "identity_verified", "separate_scope", "separate_uncertain", "new")
-            })
-            stats.update(identity_decisions=decisions, registry=self.enterprise.registry.public_snapshot())
+            stats.update(
+                {
+                    reason: sum(item["reason"] == reason for item in decisions)
+                    for reason in (
+                        "verified_registry",
+                        "identity_verified",
+                        "separate_scope",
+                        "separate_uncertain",
+                        "new",
+                    )
+                }
+            )
+            stats.update(
+                identity_decisions=decisions,
+                registry=self.enterprise.registry.public_snapshot(),
+            )
         return stats
 
     async def delete_names(self, names: set[str] | list[str]) -> None:

@@ -372,11 +372,7 @@ class BatchManager:
                             encoding="utf-8",
                         )
                         temporary.replace(path)
-                    state = (
-                        "completed"
-                        if packages
-                        else "empty"
-                    )
+                    state = "completed" if packages else "empty"
                     error = None
                 except Exception as exc:
                     packages, state, error = [], "failed", type(exc).__name__

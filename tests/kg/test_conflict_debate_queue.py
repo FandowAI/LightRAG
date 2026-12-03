@@ -275,7 +275,9 @@ async def test_debate_worker_settles_cases_and_sanitizes_provider_errors(
     try:
 
         async def wait_for_result():
-            while not store.topic_publications() or not store.get_case(case_id)["history"]:
+            while (
+                not store.topic_publications() or not store.get_case(case_id)["history"]
+            ):
                 await asyncio.sleep(0.02)
 
         await asyncio.wait_for(wait_for_result(), 5)

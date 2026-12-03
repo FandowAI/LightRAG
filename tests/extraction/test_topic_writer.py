@@ -404,17 +404,31 @@ async def test_chronology_requires_original_sequence_cue(source, permitted):
 
 
 @pytest.mark.asyncio
-async def test_writer_repairs_omitted_competing_amount_even_when_both_ids_cited(monkeypatch):
+async def test_writer_repairs_omitted_competing_amount_even_when_both_ids_cited(
+    monkeypatch,
+):
     monkeypatch.delenv("KNOWLEDGE_REWRITE_REVIEW")
     sources = [
-        {"id": i, "subject": "材料预算", "predicate": "单次上限", "value": value,
-         "quote": f"纪要记载材料预算的单次上限为{value}。"}
+        {
+            "id": i,
+            "subject": "材料预算",
+            "predicate": "单次上限",
+            "value": value,
+            "quote": f"纪要记载材料预算的单次上限为{value}。",
+        }
         for i, value in [(5, "500元"), (7, "1,500元")]
     ]
-    bad = brief(review_needed=False, unverified_pairs=[], sentences=[
-        {"text": "会议规定上限为1500元。", "evidence_ids": [5, 7]}
-    ])
-    good = {**bad, "sentences": [{"text": "一份纪要记为500元，另一份记为1500元。", "evidence_ids": [5, 7]}]}
+    bad = brief(
+        review_needed=False,
+        unverified_pairs=[],
+        sentences=[{"text": "会议规定上限为1500元。", "evidence_ids": [5, 7]}],
+    )
+    good = {
+        **bad,
+        "sentences": [
+            {"text": "一份纪要记为500元，另一份记为1500元。", "evidence_ids": [5, 7]}
+        ],
+    }
     model = AsyncMock(side_effect=as_json(bad, good))
     result = await generate_topic_report("单次上限是多少？", sources, model)
     assert result["sentences"] == good["sentences"]
@@ -428,11 +442,19 @@ async def test_unresolved_opposite_accounts_cannot_share_only_one_claim(monkeypa
         {"id": i, "value": value, "quote": f"纪要记载{value}自选期限。"}
         for i, value in [(5, "允许"), (7, "不允许")]
     ]
-    bad = brief(review_needed=False, unverified_pairs=[[5, 7]], sentences=[
-        {"text": "该会议不允许自选期限。", "evidence_ids": [5, 7]}
-    ])
-    good = {**bad, "unverified_pairs": [], "sentences": [{"text": "一份纪要记为可以自选期限。", "evidence_ids": [5]},
-                                 {"text": "另一份纪要记为不能自选期限。", "evidence_ids": [7]}]}
+    bad = brief(
+        review_needed=False,
+        unverified_pairs=[[5, 7]],
+        sentences=[{"text": "该会议不允许自选期限。", "evidence_ids": [5, 7]}],
+    )
+    good = {
+        **bad,
+        "unverified_pairs": [],
+        "sentences": [
+            {"text": "一份纪要记为可以自选期限。", "evidence_ids": [5]},
+            {"text": "另一份纪要记为不能自选期限。", "evidence_ids": [7]},
+        ],
+    }
     model = AsyncMock(side_effect=as_json(bad, good))
     result = await generate_topic_report("可以自选期限吗？", sources, model)
     assert model.await_count == 2

@@ -5747,8 +5747,12 @@ class _PipelineMixin:
                     )
 
                 chunks = build_chunks_dict_from_chunking_result(
-                    chunking_result, doc_id=doc_id, file_path=file_path,
-                    source_text=content if getattr(self, "conflict_governance", None) else None,
+                    chunking_result,
+                    doc_id=doc_id,
+                    file_path=file_path,
+                    source_text=content
+                    if getattr(self, "conflict_governance", None)
+                    else None,
                 )
 
                 if not chunks:

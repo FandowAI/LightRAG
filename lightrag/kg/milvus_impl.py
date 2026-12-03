@@ -2783,8 +2783,12 @@ class MilvusVectorDBStorage(BaseVectorStorage):
             gate.release_read()
 
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None,
-        *, filter_expr: str | None = None,
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        *,
+        filter_expr: str | None = None,
     ) -> list[dict[str, Any]]:
         """Similarity search against the persisted Milvus collection.
 

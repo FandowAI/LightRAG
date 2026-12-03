@@ -106,6 +106,7 @@ def test_actual_legacy_transfer_preserves_data_backups_and_writer_ownership(
         WORKSPACE="legacy",
         WORKING_DIR=str(root.parent),
         INPUT_DIR=str(inputs),
+        RERANK_BINDING="null",
         LOG_DIR=str(directory / "logs"),
         LIGHTRAG_API_KEY="synthetic-source-key",
         EXTRACT_OPENAI_LLM_TEMPERATURE="0.25",

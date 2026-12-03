@@ -85,7 +85,7 @@ def test_the_refusal_names_why_a_rolling_change_is_not_an_option(
     assert "rolling" in str(excinfo.value)
 
 
-def test_an_args_object_without_the_field_is_refused_too():
+def test_an_args_object_without_the_field_is_refused_too(server_args):
     """No usable name is no usable name, however it came to be missing.
 
     ``create_app`` tolerates a missing ``default_ui`` because that one is a
@@ -95,9 +95,9 @@ def test_an_args_object_without_the_field_is_refused_too():
     The server's own parser always sets the field, so nothing real is caught by
     the difference.
     """
-    from argparse import Namespace
-
     from lightrag.api.lightrag_server import create_app
 
+    args = server_args()
+    del args.embedding_model
     with pytest.raises(SystemExit, match="EMBEDDING_MODEL"):
-        create_app(Namespace())
+        create_app(args)

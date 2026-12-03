@@ -15,14 +15,19 @@ CREATE INDEX IF NOT EXISTS issue_reviews_status ON issue_membership_reviews(stat
 """
 
 
-_UNIVERSAL = re.compile(r"全体(?:员工|职工|人员)|所有(?:员工|职工)|全公司|全员|公司范围")
-_UNIT = re.compile(r"(?:销售|运营|研发|人事|行政|财务|采购|法务|生产|技术|客服|市场|仓储)[一二三四五六七八九十\d]*(?:部门|部|组|中心)")
+_UNIVERSAL = re.compile(
+    r"全体(?:员工|职工|人员)|所有(?:员工|职工)|全公司|全员|公司范围"
+)
+_UNIT = re.compile(
+    r"(?:销售|运营|研发|人事|行政|财务|采购|法务|生产|技术|客服|市场|仓储)[一二三四五六七八九十\d]*(?:部门|部|组|中心)"
+)
 
 
 def distinct_organizational_scope(left, right):
     a, b = set(_UNIT.findall(left)), set(_UNIT.findall(right))
     return bool(
-        (a and _UNIVERSAL.search(right)) or (b and _UNIVERSAL.search(left))
+        (a and _UNIVERSAL.search(right))
+        or (b and _UNIVERSAL.search(left))
         or (a and b and a.isdisjoint(b))
     )
 

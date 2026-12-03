@@ -45,6 +45,8 @@ def test_existing_prompt_admin_override_is_migrated(tmp_path):
         )
         connection.commit()
 
-    active = PromptCatalog(path, "workspace").ensure_keyword_prompt("new default", ["example"])
+    active = PromptCatalog(path, "workspace").ensure_keyword_prompt(
+        "new default", ["example"]
+    )
 
     assert active["keywords_extraction"] == "old override"

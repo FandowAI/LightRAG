@@ -91,7 +91,14 @@ async def test_public_retrieval_follows_automatic_rewrite_and_withdrawal(
         monkeypatch.setattr(rag, "conflict_governance", service)
         service.backfill_state = "complete"
         service.topic_history.complete = AsyncMock(
-            side_effect=[json.dumps(reply) for reply in ({**report, "review_needed": True, "unverified_pairs": []}, critique, final)]
+            side_effect=[
+                json.dumps(reply)
+                for reply in (
+                    {**report, "review_needed": True, "unverified_pairs": []},
+                    critique,
+                    final,
+                )
+            ]
         )
         app = FastAPI()
         app.include_router(query_routes.create_query_routes(rag))

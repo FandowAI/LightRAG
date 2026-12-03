@@ -119,9 +119,11 @@ def test_debate_is_authenticated_and_separate_from_decisions():
         get_debate=AsyncMock(side_effect=KeyError(7)),
     )
     app = FastAPI()
-    app.include_router(create_knowledge_conflict_routes(
-        SimpleNamespace(conflict_governance=service), api_key="test-key"
-    ))
+    app.include_router(
+        create_knowledge_conflict_routes(
+            SimpleNamespace(conflict_governance=service), api_key="test-key"
+        )
+    )
     client = TestClient(app)
     url = "/knowledge-conflicts/cases/7/debate"
     assert client.post(url).status_code in {401, 403}

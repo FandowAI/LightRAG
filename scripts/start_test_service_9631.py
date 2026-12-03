@@ -23,10 +23,7 @@ from release.candidate9631 import verify_candidate
 
 PROJECT = Path(__file__).resolve().parents[1]
 SERVICE = PROJECT.parent / "test-services" / "lightrag-9631"
-RELEASE = (
-    PROJECT.parent
-    / "config/validation/batch-flow-ui-20261105/release"
-)
+RELEASE = PROJECT.parent / "config/validation/batch-flow-ui-20261105/release"
 PORT = 9631
 WORKSPACE = "h200_lightrag_test_9631"
 LEGACY_BOOTSTRAP = "import sys; sys.path.insert(0,sys.argv.pop(1)); from lightrag.api.lightrag_server import main; main()"

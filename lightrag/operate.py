@@ -79,7 +79,11 @@ from lightrag.chunk_schema import (
 from lightrag.prompt import PROMPTS, resolve_entity_extraction_prompt_profile
 from lightrag.prompt_admin_cache import prompt_admin_cache_digest
 from lightrag.enterprise_knowledge import (
-    parsed_metadata, metadata_for_graph, surviving_metadata, remap_cached_fragments, knowledge_context,
+    parsed_metadata,
+    metadata_for_graph,
+    surviving_metadata,
+    remap_cached_fragments,
+    knowledge_context,
 )
 from lightrag.constants import (
     GRAPH_FIELD_SEP,
@@ -1299,7 +1303,10 @@ async def rebuild_knowledge_from_chunks(
     for pair in relationships_to_rebuild:
         canonical_names.update(pair)
     identity_errors = await remap_cached_fragments(
-        chunk_entities, chunk_relationships, canonical_names, knowledge_graph_inst,
+        chunk_entities,
+        chunk_relationships,
+        canonical_names,
+        knowledge_graph_inst,
         strict=rebuild_policy == "rollback",
     )
 
@@ -2598,9 +2605,13 @@ async def _merge_nodes_then_upsert(
                 )
                 existing_node_data = dict(already_node)
                 facts = metadata_for_graph(all_fact_rows, already_node, full_source_ids)
-                if any(existing_node_data.get(key) != value for key, value in facts.items()):
+                if any(
+                    existing_node_data.get(key) != value for key, value in facts.items()
+                ):
                     existing_node_data.update(facts)
-                    await knowledge_graph_inst.upsert_node(entity_name, existing_node_data)
+                    await knowledge_graph_inst.upsert_node(
+                        entity_name, existing_node_data
+                    )
                 return existing_node_data
             else:
                 logger.error(
@@ -2775,7 +2786,9 @@ async def _merge_nodes_then_upsert(
             truncate=truncation_info,
         )
 
-        node_data.update(metadata_for_graph(all_fact_rows, already_node, full_source_ids))
+        node_data.update(
+            metadata_for_graph(all_fact_rows, already_node, full_source_ids)
+        )
 
         # Construct and verify the VDB payload BEFORE the first graph
         # mutation: if truncation fails (a deterministic, non-retryable
@@ -4254,7 +4267,9 @@ async def extract_entities(
                 "entity_continue_extraction_user_prompt"
             ].format(**{**context_base, "input_text": content})
 
-        joint_issues = use_json_extraction and global_config.get("joint_issue_extraction")
+        joint_issues = use_json_extraction and global_config.get(
+            "joint_issue_extraction"
+        )
         if joint_issues:
             from lightrag.conflict_governance.joint_extraction import JOINT_INSTRUCTION
 
@@ -4758,9 +4773,7 @@ def _tracked_chunk_ids(
     if has_chunk_tracking_row(tracking):
         chunk_ids = tracking["chunk_ids"]
     elif isinstance(fallback_source_id, str):
-        chunk_ids = split_string_by_multi_markers(
-            fallback_source_id, [GRAPH_FIELD_SEP]
-        )
+        chunk_ids = split_string_by_multi_markers(fallback_source_id, [GRAPH_FIELD_SEP])
     else:
         chunk_ids = []
 
@@ -5026,7 +5039,9 @@ async def _project_graph_query_chunks(
     rows = {
         "entities_context": entities,
         "relations_context": relations,
-        "entity_id_to_original": {r["entity"]: node_records[r["entity"]] for r in entities},
+        "entity_id_to_original": {
+            r["entity"]: node_records[r["entity"]] for r in entities
+        },
         "relation_id_to_original": {
             (r["entity1"], r["entity2"]): edge_records[(r["entity1"], r["entity2"])]
             for r in relations
@@ -5066,8 +5081,13 @@ async def _graph_raw_data_from_traversal(
     )
     if rewrite_config and rewrite_config.get("knowledge_rewrite_resolver") is not None:
         chunks = await _project_graph_query_chunks(
-            chunks, rewrite_config, query_param, entities_context, relations_context,
-            entity_id_to_original, relation_id_to_original,
+            chunks,
+            rewrite_config,
+            query_param,
+            entities_context,
+            relations_context,
+            entity_id_to_original,
+            relation_id_to_original,
         )
     deduplicated_chunks: list[str] = []
     if exclude_chunk_ids:
@@ -5262,8 +5282,13 @@ async def graph_query(
 
     if global_config.get("knowledge_rewrite_resolver") is not None:
         chunks = await _project_graph_query_chunks(
-            chunks, global_config, query_param, entities_context, relations_context,
-            entity_id_to_original, relation_id_to_original,
+            chunks,
+            global_config,
+            query_param,
+            entities_context,
+            relations_context,
+            entity_id_to_original,
+            relation_id_to_original,
         )
 
     # Graph mode intentionally ignores the vector/rerank chunk controls. Token
@@ -5602,7 +5627,11 @@ async def kg_query(
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),
-        *(("\n<prompt_admin>\n", prompt_admin_cache_digest()) if prompt_admin_cache_digest() else ()),
+        *(
+            ("\n<prompt_admin>\n", prompt_admin_cache_digest())
+            if prompt_admin_cache_digest()
+            else ()
+        ),
     )
 
     cached_result = await handle_cache(
@@ -5851,7 +5880,11 @@ async def extract_keywords_only(
         language,
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),
-        *(("\n<prompt_admin>\n", prompt_admin_cache_digest()) if prompt_admin_cache_digest() else ()),
+        *(
+            ("\n<prompt_admin>\n", prompt_admin_cache_digest())
+            if prompt_admin_cache_digest()
+            else ()
+        ),
     )
     cached_result = await handle_cache(
         hashing_kv, args_hash, text, param.mode, cache_type="keywords"
@@ -7757,7 +7790,9 @@ async def naive_query(
     if global_config.get("enable_content_headings", False):
         await _attach_content_headings(chunks, text_chunks_db)
     total_chunks_found = len(chunks)
-    chunks = await _project_knowledge_rewrites(chunks, global_config, query, query_param)
+    chunks = await _project_knowledge_rewrites(
+        chunks, global_config, query, query_param
+    )
     if not chunks:
         logger.info(
             "[naive_query] No relevant document chunks found; returning no-result."
@@ -7908,7 +7943,11 @@ async def naive_query(
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),
-        *(("\n<prompt_admin>\n", prompt_admin_cache_digest()) if prompt_admin_cache_digest() else ()),
+        *(
+            ("\n<prompt_admin>\n", prompt_admin_cache_digest())
+            if prompt_admin_cache_digest()
+            else ()
+        ),
     )
     cached_result = await handle_cache(
         answer_cache_kv, args_hash, user_query, query_param.mode, cache_type="query"

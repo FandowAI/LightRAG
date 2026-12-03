@@ -152,7 +152,9 @@ class SourceProcess:
             raise Conflict("Source process is not visible in this host/PID namespace")
         try:
             process = psutil.Process(observation["pid"])
-            identity = compare_process_identity(process, observation["process_identity"])
+            identity = compare_process_identity(
+                process, observation["process_identity"]
+            )
             if identity != "match":
                 if gone_ok and identity == "reused":
                     return None

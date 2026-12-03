@@ -87,7 +87,9 @@ def build_graph(run: dict, entity_rows: list[dict], responses: dict) -> dict:
         edge["chunks"] = sorted(edge["chunks"])
     return {
         "nodes": sorted(nodes.values(), key=lambda item: item["id"]),
-        "edges": sorted(edges.values(), key=lambda item: (item["source"], item["target"])),
+        "edges": sorted(
+            edges.values(), key=lambda item: (item["source"], item["target"])
+        ),
     }
 
 
@@ -96,10 +98,14 @@ def main() -> None:
     runs = {}
     entities = {}
     for doc_index, label in ((1, "原版"), (2, "标题修复版")):
-        source = ROOT / "data" / (
-            "20250620高管茶话会.md"
-            if doc_index == 1
-            else "20250620高管茶话会标题修复版.md"
+        source = (
+            ROOT
+            / "data"
+            / (
+                "20250620高管茶话会.md"
+                if doc_index == 1
+                else "20250620高管茶话会标题修复版.md"
+            )
         )
         docs.append(
             {
@@ -112,7 +118,11 @@ def main() -> None:
         for strategy in "FRVP":
             key = f"doc{doc_index}_{strategy}"
             runs[key] = load(RESULTS / "runs" / f"{key}.json")
-            entities[key] = load(RESULTS / "entities" / f"{label if doc_index == 1 else '修复版'}-{strategy}.json")
+            entities[key] = load(
+                RESULTS
+                / "entities"
+                / f"{label if doc_index == 1 else '修复版'}-{strategy}.json"
+            )
 
     responses = {}
     for run in runs.values():
@@ -122,8 +132,7 @@ def main() -> None:
                 responses[key] = load(RESULTS / "responses" / f"{key}.json")
 
     graphs = {
-        key: build_graph(run, entities[key], responses)
-        for key, run in runs.items()
+        key: build_graph(run, entities[key], responses) for key, run in runs.items()
     }
 
     data = {

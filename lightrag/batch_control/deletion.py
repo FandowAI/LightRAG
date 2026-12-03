@@ -17,7 +17,9 @@ def _delete_graph(workspace: str) -> int:
         auth=(os.environ["NEO4J_USERNAME"], os.environ["NEO4J_PASSWORD"]),
     ) as driver:
         driver.verify_connectivity()
-        with driver.session(database=os.environ.get("NEO4J_DATABASE", "neo4j")) as session:
+        with driver.session(
+            database=os.environ.get("NEO4J_DATABASE", "neo4j")
+        ) as session:
             record = session.run(
                 f"MATCH (n:`{workspace}`) DETACH DELETE n RETURN count(n) AS deleted"
             ).single()
@@ -59,14 +61,10 @@ def _delete_registry(paths, batch_id: str) -> None:
         db.execute("BEGIN IMMEDIATE")
         tables = [
             row[0]
-            for row in db.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            )
+            for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
         ]
         for table in tables:
-            columns = {
-                row[1] for row in db.execute(f'PRAGMA table_info("{table}")')
-            }
+            columns = {row[1] for row in db.execute(f'PRAGMA table_info("{table}")')}
             if "batch" in columns:
                 db.execute(f'DELETE FROM "{table}" WHERE batch=?', (batch_id,))
         if "batches" in tables:

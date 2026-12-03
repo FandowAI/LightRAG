@@ -40,7 +40,9 @@ def main() -> None:
     suffix = f"-chunk-{args.chunk_index:03d}"
     matches = [(key, value) for key, value in chunks.items() if key.endswith(suffix)]
     if len(matches) != 1:
-        raise SystemExit(f"Expected one stored chunk ending in {suffix}, found {len(matches)}")
+        raise SystemExit(
+            f"Expected one stored chunk ending in {suffix}, found {len(matches)}"
+        )
     chunk_id, chunk = matches[0]
     content = chunk["content"]
     max_tokens = args.max_tokens or int(
@@ -81,7 +83,9 @@ def main() -> None:
     )
     start = time.monotonic()
     try:
-        request_options = {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
+        request_options = (
+            {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
+        )
         response = client.chat.completions.create(
             model=os.environ["LLM_MODEL"],
             messages=[
@@ -94,8 +98,7 @@ def main() -> None:
         )
     except Exception as exc:
         print(
-            f"Failed after {time.monotonic() - start:.1f}s: "
-            f"{type(exc).__name__}: {exc}"
+            f"Failed after {time.monotonic() - start:.1f}s: {type(exc).__name__}: {exc}"
         )
         raise SystemExit(1) from None
     choice = response.choices[0]

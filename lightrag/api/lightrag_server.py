@@ -70,7 +70,9 @@ from lightrag.parser.routing import (
     validate_smart_heading_dependencies,
 )
 from lightrag.parser.external.mineru.cache import MinerUParserOptions
-from lightrag.api.routers.knowledge_conflict_routes import create_knowledge_conflict_routes
+from lightrag.api.routers.knowledge_conflict_routes import (
+    create_knowledge_conflict_routes,
+)
 from lightrag.api.routers.query_routes import create_query_routes
 from lightrag.api.routers.data_workflow_routes import create_data_workflow_routes
 from lightrag.integrations.data_workflow.service import DataWorkflowService
@@ -2647,7 +2649,9 @@ def create_app(args):
         args.workspace,
         batch_lookup=lambda batch_id: resolve_batch(rag, batch_id),
     )
-    app.include_router(create_data_workflow_routes(app.state.data_workflow_service, api_key))
+    app.include_router(
+        create_data_workflow_routes(app.state.data_workflow_service, api_key)
+    )
     app.include_router(create_graph_routes(rag, api_key))
     app.include_router(create_knowledge_conflict_routes(rag, api_key))
     if entity_merge is not None:

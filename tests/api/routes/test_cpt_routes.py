@@ -172,8 +172,13 @@ def test_real_snapshot_exposes_coverage_and_source_mapped_cpt_text(tmp_path):
         layout = docs.json()
         assert layout["snapshot_id"] == result["snapshot_id"]
         assert layout["document_snapshot_id"]
-        assert [d["text"] for d in layout["documents"]] == [paragraph + untouched, original]
-        assert client.get(f"{BASE}/export?layout=bad", headers=HEADERS).status_code == 422
+        assert [d["text"] for d in layout["documents"]] == [
+            paragraph + untouched,
+            original,
+        ]
+        assert (
+            client.get(f"{BASE}/export?layout=bad", headers=HEADERS).status_code == 422
+        )
 
 
 @pytest.mark.parametrize("separate", [False, True])

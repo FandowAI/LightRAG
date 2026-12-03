@@ -34,7 +34,9 @@ def render(profile: dict) -> dict[str, str]:
             rag.get("enable_llm_cache_for_entity_extract", True)
         ).lower(),
         "EMBEDDING_SEND_DIM": str(rag.get("embedding_send_dim", False)).lower(),
-        "PROMPT_DIR": str(profile.get("prompt_dir", "/root/MasterRAG/LightRAG/prompts")),
+        "PROMPT_DIR": str(
+            profile.get("prompt_dir", "/root/MasterRAG/LightRAG/prompts")
+        ),
     }
     for key in ("entity_type_prompt_file", "identity_registry_file"):
         if rag.get(key):
@@ -44,7 +46,13 @@ def render(profile: dict) -> dict[str, str]:
                 else "ENTITY_IDENTITY_REGISTRY_FILE"
             ] = str(rag[key])
     if rag.get("legacy_parser_selector"):
-        native_selector = {"token": "F", "fixed_token": "F", "recursive_character": "R", "semantic_vector": "V", "paragraph_semantic": "P"}[rag.get("chunking_strategy", "paragraph_semantic")]
+        native_selector = {
+            "token": "F",
+            "fixed_token": "F",
+            "recursive_character": "R",
+            "semantic_vector": "V",
+            "paragraph_semantic": "P",
+        }[rag.get("chunking_strategy", "paragraph_semantic")]
         selector = rag["legacy_parser_selector"]
         result["LIGHTRAG_PARSER"] = (
             f"*:{rag.get('parse_engine', 'native')}-te{native_selector},*:legacy-{selector}"

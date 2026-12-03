@@ -90,7 +90,11 @@ def _create_app(monkeypatch, *, supports_think: bool):
     initialize_config(args, force=True)
 
     with patch("lightrag.api.lightrag_server.LightRAG") as mock_rag:
-        mock_rag.return_value = MagicMock()
+        mock_rag.return_value = MagicMock(
+            user_prompt_prefix="",
+            addon_params={},
+            _entity_extraction_prompt_profile=None,
+        )
         from lightrag.api.lightrag_server import create_app
 
         return create_app(args)

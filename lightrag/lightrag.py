@@ -692,7 +692,9 @@ def _knowledge_query_options(rag: LightRAG) -> dict[str, Any]:
     if store is None:
         return {}
     return {
-        "knowledge_rewrite_resolver": partial(asyncio.to_thread, store.resolve_rewrite_chunks),
+        "knowledge_rewrite_resolver": partial(
+            asyncio.to_thread, store.resolve_rewrite_chunks
+        ),
         "knowledge_rewrite_entity_chunks": rag.entity_chunks,
         "knowledge_rewrite_relation_chunks": rag.relation_chunks,
     }
@@ -1387,7 +1389,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     """
 
     enable_knowledge_conflicts: bool = field(
-        default_factory=lambda: get_env_value("ENABLE_KNOWLEDGE_CONFLICTS", False, bool),
+        default_factory=lambda: get_env_value(
+            "ENABLE_KNOWLEDGE_CONFLICTS", False, bool
+        ),
         kw_only=True,
     )
     """Extract competing source claims in an independent workspace queue."""
@@ -1615,9 +1619,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             templates["keywords_extraction_examples"],
         )
         PROMPTS["keywords_extraction"] = active["keywords_extraction"]
-        PROMPTS["keywords_extraction_examples"] = active[
-            "keywords_extraction_examples"
-        ]
+        PROMPTS["keywords_extraction_examples"] = active["keywords_extraction_examples"]
         set_prompt_admin_cache_digest(catalog.active_digest())
 
     def _ensure_addon_params_cache(self) -> None:
@@ -2097,11 +2099,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             if self.enable_knowledge_conflicts or path.is_file():
                 from lightrag.conflict_governance.store import GovernanceStore
 
-                self._knowledge_rewrite_store = await asyncio.to_thread(GovernanceStore, path)
+                self._knowledge_rewrite_store = await asyncio.to_thread(
+                    GovernanceStore, path
+                )
             if self.enable_knowledge_conflicts:
                 from lightrag.conflict_governance.service import ConflictGovernance
 
-                self.conflict_governance = ConflictGovernance(self, self._knowledge_rewrite_store)
+                self.conflict_governance = ConflictGovernance(
+                    self, self._knowledge_rewrite_store
+                )
                 self.conflict_governance.start()
             self._storages_status = StoragesStatus.INITIALIZED
             logger.debug("All storage types initialized")
@@ -2916,9 +2922,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     # consuming side by contract: candidates are a superset,
                     # and purge/commit treat absent objects as no-ops.
                     merge_manager = getattr(self, "entity_merge", None)
-                    async with (merge_manager.lock() if merge_manager else nullcontext()):
+                    async with merge_manager.lock() if merge_manager else nullcontext():
                         if merge_manager and chunk_results:
-                            chunk_results, _ = await merge_manager.resolve(chunk_results)
+                            chunk_results, _ = await merge_manager.resolve(
+                                chunk_results
+                            )
                         candidate_entities, candidate_relations = (
                             collect_kg_merge_candidates(chunk_results or [])
                         )
@@ -2965,9 +2973,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         # rows only at commit. Create mode uses the merge's normal
                         # write-ahead anchor prewrite.
                         if getattr(self, "conflict_governance", None) is not None:
-                            await self.conflict_governance.stage(doc_key, file_path, inserting_chunks)
+                            await self.conflict_governance.stage(
+                                doc_key, file_path, inserting_chunks
+                            )
                         if chunk_results:
-                            merge_func = merge_manager.merge_unlocked if merge_manager else merge_nodes_and_edges
+                            merge_func = (
+                                merge_manager.merge_unlocked
+                                if merge_manager
+                                else merge_nodes_and_edges
+                            )
                             await merge_func(
                                 chunk_results=chunk_results,
                                 **({"already_resolved": True} if merge_manager else {}),

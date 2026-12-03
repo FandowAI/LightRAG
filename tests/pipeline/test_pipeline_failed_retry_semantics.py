@@ -177,15 +177,18 @@ def test_targeted_manual_retry_only_processes_selected_failed_documents(tmp_path
 
             extract.fail = False
             request_id = uuid4().hex
-            assert ingress.request_manual_retry(
-                request_id,
-                PipelineIngressMessage(
-                    kind="rescan",
-                    retry_failed=True,
-                    request_id=request_id,
-                    retry_doc_ids=(selected_id,),
-                ),
-            ) is ManualRetryPublishResult.ACCEPTED
+            assert (
+                ingress.request_manual_retry(
+                    request_id,
+                    PipelineIngressMessage(
+                        kind="rescan",
+                        retry_failed=True,
+                        request_id=request_id,
+                        retry_doc_ids=(selected_id,),
+                    ),
+                )
+                is ManualRetryPublishResult.ACCEPTED
+            )
             await rag.apipeline_process_enqueue_documents()
 
             assert await _status_of(rag, selected_id) == DocStatus.PROCESSED.value

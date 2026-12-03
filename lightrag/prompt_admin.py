@@ -95,8 +95,16 @@ class PromptAdmin:
         self.legacy_path = Path(working_dir) / "prompt_admin" / f"{suffix}.json"
         self._title_block = title_block
         self.project_defaults: dict[str, Any] = {
-            **{key: value for key, value in _BUILTIN_PROMPTS.items() if key in self.keys},
-            **{key: value for key, value in _BUILTIN_MULTIMODAL.items() if key in self.keys},
+            **{
+                key: value
+                for key, value in _BUILTIN_PROMPTS.items()
+                if key in self.keys
+            },
+            **{
+                key: value
+                for key, value in _BUILTIN_MULTIMODAL.items()
+                if key in self.keys
+            },
             "docx_title_system": _BUILTIN_TITLE_SYSTEM,
             "docx_title_user": _BUILTIN_TITLE_USER,
             "user_prompt_prefix": "",
@@ -120,19 +128,23 @@ class PromptAdmin:
                     else original.rstrip()
                 )
                 explicitly_configured = external_profile or (
-                    key == "default_entity_types_guidance" and "entity_types_guidance" in addon_params
+                    key == "default_entity_types_guidance"
+                    and "entity_types_guidance" in addon_params
                 )
                 if profile_key in resolved_profile and (
-                    explicitly_configured or resolved_profile[profile_key] != builtin_profile_value
+                    explicitly_configured
+                    or resolved_profile[profile_key] != builtin_profile_value
                 ):
                     self.defaults[key] = deepcopy(resolved_profile[profile_key])
         self.store = PromptSqliteStore(working_dir, workspace, self.legacy_path)
         self.path = self.store.path
-        self._state = self.store.initialize({
-            "en": self.project_defaults,
-            "zh": self.zh_defaults,
-            "configured": self.defaults,
-        })
+        self._state = self.store.initialize(
+            {
+                "en": self.project_defaults,
+                "zh": self.zh_defaults,
+                "configured": self.defaults,
+            }
+        )
         self.catalog = PromptCatalog(self.path, workspace)
         migrated_keyword = {
             key: self._state["active"][key]
@@ -143,7 +155,9 @@ class PromptAdmin:
             self.defaults["keywords_extraction"],
             self.defaults["keywords_extraction_examples"],
             migrated_content=(
-                migrated_keyword if len(migrated_keyword) == len(GROUPS["keywords"]) else None
+                migrated_keyword
+                if len(migrated_keyword) == len(GROUPS["keywords"])
+                else None
             ),
         )
         for key in GROUPS["keywords"]:
@@ -154,25 +168,36 @@ class PromptAdmin:
                 self._state["active"][key] = deepcopy(value)
         for key, value in self._state["active"].items():
             self._validate_field(key, value)
-        if not isinstance(self._state["drafts"], dict) or not isinstance(self._state["draft_bases"], dict):
+        if not isinstance(self._state["drafts"], dict) or not isinstance(
+            self._state["draft_bases"], dict
+        ):
             raise ValueError("Invalid prompt editor drafts")
         if not isinstance(self._state["history"], list):
             raise ValueError("Invalid prompt editor history")
         # Older profiles stored only the continue prompt in a gleaning draft.
         # Fill newly exposed inherited fields from the current active version.
         for group, fields in self._state["drafts"].items():
-            if group not in GROUPS or not isinstance(fields, dict) or not set(fields).issubset(GROUPS[group]):
+            if (
+                group not in GROUPS
+                or not isinstance(fields, dict)
+                or not set(fields).issubset(GROUPS[group])
+            ):
                 raise ValueError(f"Invalid prompt editor draft: {group}")
             base = self._state["draft_bases"].get(group)
             if base is None:
-                base = {key: self._state["active"].get(key, self.defaults[key]) for key in GROUPS[group]}
+                base = {
+                    key: self._state["active"].get(key, self.defaults[key])
+                    for key in GROUPS[group]
+                }
             if not isinstance(base, dict) or not set(base).issubset(GROUPS[group]):
                 raise ValueError(f"Invalid prompt editor draft base: {group}")
             self._state["draft_bases"][group] = {
-                key: base.get(key, self._state["active"].get(key, self.defaults[key])) for key in GROUPS[group]
+                key: base.get(key, self._state["active"].get(key, self.defaults[key]))
+                for key in GROUPS[group]
             }
             self._state["drafts"][group] = {
-                key: fields.get(key, self._state["active"].get(key, self.defaults[key])) for key in GROUPS[group]
+                key: fields.get(key, self._state["active"].get(key, self.defaults[key]))
+                for key in GROUPS[group]
             }
             self._validate_group(group, self._state["drafts"][group])
         self._apply_active()
@@ -186,8 +211,10 @@ class PromptAdmin:
             raise ValueError(f"Unknown prompt field: {key}")
         original = self.defaults[key]
         if isinstance(original, list):
-            if not isinstance(value, list) or not value or any(
-                not isinstance(item, str) or not item.strip() for item in value
+            if (
+                not isinstance(value, list)
+                or not value
+                or any(not isinstance(item, str) or not item.strip() for item in value)
             ):
                 raise ValueError(f"{key} must be a nonempty list of strings")
             if any(len(item) > _MAX_FIELD_CHARS for item in value):
@@ -202,15 +229,21 @@ class PromptAdmin:
                             entity_types_guidance="Types",
                         )
                     except (KeyError, IndexError, ValueError) as exc:
-                        raise ValueError(f"Invalid placeholders in {key}: {exc}") from exc
+                        raise ValueError(
+                            f"Invalid placeholders in {key}: {exc}"
+                        ) from exc
             return
         if not isinstance(value, str) or len(value) > _MAX_FIELD_CHARS:
-            raise ValueError(f"{key} must be a string of at most {_MAX_FIELD_CHARS} characters")
+            raise ValueError(
+                f"{key} must be a string of at most {_MAX_FIELD_CHARS} characters"
+            )
         if key != "user_prompt_prefix" and not value.strip():
             raise ValueError(f"{key} cannot be empty")
         if key in _PLAIN or key == "docx_title_system":
             return
-        original_fields = {name for _, name, _, _ in Formatter().parse(original) if name}
+        original_fields = {
+            name for _, name, _, _ in Formatter().parse(original) if name
+        }
         try:
             actual_fields = {name for _, name, _, _ in Formatter().parse(value) if name}
         except ValueError as exc:
@@ -236,7 +269,12 @@ class PromptAdmin:
             raise PromptEditorConflict(str(exc)) from exc
 
     def _record_history(
-        self, state: dict[str, Any], group: str, action: str, fields: dict[str, Any], actor: str
+        self,
+        state: dict[str, Any],
+        group: str,
+        action: str,
+        fields: dict[str, Any],
+        actor: str,
     ) -> None:
         state["history"] = [
             *self._state["history"],
@@ -254,7 +292,11 @@ class PromptAdmin:
         if group not in GROUPS:
             raise ValueError(f"Unknown prompt group: {group}")
         with self._lock:
-            return [deepcopy(entry) for entry in reversed(self._state["history"]) if entry.get("group") == group]
+            return [
+                deepcopy(entry)
+                for entry in reversed(self._state["history"])
+                if entry.get("group") == group
+            ]
 
     def _apply_active(self) -> None:
         active = self._state["active"]
@@ -284,44 +326,99 @@ class PromptAdmin:
             ):
                 if key in active:
                     profile[profile_key] = deepcopy(active[key])
-        effective = {key: active.get(key, default) for key, default in self.defaults.items()}
+        effective = {
+            key: active.get(key, default) for key, default in self.defaults.items()
+        }
         set_prompt_admin_cache_digest(
-            hashlib.sha256(json.dumps(effective, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            hashlib.sha256(
+                json.dumps(effective, sort_keys=True, ensure_ascii=False).encode()
+            ).hexdigest()
         )
 
     def _status(self, group: str) -> dict[str, str]:
         md = resolve_parser_directives("example.md", require_external_endpoint=False)
-        docx = resolve_parser_directives("example.docx", require_external_endpoint=False)
+        docx = resolve_parser_directives(
+            "example.docx", require_external_endpoint=False
+        )
         json_mode = bool(self.rag.entity_extraction_use_json)
         if group in {"table_analysis", "equation_analysis", "image_analysis"}:
-            option = {"table_analysis": "t", "equation_analysis": "e", "image_analysis": "i"}[group]
+            option = {
+                "table_analysis": "t",
+                "equation_analysis": "e",
+                "image_analysis": "i",
+            }[group]
             if md.engine != "native" or option not in md.process_options:
-                return {"state": "inactive", "reason": f"Markdown route does not enable native {option} analysis."}
+                return {
+                    "state": "inactive",
+                    "reason": f"Markdown route does not enable native {option} analysis.",
+                }
             if group == "image_analysis" and (
-                not self.rag.vlm_process_enable or not self.rag.role_llm_funcs.get("vlm")
+                not self.rag.vlm_process_enable
+                or not self.rag.role_llm_funcs.get("vlm")
             ):
-                return {"state": "inactive", "reason": "Image analysis also requires VLM_PROCESS_ENABLE and a VLM role."}
-            return {"state": "conditional", "reason": "Used when a Markdown document contains a recognized " + option + " item."}
+                return {
+                    "state": "inactive",
+                    "reason": "Image analysis also requires VLM_PROCESS_ENABLE and a VLM role.",
+                }
+            return {
+                "state": "conditional",
+                "reason": "Used when a Markdown document contains a recognized "
+                + option
+                + " item.",
+            }
         if group == "docx_title":
             if docx.engine != "native" or not docx.engine_params.get("smart_heading"):
-                return {"state": "inactive", "reason": "Native DOCX smart heading is not enabled; Markdown documents never use this prompt."}
-            return {"state": "conditional", "reason": "Used only for qualifying DOCX title windows; Markdown never uses this prompt."}
-        if group in {"extraction_json", "gleaning_json", "extraction_text", "gleaning_text"}:
+                return {
+                    "state": "inactive",
+                    "reason": "Native DOCX smart heading is not enabled; Markdown documents never use this prompt.",
+                }
+            return {
+                "state": "conditional",
+                "reason": "Used only for qualifying DOCX title windows; Markdown never uses this prompt.",
+            }
+        if group in {
+            "extraction_json",
+            "gleaning_json",
+            "extraction_text",
+            "gleaning_text",
+        }:
             wanted_json = group.endswith("json")
             if wanted_json != json_mode:
-                return {"state": "inactive", "reason": "The active entity extraction output format is " + ("JSON." if json_mode else "delimiter text.")}
+                return {
+                    "state": "inactive",
+                    "reason": "The active entity extraction output format is "
+                    + ("JSON." if json_mode else "delimiter text."),
+                }
             if group.startswith("gleaning"):
                 if self.rag.entity_extract_max_gleaning <= 0:
                     return {"state": "inactive", "reason": "MAX_GLEANING is zero."}
-                return {"state": "conditional", "reason": "Used after initial extraction unless the token budget skips gleaning."}
-            return {"state": "active", "reason": "Used for each extracted document chunk, including Markdown chunks."}
+                return {
+                    "state": "conditional",
+                    "reason": "Used after initial extraction unless the token budget skips gleaning.",
+                }
+            return {
+                "state": "active",
+                "reason": "Used for each extracted document chunk, including Markdown chunks.",
+            }
         if group == "description_merge":
-            return {"state": "conditional", "reason": "Used when entity or relation descriptions need LLM merging."}
+            return {
+                "state": "conditional",
+                "reason": "Used when entity or relation descriptions need LLM merging.",
+            }
         if group == "keywords":
-            return {"state": "conditional", "reason": "Used for graph retrieval unless keywords are supplied or a cache hit occurs."}
+            return {
+                "state": "conditional",
+                "reason": "Used for graph retrieval unless keywords are supplied or a cache hit occurs.",
+            }
         if group == "graph_answer":
-            return {"state": "conditional", "reason": "Used for local, global, hybrid or mix final answers; context-only skips the answer model."}
-        return {"state": "conditional", "reason": "Used for Naive final answers; context-only skips the answer model."}
+            return {
+                "state": "conditional",
+                "reason": "Used for local, global, hybrid or mix final answers; context-only skips the answer model.",
+            }
+        return {
+            "state": "conditional",
+            "reason": "Used for Naive final answers; context-only skips the answer model.",
+        }
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -340,7 +437,9 @@ class PromptAdmin:
                                 "zh_default": self.zh_defaults[key],
                                 "default": self.defaults[key],
                                 "active": active.get(key, self.defaults[key]),
-                                "draft": drafts.get(group, {}).get(key, active.get(key, self.defaults[key])),
+                                "draft": drafts.get(group, {}).get(
+                                    key, active.get(key, self.defaults[key])
+                                ),
                                 "customized": key in active,
                             }
                             for key in keys
@@ -352,7 +451,9 @@ class PromptAdmin:
                 ],
             }
 
-    def save_draft(self, group: str, fields: dict[str, Any], revision: int, actor: str = "unknown") -> dict[str, Any]:
+    def save_draft(
+        self, group: str, fields: dict[str, Any], revision: int, actor: str = "unknown"
+    ) -> dict[str, Any]:
         with self._lock:
             self._check_revision(revision)
             self._validate_group(group, fields)
@@ -373,7 +474,9 @@ class PromptAdmin:
             self._state = next_state
             return self.snapshot()
 
-    def publish(self, group: str, revision: int, actor: str = "unknown") -> dict[str, Any]:
+    def publish(
+        self, group: str, revision: int, actor: str = "unknown"
+    ) -> dict[str, Any]:
         with self._lock:
             self._check_revision(revision)
             fields = self._state["drafts"].get(group)
@@ -387,7 +490,9 @@ class PromptAdmin:
                 if value == base_value:
                     continue
                 if next_active.get(key, self.defaults[key]) != base_value:
-                    raise PromptEditorConflict(f"Shared prompt {key} changed after the draft was saved; save the draft again")
+                    raise PromptEditorConflict(
+                        f"Shared prompt {key} changed after the draft was saved; save the draft again"
+                    )
                 if value == self.defaults[key]:
                     next_active.pop(key, None)
                 else:
@@ -396,12 +501,20 @@ class PromptAdmin:
             del next_drafts[group]
             next_bases = dict(self._state["draft_bases"])
             next_bases.pop(group, None)
-            next_state = {"revision": revision + 1, "active": next_active, "drafts": next_drafts, "draft_bases": next_bases}
+            next_state = {
+                "revision": revision + 1,
+                "active": next_active,
+                "drafts": next_drafts,
+                "draft_bases": next_bases,
+            }
             self._record_history(
                 next_state,
                 group,
                 "publish",
-                {key: next_active.get(key, self.defaults[key]) for key in GROUPS[group]},
+                {
+                    key: next_active.get(key, self.defaults[key])
+                    for key in GROUPS[group]
+                },
                 actor,
             )
             self._write_state(next_state)
@@ -419,25 +532,60 @@ class PromptAdmin:
                 raise ValueError(f"Unknown prompt group: {group}")
             if language not in {"zh", "en"}:
                 raise ValueError(f"Unknown prompt language: {language}")
-            before_reset = {key: self._state["active"].get(key, self.defaults[key]) for key in GROUPS[group]}
-            active = {key: value for key, value in self._state["active"].items() if key not in GROUPS[group]}
+            before_reset = {
+                key: self._state["active"].get(key, self.defaults[key])
+                for key in GROUPS[group]
+            }
+            active = {
+                key: value
+                for key, value in self._state["active"].items()
+                if key not in GROUPS[group]
+            }
             if language == "en":
                 for key in GROUPS[group]:
                     # The global user prefix is a user setting, not a translated template.
-                    value = self.defaults[key] if key == "user_prompt_prefix" else self.project_defaults[key]
+                    value = (
+                        self.defaults[key]
+                        if key == "user_prompt_prefix"
+                        else self.project_defaults[key]
+                    )
                     self._validate_field(key, value)
                     if value != self.defaults[key]:
                         active[key] = deepcopy(value)
-            drafts = {key: value for key, value in self._state["drafts"].items() if key != group}
-            draft_bases = {key: value for key, value in self._state["draft_bases"].items() if key != group}
-            next_state = {"revision": revision + 1, "active": active, "drafts": drafts, "draft_bases": draft_bases}
-            self._record_history(next_state, group, "reset_english" if language == "en" else "reset", before_reset, actor)
+            drafts = {
+                key: value
+                for key, value in self._state["drafts"].items()
+                if key != group
+            }
+            draft_bases = {
+                key: value
+                for key, value in self._state["draft_bases"].items()
+                if key != group
+            }
+            next_state = {
+                "revision": revision + 1,
+                "active": active,
+                "drafts": drafts,
+                "draft_bases": draft_bases,
+            }
+            self._record_history(
+                next_state,
+                group,
+                "reset_english" if language == "en" else "reset",
+                before_reset,
+                actor,
+            )
             self._write_state(next_state)
             self._state = next_state
             self._apply_active()
             self._sync_catalog(
                 group,
-                {key: self.defaults[key] if language == "zh" else self.project_defaults[key] for key in GROUPS[group]},
+                {
+                    key: self.defaults[key]
+                    if language == "zh"
+                    else self.project_defaults[key]
+                    for key in GROUPS[group]
+                },
                 "reset",
                 actor,
                 source="default" if language == "zh" else "manual",
@@ -465,7 +613,9 @@ class PromptAdmin:
             if group not in GROUPS:
                 raise ValueError(f"Unknown prompt group: {group}")
             if group != "keywords":
-                raise ValueError(f"Version rollback is not migrated for prompt group: {group}")
+                raise ValueError(
+                    f"Version rollback is not migrated for prompt group: {group}"
+                )
             fields = self.catalog.version_content(target_version, KEYWORD_PROMPT_ID)
             self._validate_group(group, fields)
             active = dict(self._state["active"])
@@ -478,8 +628,16 @@ class PromptAdmin:
                 **self._state,
                 "revision": revision + 1,
                 "active": active,
-                "drafts": {key: value for key, value in self._state["drafts"].items() if key != group},
-                "draft_bases": {key: value for key, value in self._state["draft_bases"].items() if key != group},
+                "drafts": {
+                    key: value
+                    for key, value in self._state["drafts"].items()
+                    if key != group
+                },
+                "draft_bases": {
+                    key: value
+                    for key, value in self._state["draft_bases"].items()
+                    if key != group
+                },
             }
             self._record_history(next_state, group, "rollback", fields, actor)
             self._write_state(next_state)

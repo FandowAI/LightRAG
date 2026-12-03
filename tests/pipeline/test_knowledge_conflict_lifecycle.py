@@ -348,7 +348,9 @@ async def test_graph_supplements_issue_recall_without_expanding_company_hubs():
 
 
 @pytest.mark.parametrize("cid", ["a-old", "a-new"])
-async def test_recovery_reconciles_complete_revised_document_after_failed_record(tmp_path, monkeypatch, cid):
+async def test_recovery_reconciles_complete_revised_document_after_failed_record(
+    tmp_path, monkeypatch, cid
+):
     from lightrag.conflict_governance.cpt_export import export_cpt
 
     async def model(prompt, **kwargs):
@@ -366,15 +368,25 @@ async def test_recovery_reconciles_complete_revised_document_after_failed_record
         assert store.finish(independent, [])
         idx.observe_job(independent["id"], "equipment", "e-0", [], {}, [], None)
         idx.settle_discovery_job(idx.take_discovery_job(), "done")
-        original, = export_cpt(store)["paragraphs"]
+        (original,) = export_cpt(store)["paragraphs"]
         assert original["text"] == OTHER
         store.enqueue("policy", "old.md", {"a-old": OLD}, expected_chunks=1)
         store.finish(store.take_job(), [])
-        row = {"status": DocStatus.PROCESSED, "file_path": "new.md",
-               "chunks_count": 1, "chunks_list": [cid]}
-        monkeypatch.setattr(rag.doc_status, "get_by_id_strict", AsyncMock(return_value=row))
-        monkeypatch.setattr(rag.full_docs, "get_by_id", AsyncMock(return_value={"content": NEW}))
-        read = AsyncMock(side_effect=[[None], [{"content": NEW, "chunk_order_index": 0}]])
+        row = {
+            "status": DocStatus.PROCESSED,
+            "file_path": "new.md",
+            "chunks_count": 1,
+            "chunks_list": [cid],
+        }
+        monkeypatch.setattr(
+            rag.doc_status, "get_by_id_strict", AsyncMock(return_value=row)
+        )
+        monkeypatch.setattr(
+            rag.full_docs, "get_by_id", AsyncMock(return_value={"content": NEW})
+        )
+        read = AsyncMock(
+            side_effect=[[None], [{"content": NEW, "chunk_order_index": 0}]]
+        )
         monkeypatch.setattr(rag.text_chunks, "get_by_ids", read)
         await svc._recover_one("policy")
         assert store.recovery_gaps() == ["policy"]
@@ -387,7 +399,11 @@ async def test_recovery_reconciles_complete_revised_document_after_failed_record
         idx.observe_job(job["id"], "policy", cid, [], {}, [], None)
         idx.settle_discovery_job(idx.take_discovery_job(), "done")
         paragraphs = export_cpt(store)["paragraphs"]
-        assert [p for p in paragraphs if p["sources"][0]["doc_id"] == "equipment"] == [original]
-        assert [p["text"] for p in paragraphs if p["sources"][0]["doc_id"] == "policy"] == [NEW]
+        assert [p for p in paragraphs if p["sources"][0]["doc_id"] == "equipment"] == [
+            original
+        ]
+        assert [
+            p["text"] for p in paragraphs if p["sources"][0]["doc_id"] == "policy"
+        ] == [NEW]
     finally:
         await rag.finalize_storages()

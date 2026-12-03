@@ -350,10 +350,7 @@ def _verified_accounts(entries, members, *, insufficient=None):
             or authority_source["quote"]
         )
         records = [*anchors, {"id": authority, "anchor": anchor, "agenda": agenda}]
-        identifiers = [
-            _meeting_ids(r["anchor"])
-            for r in records
-        ]
+        identifiers = [_meeting_ids(r["anchor"]) for r in records]
         named = [set(_MEETING_NAME.findall(r["anchor"])) for r in records]
         same_meeting = all(len(keys) == 1 for keys in identifiers) and bool(
             set.intersection(*identifiers)
@@ -518,12 +515,22 @@ def _check_unresolved_wording(report, sources):
             if any(other not in row["evidence_ids"] for row in lines):
                 continue
             value, rival = (by_id[k].get("value") for k in (own, other))
-            if not all(isinstance(v, str) and 2 <= len(v) <= 24 for v in (value, rival)):
+            if not all(
+                isinstance(v, str) and 2 <= len(v) <= 24 for v in (value, rival)
+            ):
                 continue
-            if value == rival or value not in by_id[own]["quote"] or rival not in by_id[other]["quote"]:
+            if (
+                value == rival
+                or value not in by_id[own]["quote"]
+                or rival not in by_id[other]["quote"]
+            ):
                 continue
             # “允许” inside the other account's “不允许” only supports the latter.
-            if not any(value in (row["text"].replace(rival, "") if value in rival else row["text"]) for row in lines):
+            if not any(
+                value
+                in (row["text"].replace(rival, "") if value in rival else row["text"])
+                for row in lines
+            ):
                 raise _ReadabilityError(
                     f"正文将记载 {own} 和 {other} 合在一句，却没有清楚保留两种说法。"
                     "请在同一段内分句陈述双方主张，每句分别引用对应记载。"
@@ -537,7 +544,11 @@ def _check_competing_quantities(lines, sources):
     groups = {}
     for source in sources:
         value = source.get("value")
-        if not isinstance(value, str) or not source.get("subject") or not source.get("predicate"):
+        if (
+            not isinstance(value, str)
+            or not source.get("subject")
+            or not source.get("predicate")
+        ):
             continue
         if not _QUANTITY.fullmatch(unicodedata.normalize("NFKC", value.strip())):
             continue
@@ -550,7 +561,11 @@ def _check_competing_quantities(lines, sources):
         if len(group) < 2:
             continue
         for amount, ids in group.items():
-            if not any(ids.intersection(row["evidence_ids"]) and amount in _quantities(row["text"]) for row in lines):
+            if not any(
+                ids.intersection(row["evidence_ids"])
+                and amount in _quantities(row["text"])
+                for row in lines
+            ):
                 raise _ReadabilityError(
                     f"正文遗漏了原文 {sorted(ids)} 的具体数值 {amount[0]}{amount[1]}。"
                     "分别写明各份记载的数字和单位，并按来源引用。"
@@ -577,7 +592,7 @@ def _final_report(final, sources, critique, basis):
             narration.append(line)
             continue
         report["gaps"].append(match["note"])
-        body = line["text"][:match.start()].rstrip()
+        body = line["text"][: match.start()].rstrip()
         if body:
             narration.append({**line, "text": body.rstrip("，,；;。") + "。"})
     if not narration:
@@ -630,11 +645,7 @@ def _validate_chronology(lines, sources):
                 len({date[index] for date in dates if date[index] is not None}) > 1
                 for index in range(3)
             )
-            meetings = {
-                m
-                for r in previous + cited
-                for m in _meeting_ids(r["quote"])
-            }
+            meetings = {m for r in previous + cited for m in _meeting_ids(r["quote"])}
             comparable = any(
                 len(
                     {
@@ -672,7 +683,9 @@ async def _write_packet(title, sources, complete, search, *, always_review):
             initial = await _ask(complete, instruction, packet)
             if type(initial.get("review_needed")) is not bool:
                 raise ValueError("Missing explicit topic evidence review decision")
-            proposed_pairs = _unverified_pairs(initial.get("unverified_pairs"), member_ids)
+            proposed_pairs = _unverified_pairs(
+                initial.get("unverified_pairs"), member_ids
+            )
             unresolved = _unverified_pairs(unresolved + proposed_pairs, member_ids)
             if (
                 initial["review_needed"]
@@ -896,7 +909,9 @@ async def generate_topic_report(title, members, complete, search=None):
     packets = list(_source_packets(sources))
     always_review = get_env_value("KNOWLEDGE_REWRITE_REVIEW", False, bool)
     reports = [
-        await _write_packet(title, packet, complete, search, always_review=always_review)
+        await _write_packet(
+            title, packet, complete, search, always_review=always_review
+        )
         for packet in packets
     ]
     by_id = {s["id"]: s for s in sources}

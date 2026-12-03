@@ -26,7 +26,15 @@ def test_apply_reconciles_http_owned_by_a_confirmed_lost_process(setup):
     lease = runtime.start(batch["id"], batch["active"])
     http = HttpStore(control.registry, control.paths)
     queued = http.submit(
-        "user", batch["id"], lease, "POST", "/query", "", [], b"original request"
+        "user",
+        batch["id"],
+        lease,
+        "POST",
+        "/query",
+        "",
+        [],
+        b"original request",
+        revision=batch["active"],
     )
     saved = desired(control, batch)
     service = application(setup, batch, saved)
@@ -39,7 +47,7 @@ def test_apply_reconciles_http_owned_by_a_confirmed_lost_process(setup):
 
 def test_failed_replacement_restores_previous_revision_and_leaves_peer_running(setup):
     control, policy, backend, runtime = setup
-    batch, peer = [control.create("user", "Batch", key) for key in ("a", "b")]
+    batch, peer = [control.create("user", f"Batch {key}", key) for key in ("a", "b")]
     original = runtime.start(batch["id"], batch["active"])
     other = runtime.start(peer["id"], peer["active"])
     saved = desired(control, batch)
@@ -159,7 +167,7 @@ def test_arbitrary_rollback_identity_does_not_bypass_pending_admission(setup):
 
 def test_real_workers_restore_previous_configuration_after_bad_readiness(runtime_setup):
     control, policy = runtime_setup
-    batch, peer = [control.create("user", "Batch", key) for key in ("a", "b")]
+    batch, peer = [control.create("user", f"Batch {key}", key) for key in ("a", "b")]
     backend = ProcessBackend()
     runtime = RuntimeSupervisor(control, policy, actor="user", backend=backend)
     try:

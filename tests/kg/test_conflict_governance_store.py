@@ -93,17 +93,29 @@ def test_withdrawing_winner_requires_fresh_authority_to_restore_old_value(tmp_pa
 def test_open_case_only_holds_its_scope_and_speaker_comments_are_not_cases(tmp_path):
     store, _ = two_sources(tmp_path)
     other = {**claim("900元"), "scope": "海外"}
-    for i, item in enumerate([other, *[
-        {"subject": "黎文祥", "predicate": "观点", "value": f"第{i}次会议讨论的激励方案",
-         "quote": f"第{i}次会议讨论的激励方案。"} for i in range(17)
-    ]]):
+    for i, item in enumerate(
+        [
+            other,
+            *[
+                {
+                    "subject": "黎文祥",
+                    "predicate": "观点",
+                    "value": f"第{i}次会议讨论的激励方案",
+                    "quote": f"第{i}次会议讨论的激励方案。",
+                }
+                for i in range(17)
+            ],
+        ]
+    ):
         store.enqueue(str(i), "会议.md", {str(i): item["quote"]})
         assert store.finish(store.take_job(), [item], discover_issues=True)
     assert len(store.cases("open", 200, 0)) == 1
     assert "900元" in {r["value"] for r in store.effective_claims(100, 0)}
 
 
-def test_same_identifier_new_text_retires_only_at_commit_and_recovery_honors_withdrawal(tmp_path):
+def test_same_identifier_new_text_retires_only_at_commit_and_recovery_honors_withdrawal(
+    tmp_path,
+):
     store = ledger.GovernanceStore(tmp_path / "history.sqlite3")
     first, second = claim("500元"), claim("650元")
     for method, expected in [(store.enqueue, first), (store.stage, second)]:
@@ -123,14 +135,24 @@ def test_same_identifier_new_text_retires_only_at_commit_and_recovery_honors_wit
 @pytest.mark.parametrize("new_id", ["old-chunk", "new-chunk"])
 def test_recovery_of_revised_content_reconciles_ids_and_positions(tmp_path, new_id):
     from lightrag.conflict_governance.cpt_export import export_cpt
+
     store = ledger.GovernanceStore(tmp_path / "revision.sqlite3")
     store.enqueue("a", "a.md", {"old-chunk": "早先的原文"})
     assert store.finish(store.take_job(), [])
     fence = store.recovery_fence("a")
     fresh = {"content": "变更后的整段", "source_char_start": 1, "source_char_end": 7}
-    store.enqueue("a", "a.md", {new_id: fresh}, recovery=True, expected_chunks=1, fence=fence)
+    store.enqueue(
+        "a", "a.md", {new_id: fresh}, recovery=True, expected_chunks=1, fence=fence
+    )
     with pytest.raises(ValueError, match="changed"):
-        store.enqueue("a", "a.md", {"old-chunk": "过时重放"}, recovery=True, expected_chunks=1, fence=fence)
+        store.enqueue(
+            "a",
+            "a.md",
+            {"old-chunk": "过时重放"},
+            recovery=True,
+            expected_chunks=1,
+            fence=fence,
+        )
     assert store.finish(store.take_job(), [])
     snap = export_cpt(store)
     assert snap["summary"]["pending_documents"] == 0

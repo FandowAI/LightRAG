@@ -8,7 +8,8 @@ from uuid import uuid4
 from .publication_search import published_paragraph, search_publications
 from .topic_corrections import SCHEMA as CORRECTION_SCHEMA, corrections_for
 
-TOPIC_SCHEMA = """
+TOPIC_SCHEMA = (
+    """
 CREATE TABLE IF NOT EXISTS history_topics(
     id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL UNIQUE,
     revision INTEGER NOT NULL DEFAULT 1, dirty INTEGER NOT NULL DEFAULT 1,
@@ -153,7 +154,9 @@ INSERT OR IGNORE INTO history_rewrite_links SELECT chunk_id,topic_id,claim_id FR
 WHERE NOT EXISTS (SELECT 1 FROM history_migrations WHERE name='rewrite_links');
 INSERT OR IGNORE INTO history_migrations(name) VALUES('rewrite_links');
 COMMIT;
-""" + CORRECTION_SCHEMA
+"""
+    + CORRECTION_SCHEMA
+)
 
 # Source context helps distinguish a retrospective date from a meeting date.
 # Quote and offset still point to the original, unmodified chunk.
@@ -241,8 +244,14 @@ def _topic(db, topic_id):
         "title": row["title"],
         "revision": row["revision"],
         "corrections": corrections,
-        "merged_into": next((e["target_topic_id"] for e in corrections
-                            if e["action"]=="merge" and e["source_topic_id"]==topic_id),None),
+        "merged_into": next(
+            (
+                e["target_topic_id"]
+                for e in corrections
+                if e["action"] == "merge" and e["source_topic_id"] == topic_id
+            ),
+            None,
+        ),
         "dirty": bool(row["dirty"]),
         "draft": json.loads(row["draft"]) if row["draft"] else None,
         "generation_status": row["state"],
@@ -500,8 +509,10 @@ class TopicStoreMixin:
 
     @staticmethod
     def _offer(db, topic_id, claim_ids, *, anchor=False):
-        if db.execute("SELECT 1 FROM history_topic_corrections WHERE action='merge' AND source_topic_id=?",
-                      (topic_id,)).fetchone():
+        if db.execute(
+            "SELECT 1 FROM history_topic_corrections WHERE action='merge' AND source_topic_id=?",
+            (topic_id,),
+        ).fetchone():
             return
         added = db.executemany(
             """INSERT OR IGNORE INTO history_members
@@ -573,16 +584,26 @@ class TopicStoreMixin:
             terms = _terms(query.strip() or row["title"])
             chunks = list(dict.fromkeys(chunk_ids))[:100]
             pool = None
-            if db.execute("SELECT 1 FROM sqlite_master WHERE name='issue_terms'").fetchone():
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='issue_terms'"
+            ).fetchone():
                 from .candidate_pool import indexed_candidates
-                pool = indexed_candidates(db, topic_id, chunks, query.strip() or row["title"])
+
+                pool = indexed_candidates(
+                    db, topic_id, chunks, query.strip() or row["title"]
+                )
             # Legacy databases with no issue index use their pre-existing
             # lexical search until the continuous discovery service starts.
-            restriction = "c.id IN (SELECT value FROM json_each(:pool)) AND " if pool is not None else ""
+            restriction = (
+                "c.id IN (SELECT value FROM json_each(:pool)) AND "
+                if pool is not None
+                else ""
+            )
             decisive = (
                 " OR id IN (SELECT claim_id FROM issue_claim_meta WHERE role IN "
                 "('decision','approval','withdrawal') AND claim_id IN (SELECT value FROM json_each(:pool)))"
-                if pool is not None else ""
+                if pool is not None
+                else ""
             )
             # Include old supplements that never appeared in a pair conflict. Combine
             # exact keys, direct search words and vector-hit chunks; seed cases are
@@ -789,11 +810,17 @@ class TopicStoreMixin:
                     "SELECT subject,predicate FROM claims WHERE id=?", (case["lhs"],)
                 ).fetchone()
                 title = f"{field['subject']}：{field['predicate']}"[:240]
-                if db.execute("SELECT 1 FROM history_topics WHERE title=?", (title,)).fetchone():
+                if db.execute(
+                    "SELECT 1 FROM history_topics WHERE title=?", (title,)
+                ).fetchone():
                     title = f"{title}（核实记录 {case['id']}）"
-                    while db.execute("SELECT 1 FROM history_topics WHERE title=?", (title,)).fetchone():
+                    while db.execute(
+                        "SELECT 1 FROM history_topics WHERE title=?", (title,)
+                    ).fetchone():
                         title += "·"
-                tid = db.execute("INSERT INTO history_topics(title) VALUES(?)", (title,)).lastrowid
+                tid = db.execute(
+                    "INSERT INTO history_topics(title) VALUES(?)", (title,)
+                ).lastrowid
                 self._offer(db, tid, pair)
             return
         for row in rows:

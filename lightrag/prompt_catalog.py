@@ -183,7 +183,12 @@ class PromptCatalog:
             )
             initial_version = (
                 self._insert_if_missing(
-                    connection, prompt_id, "migrated", initial_content, "migration", actor
+                    connection,
+                    prompt_id,
+                    "migrated",
+                    initial_content,
+                    "migration",
+                    actor,
                 )
                 if initial_content is not None
                 else default_version
@@ -214,7 +219,9 @@ class PromptCatalog:
                     "migrate" if initial_content is not None else "bootstrap",
                     actor,
                 )
-            elif binding["source"] == "default" and binding["version"] != default_version:
+            elif (
+                binding["source"] == "default" and binding["version"] != default_version
+            ):
                 connection.execute(
                     """UPDATE prompt_bindings SET version = ?, updated_at = ?
                        WHERE workspace = ? AND prompt_id = ?""",
@@ -319,7 +326,16 @@ class PromptCatalog:
             """INSERT INTO prompt_versions
                (prompt_id, version, label, content_json, content_hash, source, created_at, created_by)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (prompt_id, version, label, encoded, content_hash, source, self._now(), actor),
+            (
+                prompt_id,
+                version,
+                label,
+                encoded,
+                content_hash,
+                source,
+                self._now(),
+                actor,
+            ),
         )
         return int(version)
 
@@ -376,7 +392,9 @@ class PromptCatalog:
                 )
             ]
 
-    def version_content(self, version: int, prompt_id: str = KEYWORD_PROMPT_ID) -> dict[str, Any]:
+    def version_content(
+        self, version: int, prompt_id: str = KEYWORD_PROMPT_ID
+    ) -> dict[str, Any]:
         with closing(self._connect()) as connection:
             self._ensure_schema(connection)
             return self._content_for_version(connection, prompt_id, version)
@@ -409,7 +427,9 @@ class PromptCatalog:
                 (self.workspace, prompt_id, version, source, now),
             )
             if previous_version != version:
-                self._event(connection, prompt_id, previous_version, version, action, actor)
+                self._event(
+                    connection, prompt_id, previous_version, version, action, actor
+                )
             return version
 
     def _event(
@@ -425,5 +445,13 @@ class PromptCatalog:
             """INSERT INTO prompt_events
                (workspace, prompt_id, from_version, to_version, action, actor, at, metadata_json)
                VALUES (?, ?, ?, ?, ?, ?, ?, '{}')""",
-            (self.workspace, prompt_id, from_version, to_version, action, actor[:128] or "unknown", self._now()),
+            (
+                self.workspace,
+                prompt_id,
+                from_version,
+                to_version,
+                action,
+                actor[:128] or "unknown",
+                self._now(),
+            ),
         )

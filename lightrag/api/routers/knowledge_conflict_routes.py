@@ -157,20 +157,27 @@ def create_knowledge_conflict_routes(rag, api_key=None):
 
     @router.get("/issue-reviews")
     async def membership_reviews(
-        limit: int = Query(default=20, ge=1, le=200), offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=20, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
     ):
         get_store()
         history = rag.conflict_governance.topic_history
-        return await asyncio.to_thread(lambda: history.issues.membership_reviews(limit, offset))
+        return await asyncio.to_thread(
+            lambda: history.issues.membership_reviews(limit, offset)
+        )
 
     @router.post("/issue-reviews/{review_id}/decision")
     async def decide_membership(review_id: int, request: IssueMembershipDecision):
         get_store()
         history = rag.conflict_governance.topic_history
         try:
-            result = await asyncio.to_thread(lambda: history.issues.decide_membership(review_id, request.issue_id))
+            result = await asyncio.to_thread(
+                lambda: history.issues.decide_membership(review_id, request.issue_id)
+            )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Issue review not found") from exc
+            raise HTTPException(
+                status_code=404, detail="Issue review not found"
+            ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         history.discovery_wake.set()

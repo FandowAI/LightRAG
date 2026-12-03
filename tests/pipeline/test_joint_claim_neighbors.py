@@ -12,7 +12,13 @@ from lightrag.conflict_governance.service import ConflictGovernance
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
 
 TEXT = "会议提议由员工选择期限。"
-CLAIM = {"subject": "期限", "predicate": "谁选择", "value": "员工选择", "scope": "", "quote": TEXT}
+CLAIM = {
+    "subject": "期限",
+    "predicate": "谁选择",
+    "value": "员工选择",
+    "scope": "",
+    "quote": TEXT,
+}
 VECTOR = [0.25, 0.75]
 
 
@@ -26,7 +32,9 @@ VECTOR = [0.25, 0.75]
         (None, {"c": VECTOR}, False, False),
     ],
 )
-async def test_reuses_only_available_symmetric_vector(mode, stored, use_stored, read_vector):
+async def test_reuses_only_available_symmetric_vector(
+    mode, stored, use_stored, read_vector
+):
     read = AsyncMock()
     if isinstance(stored, Exception):
         read.side_effect = stored

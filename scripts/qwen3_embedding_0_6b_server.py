@@ -131,7 +131,9 @@ def create_app(encoder_factory: Callable[[], TransformerTextEncoder] | None = No
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.encoder = (
-            encoder_factory() if encoder_factory is not None else TransformerTextEncoder()
+            encoder_factory()
+            if encoder_factory is not None
+            else TransformerTextEncoder()
         )
         app.state.inference_lock = asyncio.Lock()
         yield

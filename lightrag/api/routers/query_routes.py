@@ -312,6 +312,7 @@ class GraphQueryBatchRequest(BaseModel):
         le=5,
         description="Maximum hop depth for each exact-root graph traversal.",
     )
+
     @field_validator("entities", mode="after")
     @classmethod
     def validate_entities(cls, entities: List[str]) -> List[str]:
@@ -479,13 +480,21 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
         """Retrieve current governed claims and provenance for independent QA."""
         service = getattr(rag, "conflict_governance", None)
         if service is None:
-            raise HTTPException(status_code=503, detail="Knowledge conflict governance is disabled")
+            raise HTTPException(
+                status_code=503, detail="Knowledge conflict governance is disabled"
+            )
         try:
             if request.view in {"history", "current"}:
                 if service.backfill_state not in {"complete", "partial"}:
                     raise EvidenceNotReady("Workspace evidence backfill is incomplete")
-                topics = await service.topic_history.retrieve_published(request.question, request.limit, request.view)
-                return {"topics": topics, "view": request.view, "backfill": service.backfill_state}
+                topics = await service.topic_history.retrieve_published(
+                    request.question, request.limit, request.view
+                )
+                return {
+                    "topics": topics,
+                    "view": request.view,
+                    "backfill": service.backfill_state,
+                }
             claims = await service.retrieve(request.question, request.limit)
         except EvidenceNotReady as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc

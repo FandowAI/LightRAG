@@ -5,7 +5,8 @@ repos:
       - id: trailing-whitespace
         exclude: ^lightrag/api/webui/
       - id: end-of-file-fixer
-        exclude: ^lightrag/api/webui/
+        # Localized prompt files preserve the source template's trailing blank lines.
+        exclude: ^lightrag/(api/webui/|prompt_templates/zh/)
       - id: requirements-txt-fixer
         exclude: ^lightrag/api/webui/
 

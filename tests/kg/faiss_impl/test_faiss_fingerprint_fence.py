@@ -47,6 +47,23 @@ def multiprocess(monkeypatch):
     """Pretend peer processes exist, so the file channel is armed."""
     monkeypatch.setattr(file_fingerprint, "is_multiprocess_mode", lambda: True)
 
+    # These tests exercise the file fence independently of notifications.
+    # Model distinct filesystem ticks for completed writes; a real filesystem
+    # can give both halves the same timestamp, an explicitly accepted blind
+    # spot of this channel. Torn/same-tick tests override these stamps below.
+    atomic_write = faiss_impl.atomic_write
+    last_mtime = 0
+
+    def write_on_distinct_tick(path, writer, *args, **kwargs):
+        nonlocal last_mtime
+        result = atomic_write(path, writer, *args, **kwargs)
+        stat = os.stat(path)
+        last_mtime = max(last_mtime + 1_000_000, stat.st_mtime_ns)
+        os.utime(path, ns=(stat.st_atime_ns, last_mtime))
+        return result
+
+    monkeypatch.setattr(faiss_impl, "atomic_write", write_on_distinct_tick)
+
 
 @pytest.fixture
 def lost_notification(monkeypatch):

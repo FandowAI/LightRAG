@@ -50,12 +50,20 @@ class ConflictGovernance:
         # Establish discovery watermarks before the API can serve an export.
         # This also preserves the last settled view when discovery is paused.
         self.topic_history.issues
-        self._topic_worker = asyncio.create_task(self.topic_history.run(), name="knowledge-topic-histories")
+        self._topic_worker = asyncio.create_task(
+            self.topic_history.run(), name="knowledge-topic-histories"
+        )
         self._worker = asyncio.create_task(self._work(), name="knowledge-conflicts")
         for i in range(1, min(16, get_env_value("KNOWLEDGE_CLAIM_WORKERS", 2, int))):
-            self._additional_workers.append(asyncio.create_task(self._work(), name=f"knowledge-claims-{i}"))
+            self._additional_workers.append(
+                asyncio.create_task(self._work(), name=f"knowledge-claims-{i}")
+            )
         for i in range(1, self.topic_history.generation_concurrency):
-            self._additional_workers.append(asyncio.create_task(self.topic_history.run(), name=f"knowledge-writer-{i}"))
+            self._additional_workers.append(
+                asyncio.create_task(
+                    self.topic_history.run(), name=f"knowledge-writer-{i}"
+                )
+            )
         self._scanner = asyncio.create_task(self._recover(), name="knowledge-backfill")
         self._debater = asyncio.create_task(
             self._debate_loop(), name="knowledge-debates"
@@ -117,7 +125,9 @@ class ConflictGovernance:
             job = await claim
             if job:
                 case, token = job
-                await write_ledger(self.store.settle_debate, case["id"], token, "queued")
+                await write_ledger(
+                    self.store.settle_debate, case["id"], token, "queued"
+                )
             raise
 
     async def _debate_worker(self, *, recover):
@@ -236,12 +246,16 @@ class ConflictGovernance:
     async def _detect(self, job: dict):
         combined = await asyncio.to_thread(self.store.joint_claims_for_job, job["id"])
         if combined is not None:
+
             async def reuse(prompt):
                 return combined
+
             try:
                 claims = await extract_claims(job["text"], reuse)
             except ValueError:
-                logger.info("Retrying invalid joint claims for source job %s", job["id"])
+                logger.info(
+                    "Retrying invalid joint claims for source job %s", job["id"]
+                )
             else:
                 if not claims:
                     return claims
@@ -249,8 +263,11 @@ class ConflictGovernance:
                     hits = await self._joint_claim_neighbors(job)
                     job["nearby_chunks"] = [row["id"] for row in hits if row.get("id")]
                 except Exception:
-                    logger.warning("Vector recall unavailable for job %s", job["id"], exc_info=True)
+                    logger.warning(
+                        "Vector recall unavailable for job %s", job["id"], exc_info=True
+                    )
                 return claims
+
         # Similarity proposes vocabulary only. A value, quote or verdict from
         # the neighbour must never be copied into this document's evidence.
         async def complete(prompt):
@@ -285,10 +302,16 @@ class ConflictGovernance:
                 vectors = await chunks.get_vectors_by_ids([job["chunk_id"]])
                 vector = vectors.get(job["chunk_id"])
             except Exception as exc:  # noqa: BLE001 - the text query still works
-                logger.debug("Cannot reuse chunk vector for job %s (%s)", job["id"], type(exc).__name__)
+                logger.debug(
+                    "Cannot reuse chunk vector for job %s (%s)",
+                    job["id"],
+                    type(exc).__name__,
+                )
             else:
                 if vector is not None:
-                    return await chunks.query(job["text"], top_k=12, query_embedding=vector)
+                    return await chunks.query(
+                        job["text"], top_k=12, query_embedding=vector
+                    )
         return await chunks.query(job["text"], top_k=12)
 
     async def _work(self):
@@ -330,7 +353,10 @@ class ConflictGovernance:
                     return
             claims = detection.result()
             committed = await write_ledger(
-                self.store.finish, job, claims, self.auto_debate,
+                self.store.finish,
+                job,
+                claims,
+                self.auto_debate,
                 discover_issues=self.topic_history.auto_discover,
             )
             if committed and self.topic_history.auto_discover:
@@ -338,15 +364,24 @@ class ConflictGovernance:
                 try:
                     graph_sources = await source_neighbors(
                         getattr(self.rag, "chunk_entity_relation_graph", None),
-                        claims, job["chunk_id"],
+                        claims,
+                        job["chunk_id"],
                     )
                     nearby.extend(graph_sources)
                 except Exception as exc:
-                    logger.warning("Using text and vector issue recall for job %s (%s)", job["id"], type(exc).__name__)
+                    logger.warning(
+                        "Using text and vector issue recall for job %s (%s)",
+                        job["id"],
+                        type(exc).__name__,
+                    )
                 await self.topic_history.observe_job(
                     job, claims, list(dict.fromkeys(nearby))
                 )
-            if committed and not self.topic_history.auto_discover and job.get("nearby_chunks"):
+            if (
+                committed
+                and not self.topic_history.auto_discover
+                and job.get("nearby_chunks")
+            ):
                 await self.topic_history.consider_new_chunk(job)
             if self.auto_debate:
                 self._debate_wake.set()
@@ -400,7 +435,9 @@ class ConflictGovernance:
             await self._recover_document(doc_id)
         except Exception as exc:
             logger.warning("Evidence backfill pending for %s", doc_id, exc_info=True)
-            await write_ledger(self.store.record_recovery_gap, doc_id, type(exc).__name__)
+            await write_ledger(
+                self.store.record_recovery_gap, doc_id, type(exc).__name__
+            )
         else:
             await write_ledger(self.store.record_recovery_gap, doc_id)
 
@@ -433,15 +470,23 @@ class ConflictGovernance:
                 return
             ids = list(dict.fromkeys(row.get("chunks_list") or []))
             expected = row.get("chunks_count")
-            if not await write_ledger(self.store.declare_document, doc_id, max(len(ids), expected or 0)):
+            if not await write_ledger(
+                self.store.declare_document, doc_id, max(len(ids), expected or 0)
+            ):
                 return
-            if (expected is None and not ids) or (expected is not None and expected != len(ids)):
-                raise ValueError("Committed document has an incomplete source chunk list")
+            if (expected is None and not ids) or (
+                expected is not None and expected != len(ids)
+            ):
+                raise ValueError(
+                    "Committed document has an incomplete source chunk list"
+                )
             source = None
             chunks = {}
             if ids and getattr(self.rag, "full_docs", None) is not None:
                 full_doc = await self.rag.full_docs.get_by_id(doc_id)
-                source = strip_lightrag_doc_prefix((full_doc or {}).get("content"), row.get("parse_format"))
+                source = strip_lightrag_doc_prefix(
+                    (full_doc or {}).get("content"), row.get("parse_format")
+                )
             for i in range(0, len(ids), 32):
                 batch = ids[i : i + 32]
                 records = await self.rag.text_chunks.get_by_ids(batch)
@@ -456,15 +501,25 @@ class ConflictGovernance:
                     if source and text and record.get("source_char_start") is None:
                         start = source.find(text)
                         if start >= 0 and source.find(text, start + 1) < 0:
-                            record.update(source_char_start=start, source_char_end=start+len(text))
+                            record.update(
+                                source_char_start=start,
+                                source_char_end=start + len(text),
+                            )
                     chunks[cid] = record
             current = await self.rag.doc_status.get_by_id_strict(doc_id)
             generation_fields = ("status", "chunks_list", "updated_at", "content_hash")
-            if not current or any(current.get(k) != row.get(k) for k in generation_fields):
+            if not current or any(
+                current.get(k) != row.get(k) for k in generation_fields
+            ):
                 raise ValueError("Committed document changed during recovery")
             await write_ledger(
-                self.store.enqueue, doc_id, row.get("file_path") or "", chunks,
-                recovery=True, expected_chunks=len(ids), fence=fence,
+                self.store.enqueue,
+                doc_id,
+                row.get("file_path") or "",
+                chunks,
+                recovery=True,
+                expected_chunks=len(ids),
+                fence=fence,
             )
             self._wake.set()
         finally:
