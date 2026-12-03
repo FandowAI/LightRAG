@@ -75,14 +75,17 @@ export default function BatchWorkbenchSelector({ client }: { client: BatchClient
   }, [client])
 
   useEffect(() => {
-    if (selected || restoredStorageKey.current === storageKey || !batches?.length) return
+    if (selected || restoredStorageKey.current === storageKey || !batches) return
     restoredStorageKey.current = storageKey
     const linkedBatch = linkedCorpusBatch(new URL(window.location.href))
     const rememberedId = linkedBatch ?? localStorage.getItem(storageKey)
     if (!rememberedId) return
     const remembered = findRememberedBatch(batches, rememberedId)
     if (!remembered) {
-      if (linkedBatch === undefined) localStorage.removeItem(storageKey)
+      if (linkedBatch === undefined) {
+        localStorage.removeItem(storageKey)
+        useBatchContext.getState().select(null)
+      }
       return
     }
     // Opening a remembered batch is an external health-check side effect; the

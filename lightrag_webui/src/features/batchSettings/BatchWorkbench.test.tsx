@@ -57,6 +57,29 @@ test('an unavailable batch link never reads the original workspace', async () =>
   } finally { window.history.replaceState(null, '', previousUrl) }
 })
 
+test('restoring a remembered batch waits for the batch list without flashing root records', async () => {
+  const previousUrl = window.location.href
+  const { client, state } = batchClientFixture()
+  const mounts: (string | null)[] = []
+  const listed = await client.list()
+  let releaseList!: () => void
+  client.list.mockImplementationOnce(() => new Promise(resolve => { releaseList = () => resolve(listed) }))
+  function Page() {
+    useEffect(() => { mounts.push(useBatchContext.getState().batch?.id ?? null) }, [])
+    return <div>Corpus records</div>
+  }
+  try {
+    window.history.replaceState(null, '', '/webui/?tab=topics#/')
+    localStorage.setItem(lastBatchStorageKeyForGuest, state['batch-b'].batch.id)
+    renderWithProviders(<><BatchWorkbenchSelector client={client} /><CorpusBatchContent><Page /></CorpusBatchContent></>)
+    expect(screen.getByText(/This link belongs to batch-b/)).toBeTruthy()
+    expect(mounts).toEqual([])
+    releaseList()
+    await screen.findByText('Source of imported documents: Batch B')
+    expect(mounts).toEqual(['batch-b'])
+  } finally { window.history.replaceState(null, '', previousUrl) }
+})
+
 test('a manual switch hides decisions for the previous batch throughout worker startup', async () => {
   const previousUrl = window.location.href
   const { client, state } = batchClientFixture()
