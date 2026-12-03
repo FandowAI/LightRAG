@@ -87,6 +87,7 @@
         <button data-action="stop" class="danger" ${stopDisabled ? "disabled" : ""}>停止</button>
         <button data-action="restart" class="primary" ${restartDisabled ? "disabled" : ""}>重启</button>
         <button data-action="configuration">进入配置</button>
+        <button data-action="topics" ${!["ready", "running"].includes(runtime.state) ? "disabled" : ""}>讨论整理</button>
       </div>
     </article>`;
   }
@@ -121,6 +122,10 @@
     refreshButton.disabled = true;
     try {
       const encoded = encodeURIComponent(batchId);
+      if (action === "topics") {
+        window.location.href = `${prefix}/webui/?tab=topics&corpusBatch=${encoded}#/`;
+        return;
+      }
       if (action === "configuration") {
         window.location.href = `${prefix}/batch-settings/configuration/${encoded}/`;
         return;

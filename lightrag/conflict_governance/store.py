@@ -317,6 +317,21 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
                         return topics
             return topics
 
+    def local_case_pairs(self, claim_ids):
+        """Open, distinct quotations within one discovery packet (at most 24 claims)."""
+        if len(claim_ids) < 2:
+            return []
+        ids = json.dumps(claim_ids)
+        with self._db() as db:
+            return [tuple(row) for row in db.execute(
+                """SELECT k.lhs,k.rhs FROM cases k
+                   JOIN claims l ON l.id=k.lhs JOIN claims r ON r.id=k.rhs
+                   WHERE k.lhs IN (SELECT value FROM json_each(?))
+                     AND k.rhs IN (SELECT value FROM json_each(?))
+                     AND k.status='open' AND l.quote!=r.quote ORDER BY k.lhs,k.rhs""",
+                (ids, ids),
+            )]
+
     def finish(self, job, claims, queue_debates=False, *, discover_issues=False):
         with self._db(write=True) as db:
             source = db.execute(

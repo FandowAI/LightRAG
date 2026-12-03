@@ -38,6 +38,72 @@ function mount(handler: (url: string, method: string, body?: Record<string, unkn
   renderWithProviders(<KnowledgeTopicHistory />)
 }
 
+test('topic paging follows a deep link, keeps the open draft while browsing, and reveals a newly created topic', async () => {
+  window.history.replaceState(null, '', '/webui/?tab=topics&topic=3#/')
+  const rows = Array.from({ length: 17 }, (_, i) => ({ ...topic(), id: 17 - i, title: '第' + (17 - i) + '项讨论' }))
+  mount((url, method, body) => {
+    if (url === base && method === 'post') {
+      const created = { ...topic(), id: 18, title: String(body!.title) }
+      rows.unshift(created)
+      return created
+    }
+    if (url === base) return rows
+    const found = rows.find(row => url === base + '/' + row.id)
+    if (found) return found
+    throw new Error('Unexpected route: ' + url)
+  })
+  const list = within(screen.getByRole('navigation', { name: '议题列表' }))
+  expect((await list.findByRole('button', { name: '第3项讨论' })).getAttribute('aria-current')).toBe('true')
+  expect(list.getByText('Page 2 of 3')).toBeTruthy()
+  expect(list.getAllByRole('button', { name: /项讨论$/ })).toHaveLength(8)
+  fireEvent.click(list.getByRole('button', { name: 'Next Page' }))
+  expect(list.getAllByRole('button', { name: /项讨论$/ })).toHaveLength(1)
+  expect((list.getByRole('button', { name: 'Next Page' }) as HTMLButtonElement).disabled).toBe(true)
+  await screen.findByRole('heading', { name: '第3项讨论' })
+  fireEvent.click(list.getByRole('button', { name: '第1项讨论' }))
+  await screen.findByRole('heading', { name: '第1项讨论' })
+  expect(window.location.search).toContain('topic=1')
+  fireEvent.change(screen.getByLabelText('新建议题'), { target: { value: '新增讨论' } })
+  fireEvent.click(screen.getByRole('button', { name: '创建议题' }))
+  await screen.findByRole('heading', { name: '新增讨论' })
+  expect(list.getByText('Page 1 of 3')).toBeTruthy()
+  expect(list.getByRole('button', { name: '新增讨论' }).getAttribute('aria-current')).toBe('true')
+  expect((list.getByRole('button', { name: 'Previous Page' }) as HTMLButtonElement).disabled).toBe(true)
+})
+
+test('disagreement counts and pages use only classified disagreements and preserve the open topic', async () => {
+  const kinds = [null, '证据不足', '互补说明', ...Array.from({ length: 12 }, (_, i) => i % 2 ? '观点分歧' : '制度或版本冲突')]
+  const rows = kinds.map((kind, i) => ({ ...topic(), id: i + 1, title: '材料' + (i + 1), focus_kind: kind }))
+  mount((url, method, body) => {
+    if (url === base && method === 'post') {
+      const created = { ...topic(), id: 25, title: String(body!.title), focus_kind: null }
+      rows.unshift(created)
+      return created
+    }
+    if (url === base) return rows
+    const found = rows.find(row => url === base + '/' + row.id)
+    if (found) return found
+    throw new Error('Unexpected route: ' + url)
+  })
+  const list = within(screen.getByRole('navigation', { name: '议题列表' }))
+  fireEvent.click(await list.findByRole('button', { name: 'Disagreements (12)' }))
+  expect(list.getByText('Page 1 of 2')).toBeTruthy()
+  expect(list.queryByRole('button', { name: '材料1' })).toBeNull()
+  expect(list.queryByText('互补说明')).toBeNull()
+  expect(list.queryByText('证据不足')).toBeNull()
+  await screen.findByRole('heading', { name: '材料1' })
+  fireEvent.click(list.getByRole('button', { name: 'Next Page' }))
+  expect(list.getAllByRole('button', { name: /材料\d+$/ })).toHaveLength(4)
+  fireEvent.click(list.getByRole('button', { name: /材料15$/ }))
+  await screen.findByRole('heading', { name: '材料15' })
+  expect(list.getByRole('button', { name: 'Disagreements (12)' }).getAttribute('aria-pressed')).toBe('true')
+  fireEvent.change(screen.getByLabelText('新建议题'), { target: { value: '新建未分类材料' } })
+  fireEvent.click(screen.getByRole('button', { name: '创建议题' }))
+  await screen.findByRole('heading', { name: '新建未分类材料' })
+  expect(list.getByRole('button', { name: 'All topics (16)' }).getAttribute('aria-pressed')).toBe('true')
+  expect(list.getByRole('button', { name: '新建未分类材料' }).getAttribute('aria-current')).toBe('true')
+})
+
 test('an AI rewrite is searchable on arrival, and current policy can be approved separately', async () => {
   const item = topic()
   item.published = draft
@@ -82,8 +148,8 @@ test('reviewer edits a cited historical sentence and separately decides whether 
     throw new Error('Unexpected route: ' + url)
   })
   await screen.findByRole('heading', { name: '整理后的段落' })
-  expect(screen.getByText(/此版本尚未整理各方主张/).textContent).toContain('重新生成改写')
-  expect(screen.getByText(/此稿尚未用于普通检索/).textContent).toContain('重新生成改写')
+  expect(screen.getByText(/此版本尚未整理各方主张/).textContent).toContain('重新整理')
+  expect(screen.getByText(/此稿尚未用于普通检索/).textContent).toContain('重新整理')
   expect(writes).toHaveLength(0)
   fireEvent.click(screen.getByText('人工修订或核准现行口径'))
   fireEvent.change(screen.getByLabelText('讨论经过第1句'), { target: { value: '通知允许销售一部在六月试点。' } })
@@ -139,7 +205,7 @@ test('changing materials targets the selected revision and keeps the old draft o
   expect(screen.queryAllByRole('button', { name: '保存人工版本' })).toHaveLength(0)
 })
 
-test('focus and continuous rewrite come before closed evidence controls; reviewers can correct a sourced position', async () => {
+test('the summary comes first, followed by positions with source controls collapsed; reviewers can correct a cited position', async () => {
   const item = topic()
   item.draft = { ...draft,
     focus: { kind: '观点分歧', question: '自选激励还是统一安排？', positions: [
@@ -157,7 +223,7 @@ test('focus and continuous rewrite come before closed evidence controls; reviewe
   })
   const rewrite = await screen.findByText('会上提出两种方案。六月获准试点。')
   expect(screen.getAllByRole('heading', { name: '评审方' }).some(el => !el.closest('details'))).toBe(true)
-  expect(screen.getByText('自选激励还是统一安排？').compareDocumentPosition(rewrite) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  expect(rewrite.compareDocumentPosition(screen.getByText('自选激励还是统一安排？')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   const picker = screen.getByText(/议题材料（/).closest('details')!
   expect(rewrite.compareDocumentPosition(picker) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   expect(picker.open).toBe(false)

@@ -42,6 +42,19 @@ test('the batch selector names its empty manager state instead of offering a leg
   expect(screen.queryAllByRole('option', { name: 'Original workspace' })).toHaveLength(0)
 })
 
+test('a regular workspace links to the manager only when the local batch API exists', async () => {
+  window.__LIGHTRAG_CONFIG__ = { batchOnly: false }
+  const { client } = batchClientFixture()
+  const view = renderWithProviders(<BatchWorkbenchSelector client={client} />)
+  const manager = await screen.findByRole('link', { name: 'Manage batches' })
+  expect(manager.getAttribute('href')).toBe('/batch-settings/')
+  const standalone = batchClientFixture().client
+  standalone.list.mockRejectedValueOnce(Object.assign(new Error('No batch control'), { status: 404 }))
+  view.rerender(<BatchWorkbenchSelector client={standalone} />)
+  await waitFor(() => expect(screen.queryByRole('link', { name: 'Manage batches' })).toBeNull())
+  expect(screen.queryByRole('button', { name: 'Create batch' })).toBeNull()
+})
+
 test('the regular deployment keeps its original workspace entry available', () => {
   window.__LIGHTRAG_CONFIG__ = { batchOnly: false }
   const { client } = batchClientFixture()

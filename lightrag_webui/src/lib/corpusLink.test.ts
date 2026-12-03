@@ -26,6 +26,13 @@ test('a copied case link binds the record to its source batch and entry', () => 
   expect(window.location.search).toBe('?tab=topics')
 })
 
+test('opening discussion from batch management selects its batch before reading any topics', () => {
+  window.history.replaceState(null, '', '/webui/?tab=topics&corpusBatch=batch-a#/')
+  expect(linkedCorpusBatch(new URL(window.location.href))).toBe('batch-a')
+  clearForeignCorpusLink('batch-b')
+  expect(linkedCorpusBatch(new URL(window.location.href))).toBeUndefined()
+})
+
 test('unscoped legacy topic IDs refer to the default workspace', () => {
   window.history.replaceState(null, '', '/webui/?tab=topics&topic=5')
   expect(linkedCorpusId('topic')).toBe(5)

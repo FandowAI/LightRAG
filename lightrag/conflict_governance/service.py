@@ -31,7 +31,7 @@ class ConflictGovernance:
         self._wake = asyncio.Event()
         self._rescan = asyncio.Event()
         self._debate_wake = asyncio.Event()
-        self.auto_debate = get_env_value("KNOWLEDGE_CONFLICT_AUTO_DEBATE", True, bool)
+        self.auto_debate = get_env_value("KNOWLEDGE_CONFLICT_AUTO_DEBATE", False, bool)
         self.debate_concurrency = max(
             1, get_env_value("KNOWLEDGE_CONFLICT_DEBATE_CONCURRENCY", 1, int)
         )
@@ -126,11 +126,12 @@ class ConflictGovernance:
         while True:
             self._debate_wake.clear()
             try:
-                if recover and self.auto_debate:
+                if recover:
                     if loop.time() >= next_backlog_scan:
                         # Also pick up cases imported by a process with the worker off.
                         await asyncio.to_thread(self.store.reconcile_topic_decisions)
-                        await asyncio.to_thread(self.store.queue_missing_debates)
+                        if self.auto_debate:
+                            await asyncio.to_thread(self.store.queue_missing_debates)
                         next_backlog_scan = loop.time() + 60
                     # A previous worker may have exited after saving the discussion
                     # but before applying it. This operation uses only local evidence.

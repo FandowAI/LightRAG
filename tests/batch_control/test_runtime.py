@@ -15,7 +15,6 @@ from lightrag.batch_control.runtime_config import RuntimePolicy, clean_environme
 from lightrag.batch_control.runtime_process import (
     ProcessBackend,
     atomic_json,
-    process_identity,
     process_scope,
 )
 from lightrag.batch_control.storage import Conflict, IntegrityError
@@ -158,7 +157,41 @@ def managed(runtime_setup, monkeypatch):
 
 
 def create(control, key="first"):
-    return control.create("user", "Same display name", key)
+    return control.create("user", f"Batch {key}", key)
+
+
+def test_governance_settings_reach_child_without_persisting_credentials(
+    managed, tmp_path, monkeypatch
+):
+    control, runtime, backend = managed
+    batch = create(control)
+    settings = tmp_path / "governance.env"
+    settings.write_text(
+        "ENABLE_KNOWLEDGE_CONFLICTS=true\n"
+        "KNOWLEDGE_GOVERNANCE_LLM_BASE_URL=https://example.invalid/v1\n"
+        "KNOWLEDGE_GOVERNANCE_LLM_API_KEY=test-private-key\n"
+        "WORKSPACE=unexpected-workspace\n"
+    )
+    captured = {}
+    launch = backend.launch
+
+    def observe_launch(spec, env):
+        captured.update(env)
+        return launch(spec, env)
+
+    monkeypatch.setattr(backend, "launch", observe_launch)
+    runtime = RuntimeSupervisor(
+        control,
+        replace(runtime.policy, governance_env_file=settings),
+        actor="user",
+        backend=backend,
+    )
+    lease = runtime.start(batch["id"], batch["active"])
+    startup = backend.specs[lease.pid]["startup"]
+    assert captured["KNOWLEDGE_GOVERNANCE_LLM_API_KEY"] == "test-private-key"
+    assert "test-private-key" not in json.dumps(startup)
+    assert startup["environment"]["ENABLE_KNOWLEDGE_CONFLICTS"] == "true"
+    assert captured["WORKSPACE"] == batch["workspace"]
 
 
 def test_running_process_does_not_silently_reuse_changed_deployment_policy(managed):
@@ -339,7 +372,7 @@ def test_pid_reuse_never_authorizes_a_signal(monkeypatch):
     backend = ProcessBackend()
     record = {
         "pid": os.getpid(),
-        "process_identity": str(float(process_identity(os.getpid())) - 1),
+        "process_identity": "ticks:-1",
         "process_scope": process_scope(),
     }
     monkeypatch.setattr(
@@ -415,10 +448,12 @@ def test_unsupported_parser_or_chunker_is_rejected_without_launch(
     control.defaults = control.defaults.model_copy(
         update={"rag": control.defaults.rag.model_copy(update={field: value})}
     )
-    batch = create(control)
     backend = FakeBackend()
     runtime = RuntimeSupervisor(control, policy, actor="user", backend=backend)
-    with pytest.raises(ValueError, match="Unsupported managed chunking strategy"):
+    with pytest.raises(
+        ValueError, match="chunking_strategy|Unsupported managed chunking strategy"
+    ):
+        batch = create(control)
         runtime.start(batch["id"], batch["active"])
     assert backend.launches == 0
 

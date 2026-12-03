@@ -332,9 +332,16 @@ class TopicHistoryService:
         # a related issue, several decisive claims in this chunk (a discussion
         # and its ballot), or adjacent text that may hold a decisive record.
         nearby_ballot = any(BALLOT_MARKER.search(row["text"]) for row in adjacent)
+        # Several contrary claims can originate in the very same chunk. They
+        # have no outside neighbour and still deserve one semantic scope check.
+        local_pairs = await asyncio.to_thread(
+            self.store.local_case_pairs, [row["id"] for row in rows]
+        ) if len(rows) > 1 else []
+        pair_claims = {cid for pair in local_pairs for cid in pair}
         if (
             not other
             and not nearby_ballot
+            and not local_pairs
             and not (decisive and (len(own) > 1 or adjacent))
         ):
             return own
@@ -349,6 +356,7 @@ class TopicHistoryService:
                 and c["members"] == 1
                 and c["examples"]
                 and c["examples"][0]["claim_id"] in job_claims
+                and c["examples"][0]["claim_id"] not in pair_claims
             )
         ]
         if historical:

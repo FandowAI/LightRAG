@@ -332,6 +332,8 @@ class RuntimeSupervisor:
             include(self.control.workspace_profile_file)
         if self.policy.storage_credentials_file is not None:
             include(self.policy.storage_credentials_file)
+        if self.policy.governance_env_file is not None:
+            include(self.policy.governance_env_file)
         for path in sorted(self.control.catalog.credentials.values()):
             include(path)
         include(record["spec_path"])

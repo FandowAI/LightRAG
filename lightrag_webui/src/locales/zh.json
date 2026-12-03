@@ -1,7 +1,13 @@
 {
   "cpt": {
+    "topicList": "议题列表",
+    "allTopics": "全部议题（{{count}}）",
+    "disagreements": "只看分歧（{{count}}）",
+    "disagreementScope": "显示已标为「观点分歧」或「制度或版本冲突」的议题。待核实是处理状态，议题也可能尚未分类。",
+    "noDisagreements": "目前还没有议题被标为分歧。",
+    "topicPage": "第 {{page}} / {{total}} 页",
     "workspaceTitle": "语料整理",
-    "topicSection": "讨论与改写",
+    "topicSection": "讨论整理",
     "reviewSection": "核实矛盾记载",
     "correct": {
       "redirect": "已并入 #{{id}}",
@@ -1259,7 +1265,7 @@
     "legacy": "原工作区",
     "opening": "正在打开批次…",
     "refresh": "刷新批次",
-    "manage": "新建／配置批次",
+    "manage": "批次管理",
     "enter": "进入工作台",
     "workflow": "批次处理",
     "operation": "操作",

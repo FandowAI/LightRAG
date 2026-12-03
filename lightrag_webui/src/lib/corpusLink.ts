@@ -3,8 +3,9 @@ import { useBatchContext } from '@/stores/batchContext'
 // Topic and case numbers are local to a workspace. Only restore the ID when
 // the batch owning this link is selected. Legacy links refer to the default.
 export function linkedCorpusBatch(url: URL): string | undefined {
-  if (url.searchParams.get('tab') !== 'topics' || !(url.searchParams.has('topic') || url.searchParams.has('case'))) return undefined
-  return url.searchParams.get('corpusBatch') ?? ''
+  if (url.searchParams.get('tab') !== 'topics') return undefined
+  if (url.searchParams.has('corpusBatch')) return url.searchParams.get('corpusBatch') ?? ''
+  return url.searchParams.has('topic') || url.searchParams.has('case') ? '' : undefined
 }
 
 export function linkedCorpusId(kind: 'case' | 'topic') {

@@ -196,6 +196,18 @@ export default defineConfig(({ mode }) => {
       react(),
       tailwindcss(),
       lightragRuntimeConfigPlugin(env),
+      {
+        name: 'preserve-native-batch-pages',
+        apply: 'build',
+        buildStart() {
+          // These server-owned templates are tracked alongside generated WebUI assets.
+          // Re-emit them so Vite can still clear obsolete bundles from the output.
+          for (const fileName of ['batch-manager.html', 'batch-configuration.html', 'assets/batch-manager.js']) {
+            const source = fs.readFileSync(path.resolve(import.meta.dirname, '../lightrag/api/webui', fileName))
+            this.emitFile({ type: 'asset', fileName, source })
+          }
+        }
+      },
       workspaceFirstLoadAuditPlugin()
     ],
     resolve: {

@@ -5,12 +5,15 @@
 from dataclasses import replace
 import json
 import os
+from pathlib import Path
 
 import psutil
 import pytest
 
 from lightrag.batch_control.runtime_process import (
+    compare_process_identity,
     ProcessBackend,
+    process_identity,
     process_scope,
     scope_disposition,
 )
@@ -18,6 +21,50 @@ from lightrag.batch_control.storage import Conflict, IntegrityError
 from .test_runtime import managed, runtime_setup  # noqa: F401
 
 pytestmark = pytest.mark.offline
+
+
+def test_process_birth_is_stable_across_wall_clock_steps(monkeypatch):
+    process = psutil.Process()
+    previous = str(process.create_time())
+    ticks = process_identity(process.pid)
+    monkeypatch.setattr(psutil.Process, "create_time", lambda _: float(previous) + 7)
+    assert compare_process_identity(process, ticks) == "match"
+    assert compare_process_identity(process, previous) == "unknown"
+    assert compare_process_identity(process, str(float(previous) + 7)) == "match"
+
+
+@pytest.mark.parametrize(
+    "case", ["same", "ancestor", "absent", "wrong_pid", "wrong_link"]
+)
+def test_scope_evidence_when_pid_one_is_private(monkeypatch, case):
+    pid = str(os.getpid())
+    readlink = os.readlink
+    read_text = Path.read_text
+
+    def link(path):
+        if path == "/proc/1/ns/pid":
+            raise PermissionError()
+        if path == "/proc/self":
+            return "0" if case == "wrong_link" else pid
+        return readlink(path)
+
+    def status(path):
+        if path == Path("/proc/self/status"):
+            return {
+                "ancestor": f"NStgid:\t{pid}\t{pid}",
+                "absent": "Pid:\t1",
+                "wrong_pid": "NStgid:\t0",
+            }.get(case, f"NStgid:\t{pid}")
+        return read_text(path)
+
+    monkeypatch.setattr(os, "readlink", link)
+    monkeypatch.setattr(Path, "read_text", status)
+    if case == "same":
+        scope = process_scope()
+        assert scope["procfs_namespace"] == scope["namespace"]
+    else:
+        with pytest.raises(RuntimeError, match="procfs PID namespace"):
+            process_scope()
 
 
 def foreign_scope(value):

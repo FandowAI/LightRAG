@@ -9,10 +9,13 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 from tempfile import NamedTemporaryFile
 import time
 
 import psutil
+
+from .provider_quota.core import verified_pid_namespace
 
 
 def atomic_json(path: Path, value):
@@ -34,21 +37,32 @@ def atomic_json(path: Path, value):
 
 
 def process_identity(pid):
+    if sys.platform.startswith("linux"):
+        # Field 22 is immutable ticks since boot. Wall-clock create_time can
+        # change for a live PID when Linux/WSL synchronizes its clock.
+        stat = Path(f"/proc/{pid}/stat").read_bytes()
+        return "ticks:" + str(int(stat.rsplit(b")", 1)[1].split()[19]))
     return str(psutil.Process(pid).create_time())
+
+
+def compare_process_identity(process, recorded):
+    if recorded.startswith("ticks:"):
+        return "match" if process_identity(process.pid) == recorded else "reused"
+    if str(process.create_time()) == recorded:
+        return "match"
+    # An older record cannot distinguish a clock adjustment from PID reuse.
+    return "unknown"
 
 
 def process_scope() -> dict:
     """Bind PID observations to their host, boot and procfs namespace."""
-    namespace = os.readlink("/proc/self/ns/pid")
-    visible = os.readlink("/proc/1/ns/pid")
-    if namespace != visible:
-        raise RuntimeError("Procfs does not represent this process's PID namespace")
+    namespace = verified_pid_namespace()
     return {
         "schema_version": 1,
         "machine": hashlib.sha256(Path("/etc/machine-id").read_bytes()).hexdigest(),
         "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
         "namespace": namespace,
-        "procfs_namespace": visible,
+        "procfs_namespace": namespace,
     }
 
 
@@ -126,8 +140,9 @@ class ProcessBackend:
             return "unknown"
         try:
             process = psutil.Process(pid)
-            if str(process.create_time()) != record["process_identity"]:
-                return "reused"
+            match = compare_process_identity(process, record["process_identity"])
+            if match != "match":
+                return match
             if process.status() == psutil.STATUS_ZOMBIE:
                 self._reap(pid)
                 return "gone"

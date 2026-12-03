@@ -122,8 +122,14 @@ class FixtureModel:
             for quote, text in NARRATION.items()
             if quote in members
         ]
-        result = {"sentences": lines, "current": [], "gaps": []}
-        if "你是沿革整理员" not in prompt:
+        result = {
+            "sentences": lines,
+            "current": [],
+            "gaps": [],
+            "unverified_pairs": [],
+            "review_needed": False,
+        }
+        if "你是讨论整理员" not in prompt:
             self.decisions_seen_by_writer.append(BALLOT in members)
             result["focus"] = {
                 "question": ISSUE,

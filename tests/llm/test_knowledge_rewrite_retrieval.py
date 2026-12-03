@@ -14,7 +14,7 @@ pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
 PUBLISHED = {
     "id": "topic-1-v8",
     "content": "讨论记录显示，方案先被提出，随后增加了适用条件。",
-    "file_path": "议题沿革/激励方式（v8）",
+    "file_path": "讨论整理/激励方式（v8）",
 }
 ROWS = {
     "old": {"content": "旧说法甲", "file_path": "历史甲.md"},

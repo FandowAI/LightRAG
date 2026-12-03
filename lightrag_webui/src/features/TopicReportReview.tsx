@@ -7,6 +7,12 @@ const panel = 'space-y-3 rounded-lg border p-4'
 type Section = 'sentences' | 'current'
 const labels: Record<Section, string> = { sentences: '讨论经过', current: '现行口径' }
 const sections: Section[] = ['sentences', 'current']
+const kindDescriptions: Record<string, string> = {
+  '互补说明': '几份材料可以一起理解，一份补充了另一份的理由、条件或做法。',
+  '观点分歧': '材料对同一个问题提出了不同主张。',
+  '制度或版本冲突': '不同材料记载的规定或决定有出入，需要核对适用范围和版本。',
+  '证据不足': '现有原句还不足以说明各方的关系或结论。',
+}
 const focusKinds = ['观点分歧', '制度或版本冲突', '互补说明', '证据不足']
 
 export function Source({ claim }: { claim: TopicClaim }) {
@@ -39,6 +45,7 @@ function FocusSummary({ focus }: { focus: TopicFocus }) {
       <span className="border-l pl-3 text-sm text-muted-foreground">{focus.kind}</span>
     </div>
     <p className="mt-2 text-lg font-semibold leading-relaxed text-foreground">{focus.question}</p>
+    {kindDescriptions[focus.kind] && <p className="mt-1 text-sm text-muted-foreground">{kindDescriptions[focus.kind]}</p>}
     {focus.positions.length > 0 && <div className="mt-4 grid gap-3 sm:grid-cols-2">{focus.positions.map((position, i) =>
       <div key={i} className="rounded-md border bg-background px-4 py-3">
         <h4 className="text-sm font-semibold">{position.label}</h4>
@@ -118,20 +125,10 @@ export default function TopicReportReview({ topic, draft, busy, onPublish }: {
     if (section === 'current') setApproveCurrent(false)
   }
   return <div className="space-y-4">
-    {report.focus ? <FocusSummary focus={report.focus} /> : <section className={panel}>
-      <h3 className="text-sm font-semibold">讨论的问题</h3>
-      <p className="text-sm text-muted-foreground">此版本尚未整理各方主张。点击「重新生成改写」可根据原文重新整理。</p>
-    </section>}
     <section className="space-y-4 rounded-lg border bg-background p-4 md:p-5">
       <h3 className="font-semibold">整理后的段落</h3>
       {report !== draft && <p className="text-xs text-muted-foreground">本次编辑尚未保存。</p>}
       <Paragraph rows={report.sentences} />
-      <div className="border-t pt-3"><h4 className="text-sm font-semibold">{currentLabel}</h4>
-        {report.current.length ? <Paragraph rows={report.current} /> :
-          <p className="mt-1 text-sm text-muted-foreground">本版没有提出新的现行口径。</p>}
-        {active?.current_revision && active.current_revision !== active.revision &&
-          <p className="text-xs text-muted-foreground">现行口径查询仍使用第 {active.current_revision} 版中人工核准的内容。</p>}
-      </div>
       <details className="rounded-md bg-muted/40 px-3 py-2"><summary className="cursor-pointer text-sm font-medium">核对主张和逐句原文</summary>
         {report.focus?.positions.map((position, i) => <div className="mt-3" key={i}>
           <h4 className="text-xs font-semibold">{position.label}</h4><CitedSentence sentence={position} members={topic.members} />
@@ -140,6 +137,16 @@ export default function TopicReportReview({ topic, draft, busy, onPublish }: {
           {report[key].map((row, i) => <CitedSentence key={i} sentence={row} members={topic.members} />)}
         </div>)}
       </details>
+      {report.focus ? <FocusSummary focus={report.focus} /> : <section className={panel}>
+        <h3 className="text-sm font-semibold">讨论的问题</h3>
+        <p className="text-sm text-muted-foreground">此版本尚未整理各方主张。点击「重新整理」可补充各方主张。</p>
+      </section>}
+      <div className="border-t pt-3"><h4 className="text-sm font-semibold">{currentLabel}</h4>
+        {report.current.length ? <Paragraph rows={report.current} /> :
+          <p className="mt-1 text-sm text-muted-foreground">本版没有提出新的现行口径。</p>}
+        {active?.current_revision && active.current_revision !== active.revision &&
+          <p className="text-xs text-muted-foreground">现行口径查询仍使用第 {active.current_revision} 版中人工核准的内容。</p>}
+      </div>
       <details className="space-y-3 border-t py-2"><summary className="cursor-pointer text-sm font-medium">人工修订或核准现行口径</summary>
         {report.focus && <fieldset disabled={busy} className="space-y-2">
           <legend className="font-medium">讨论的问题</legend>

@@ -45,13 +45,15 @@ def test_initialization_has_no_side_effects_and_batch_registration_is_not_runtim
         for task in document.recipe["workflow"]["parameters"].values()
         if isinstance(task, dict) and "prompt_file" in task
     )
-    assert owner["workspace"].startswith("batch_")
+    assert owner["workspace"].startswith("Same_display_name_")
 
 
-def test_create_is_idempotent_and_same_name_allocates_new_identity(factory):
+def test_create_is_idempotent_and_distinct_names_allocate_separate_identities(factory):
     service, a = new(factory)
     assert service.create("user", "Test", "create") == a
-    b = service.create("user", "Test", "another")
+    with pytest.raises(Conflict, match="name already exists"):
+        service.create("user", "Test", "another")
+    b = service.create("user", "Another", "another")
     assert (
         a["id"] != b["id"]
         and a["workspace"] != b["workspace"]

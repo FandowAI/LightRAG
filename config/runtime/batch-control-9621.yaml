@@ -34,6 +34,7 @@ runtime:
   python: /root/MasterRAG/LightRAG/.venv/bin/python
   storage_mode: neo4j_milvus
   storage_credentials_file: /root/MasterRAG/LightRAG/.env
+  governance_env_file: /root/MasterRAG/LightRAG/.env
   max_processes: 8
   startup_timeout: 120
   stop_timeout: 30

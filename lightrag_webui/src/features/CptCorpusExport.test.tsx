@@ -32,7 +32,7 @@ test.each(['paragraphs', 'documents'] as const)('downloads text-only %s JSONL an
     ]
     const documents = [
       { id: 'doc-a', title: '原文', text: paragraphs[0].text + '\n\n' + paragraphs[1].text, paragraph_ids: ['a', 'b'] },
-      { id: 'topic-7', title: '议题沿革', text: paragraphs[2].text, paragraph_ids: ['c'] }
+      { id: 'topic-7', title: '激励方案讨论整理稿', text: paragraphs[2].text, paragraph_ids: ['c'] }
     ]
     const documentMetadata = { documents, document_manifest: [{ id: 'doc-a' }, { id: 'topic-7' }], document_snapshot_id: 'doc-v7' }
     axiosInstance.defaults.adapter = async config => {

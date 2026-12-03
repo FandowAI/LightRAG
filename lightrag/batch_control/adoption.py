@@ -22,7 +22,7 @@ from .contracts import Contract, Name, Configuration, identifier
 from .references import Catalog
 from .resources import digest
 from .runtime import RuntimeSupervisor
-from .runtime_process import process_scope
+from .runtime_process import compare_process_identity, process_scope
 from .runtime_config import ModelProfile, EmbeddingProfile, _credential, compile_startup
 from .service import BatchControl
 from .storage import Conflict, IntegrityError
@@ -152,8 +152,9 @@ class SourceProcess:
             raise Conflict("Source process is not visible in this host/PID namespace")
         try:
             process = psutil.Process(observation["pid"])
-            if str(process.create_time()) != observation["process_identity"]:
-                if gone_ok:
+            identity = compare_process_identity(process, observation["process_identity"])
+            if identity != "match":
+                if gone_ok and identity == "reused":
                     return None
                 raise Conflict("Source PID identity changed")
             if process.status() == psutil.STATUS_ZOMBIE:

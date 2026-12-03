@@ -12,6 +12,12 @@ from lightrag.utils import TruncatedResponse
 pytestmark = pytest.mark.offline
 
 
+@pytest.fixture(autouse=True)
+def reviewed_mode(monkeypatch):
+    # The original review, search and adjudication protocol remains available.
+    monkeypatch.setenv("KNOWLEDGE_REWRITE_REVIEW", "true")
+
+
 @pytest.fixture
 def members():
     return [
@@ -65,6 +71,75 @@ def brief(**changes):
 
 def as_json(*args):
     return [json.dumps(a, ensure_ascii=False) for a in args]
+
+
+@pytest.mark.asyncio
+async def test_default_single_pass_keeps_both_accounts_pending(monkeypatch, members):
+    monkeypatch.delenv("KNOWLEDGE_REWRITE_REVIEW")
+    text = brief(review_needed=False, unverified_pairs=[[5, 7]])
+    complete = AsyncMock(side_effect=as_json(text))
+    report = await generate_topic_report("自选", members, complete)
+    complete.assert_awaited_once()
+    assert report["sentences"] == text["sentences"]
+    assert report["critique"] == report["verifications"] == []
+    assert report["unverified_pairs"] == [[5, 7]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first, message, count",
+    [
+        (
+            brief(
+                review_needed=False,
+                unverified_pairs=[],
+                sentences=[{"text": "一份通知提及试点。", "evidence_ids": [7]}],
+            ),
+            "遗漏",
+            2,
+        ),
+        (
+            brief(
+                review_needed=False,
+                unverified_pairs=[],
+                sentences=[{"text": "后来一次会议决定自选。", "evidence_ids": [7, 5]}],
+            ),
+            "先后",
+            2,
+        ),
+        (brief(review_needed=False, unverified_pairs=[[5, 999]]), "registered", 1),
+    ],
+)
+async def test_direct_mode_still_checks_evidence(
+    monkeypatch, members, first, message, count
+):
+    monkeypatch.delenv("KNOWLEDGE_REWRITE_REVIEW")
+    members[0]["quote"] = "有人提议自选。"
+    complete = AsyncMock(return_value=as_json(first)[0])
+    with pytest.raises(ValueError, match=message):
+        await generate_topic_report("自选", members, complete)
+    assert complete.await_count == count
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requests_review", [True, False])
+async def test_single_pass_escalates_authority_or_search(
+    monkeypatch, members, requests_review
+):
+    monkeypatch.delenv("KNOWLEDGE_REWRITE_REVIEW")
+    current = (
+        [] if requests_review else [{"text": "本期销售试点。", "evidence_ids": [7]}]
+    )
+    initial = brief(
+        current=current, review_needed=requests_review, unverified_pairs=[[5, 7]]
+    )
+    complete = AsyncMock(side_effect=as_json(initial, critic(), brief(current=current)))
+    search = AsyncMock(return_value=[])
+    result = await generate_topic_report("自选", members, complete, search)
+    assert complete.await_count == 3
+    search.assert_awaited_once()
+    assert result["current"] == current
+    assert result["unverified_pairs"] == [[5, 7]]
 
 
 @pytest.mark.asyncio
@@ -326,3 +401,40 @@ async def test_chronology_requires_original_sequence_cue(source, permitted):
     else:
         with pytest.raises(ValueError, match="先后"):
             await generate_topic_report("激励", members, complete)
+
+
+@pytest.mark.asyncio
+async def test_writer_repairs_omitted_competing_amount_even_when_both_ids_cited(monkeypatch):
+    monkeypatch.delenv("KNOWLEDGE_REWRITE_REVIEW")
+    sources = [
+        {"id": i, "subject": "材料预算", "predicate": "单次上限", "value": value,
+         "quote": f"纪要记载材料预算的单次上限为{value}。"}
+        for i, value in [(5, "500元"), (7, "1,500元")]
+    ]
+    bad = brief(review_needed=False, unverified_pairs=[], sentences=[
+        {"text": "会议规定上限为1500元。", "evidence_ids": [5, 7]}
+    ])
+    good = {**bad, "sentences": [{"text": "一份纪要记为500元，另一份记为1500元。", "evidence_ids": [5, 7]}]}
+    model = AsyncMock(side_effect=as_json(bad, good))
+    result = await generate_topic_report("单次上限是多少？", sources, model)
+    assert result["sentences"] == good["sentences"]
+    assert "500元" in model.await_args_list[1].args[0]
+
+
+@pytest.mark.asyncio
+async def test_unresolved_opposite_accounts_cannot_share_only_one_claim(monkeypatch):
+    monkeypatch.delenv("KNOWLEDGE_REWRITE_REVIEW")
+    sources = [
+        {"id": i, "value": value, "quote": f"纪要记载{value}自选期限。"}
+        for i, value in [(5, "允许"), (7, "不允许")]
+    ]
+    bad = brief(review_needed=False, unverified_pairs=[[5, 7]], sentences=[
+        {"text": "该会议不允许自选期限。", "evidence_ids": [5, 7]}
+    ])
+    good = {**bad, "unverified_pairs": [], "sentences": [{"text": "一份纪要记为可以自选期限。", "evidence_ids": [5]},
+                                 {"text": "另一份纪要记为不能自选期限。", "evidence_ids": [7]}]}
+    model = AsyncMock(side_effect=as_json(bad, good))
+    result = await generate_topic_report("可以自选期限吗？", sources, model)
+    assert model.await_count == 2
+    assert result["unverified_pairs"] == [[5, 7]]
+    assert result["sentences"] == good["sentences"]

@@ -240,7 +240,12 @@ def load_deployment(path: Path):
                 raise ValueError("Adopted profile conflicts with a deployment profile")
             catalog.profiles[name] = profile
     runtime = dict(settings.runtime)
-    for key in ("project_directory", "python", "storage_credentials_file"):
+    for key in (
+        "project_directory",
+        "python",
+        "storage_credentials_file",
+        "governance_env_file",
+    ):
         if runtime.get(key) is not None:
             runtime[key] = absolute(runtime[key])
     policy = RuntimePolicy(**runtime)

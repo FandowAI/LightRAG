@@ -1,7 +1,13 @@
 {
   "cpt": {
+    "topicList": "Topics",
+    "allTopics": "All topics ({{count}})",
+    "disagreements": "Disagreements ({{count}})",
+    "disagreementScope": "Includes differing positions and conflicting policies or versions. Items awaiting review may still be unclassified.",
+    "noDisagreements": "No topics have been classified as disagreements yet.",
+    "topicPage": "Page {{page}} of {{total}}",
     "workspaceTitle": "Corpus preparation",
-    "topicSection": "Discussions and rewrites",
+    "topicSection": "Discussion summaries",
     "reviewSection": "Verify conflicting accounts",
     "correct": {
       "redirect": "Merged into #{{id}}",
@@ -1261,7 +1267,7 @@
     "legacy": "Original workspace",
     "opening": "Opening batch…",
     "refresh": "Refresh batches",
-    "manage": "Create / configure batches",
+    "manage": "Manage batches",
     "enter": "Enter workbench",
     "workflow": "Batch processing",
     "operation": "Operation",

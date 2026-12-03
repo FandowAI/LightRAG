@@ -23,6 +23,7 @@ import re
 import time
 import unicodedata
 from collections import defaultdict
+from itertools import zip_longest
 from uuid import uuid4
 
 from .cpt_export import CPT_DISCOVERY_RECEIPTS_SCHEMA
@@ -132,6 +133,13 @@ def issue_terms(*texts, limit=MAX_TERMS_PER_CLAIM):
                 words.extend(word[i : i + 2] for i in range(len(word) - 1))
                 words.extend(word[i : i + 3] for i in range(len(word) - 2))
     return list(dict.fromkeys(w for w in words if len(w) >= 2))[:limit]
+
+
+def _interleave_unique(groups):
+    """Preserve rank within each input while sharing a finite recall budget."""
+    return list(dict.fromkeys(
+        item for rank in zip_longest(*groups) for item in rank if item is not None
+    ))
 
 
 def locate_quote(text: str, quote: str) -> str | None:
@@ -335,19 +343,14 @@ class IssueIndex(IssueReviewMixin):
                 if found:
                     own_ids.append(found[0])
             own_ids = list(dict.fromkeys(own_ids))
-            terms = []
+            claim_terms = []
             for row in rows:
                 row = dict(row)
-                terms.extend(
-                    issue_terms(
-                        row.get("subject"),
-                        row.get("predicate"),
-                        row.get("value"),
-                        row.get("scope"),
-                        row.get("quote"),
-                    )
-                )
-            terms = list(dict.fromkeys(terms))
+                claim_terms.append(issue_terms(
+                    row.get("subject"), row.get("predicate"), row.get("value"),
+                    row.get("scope"), row.get("quote"),
+                ))
+            terms = _interleave_unique(claim_terms)
             limited = len(terms) > MAX_TERMS_PER_QUERY
             scores = defaultdict(float)
             for term in terms[:MAX_TERMS_PER_QUERY]:
@@ -363,29 +366,26 @@ class IssueIndex(IssueReviewMixin):
                     if issue_id not in own_ids:
                         scores[issue_id] += weight
             ranked = sorted(scores, key=lambda i: (-scores[i], i))[:limit + 1]
-            nearby_ids = []
-            if nearby_chunks:
-                nearby_ids = [
-                    row[0]
-                    for row in db.execute(
-                        """SELECT DISTINCT m.issue_id FROM issue_members m
-                        JOIN claims c ON c.id=m.claim_id JOIN jobs j ON j.id=c.job_id
-                        WHERE j.chunk_id IN (SELECT value FROM json_each(?))
-                        AND m.issue_id NOT IN (SELECT value FROM json_each(?))
-                        LIMIT ?""",
-                        (
-                            json.dumps(list(dict.fromkeys(nearby_chunks))[:100]),
-                            json.dumps(own_ids),
-                            limit + 1,
-                        ),
-                    )
-                ]
-            others = []
-            for offset in range(max(len(ranked), len(nearby_ids))):
-                for channel in (ranked, nearby_ids):
-                    if offset < len(channel) and channel[offset] not in others:
-                        others.append(channel[offset])
-            limited = limited or len(others) > limit
+            # A SQL IN over all neighbour IDs loses their retrieval rank. Take
+            # an indexed, bounded issue list per source chunk, then share slots
+            # so one dense passage cannot consume the whole semantic budget.
+            neighbors = list(dict.fromkeys(nearby_chunks))
+            own_json = json.dumps(own_ids)
+            per_chunk = []
+            for chunk_id in neighbors[:100]:
+                hits = db.execute(
+                    """SELECT DISTINCT m.issue_id FROM jobs j
+                    CROSS JOIN claims c ON c.job_id=j.id
+                    CROSS JOIN issue_members m ON m.claim_id=c.id
+                    WHERE j.chunk_id=? AND m.issue_id NOT IN
+                        (SELECT value FROM json_each(?))
+                    ORDER BY c.id,m.issue_id LIMIT ?""",
+                    (chunk_id, own_json, limit + 1),
+                )
+                per_chunk.append([row[0] for row in hits])
+            nearby_ids = _interleave_unique(per_chunk)
+            others = _interleave_unique((ranked, nearby_ids))
+            limited = limited or len(neighbors) > 100 or len(others) > limit
             others = others[:limit]
             return {
                 "own": [self._summary(db, issue_id) for issue_id in own_ids],
@@ -937,7 +937,26 @@ class IssueIndex(IssueReviewMixin):
                 collision = db.execute(
                     "SELECT id FROM history_topics WHERE title=?", (title,)
                 ).fetchone()
-                if (
+                # A reviewer may have confirmed a concrete pair before automatic
+                # discovery. Reuse its existing paragraph on exact source IDs,
+                # even when the newly proposed title is worded differently.
+                manual = db.execute(
+                    """SELECT DISTINCT l.topic_id FROM issue_members a
+                       JOIN cases c ON c.lhs=a.claim_id
+                       JOIN history_human_findings f ON f.case_id=c.id
+                       JOIN issue_members b ON b.issue_id=a.issue_id AND b.claim_id=c.rhs
+                       JOIN history_members l ON l.claim_id=c.lhs AND l.selected=1
+                       JOIN history_members r ON r.topic_id=l.topic_id AND r.claim_id=c.rhs AND r.selected=1
+                       WHERE a.issue_id=? AND NOT EXISTS
+                       (SELECT 1 FROM issue_candidates i WHERE i.promoted_topic=l.topic_id)
+                       AND NOT EXISTS (SELECT 1 FROM history_members excluded
+                         JOIN issue_members m ON m.claim_id=excluded.claim_id
+                         WHERE m.issue_id=a.issue_id AND excluded.topic_id=l.topic_id AND excluded.selected=0)
+                       LIMIT 2""", (issue_id,),
+                ).fetchall()
+                if len(manual) == 1:
+                    tid = manual[0][0]
+                elif (
                     collision
                     and db.execute(
                         """SELECT 1 FROM history_members h JOIN issue_members m USING(claim_id)

@@ -5,6 +5,7 @@ import json
 from types import SimpleNamespace
 import os
 from pathlib import Path
+import sys
 import time
 
 from fastapi import FastAPI, Request
@@ -114,6 +115,8 @@ async def test_cpt_batch_export_uses_only_scoped_child_credentials(mailbox):
 async def test_entity_merge_write_uses_private_generation_auth_and_preserves_other_workspace(
     mailbox, tmp_path, monkeypatch
 ):
+    # Import the server configuration with its own CLI arguments.
+    monkeypatch.setattr(sys, "argv", [sys.argv[0]])
     from lightrag.api import utils_api
     from lightrag.api.routers.entity_merge_routes import create_entity_merge_routes
     from lightrag.entity_merge import EntityMergeManager
@@ -164,6 +167,7 @@ async def test_entity_merge_write_uses_private_generation_auth_and_preserves_oth
             ["Authorization", "Bearer untrusted"],
         ],
         json.dumps(payload).encode(),
+        revision=batch["active"],
     )
     claimed = store.claim(spec)
     await HttpRunner(app, spec).execute(claimed)
@@ -199,7 +203,13 @@ async def test_entity_merge_parent_permissions_reject_edits_and_paid_previews(ma
 
 def test_claim_is_lease_bound_and_configuration_pending_closes_admission(mailbox):
     control, _, batch, _, lease, store, spec = mailbox
-    row = store.submit("user", batch["id"], lease, "GET", "/health", "", [], b"")
+    with pytest.raises(Conflict, match="changed before HTTP admission"):
+        store.submit(
+            "user", batch["id"], lease, "GET", "/health", "", [], b"", revision="stale"
+        )
+    row = store.submit(
+        "user", batch["id"], lease, "GET", "/health", "", [], b"", revision=batch["active"]
+    )
     assert store.claim({**spec, "generation": 999}) is None
     claimed = store.claim(spec)
     assert claimed["id"] == row["id"] and claimed["state"] == "running"
@@ -216,17 +226,23 @@ def test_claim_is_lease_bound_and_configuration_pending_closes_admission(mailbox
     )
     with pytest.raises(Conflict):
         store.submit(
-            "user", batch["id"], lease, "POST", "/documents/upload", "", [], b"file"
+            "user", batch["id"], lease, "POST", "/documents/upload", "", [], b"file",
+            revision=batch["active"],
         )
 
 
 def test_lost_generation_retires_running_and_queued_http_without_replaying(mailbox):
     _, _, batch, runtime, lease, store, spec = mailbox
     running = store.submit(
-        "user", batch["id"], lease, "POST", "/documents/text", "", [], b"text"
+        "user", batch["id"], lease, "POST", "/documents/text", "", [], b"text",
+        revision=batch["active"],
     )
-    queued = store.submit("user", batch["id"], lease, "GET", "/graphs", "", [], b"")
-    completed = store.submit("user", batch["id"], lease, "GET", "/health", "", [], b"")
+    queued = store.submit(
+        "user", batch["id"], lease, "GET", "/graphs", "", [], b"", revision=batch["active"]
+    )
+    completed = store.submit(
+        "user", batch["id"], lease, "GET", "/health", "", [], b"", revision=batch["active"]
+    )
     store.update(
         batch["id"], completed["id"], lease.generation, state="completed", status=200
     )
@@ -240,7 +256,7 @@ def test_lost_generation_retires_running_and_queued_http_without_replaying(mailb
         "stop_requested",
         state="stopping",
     )
-    assert len(store.active(batch["id"])) == 2
+    assert len(store.active_reconciled(batch["id"])) == 2
     runtime.store.update(
         batch["id"],
         lease.generation,
@@ -249,7 +265,7 @@ def test_lost_generation_retires_running_and_queued_http_without_replaying(mailb
         "process_lost",
         state="failed",
     )
-    assert store.active(batch["id"]) == []
+    assert store.active_reconciled(batch["id"]) == []
     for row in (running, queued):
         result = store.get(batch["id"], row["id"])
         assert result["state"] == "failed" and "no request replayed" in result["error"]
@@ -271,7 +287,10 @@ async def test_stream_is_visible_before_the_child_response_finishes(mailbox):
 
         return StreamingResponse(chunks(), media_type="application/x-ndjson")
 
-    row = store.submit("user", batch["id"], lease, "GET", "/query/stream", "", [], b"")
+    row = store.submit(
+        "user", batch["id"], lease, "GET", "/query/stream", "", [], b"",
+        revision=batch["active"],
+    )
     claimed = store.claim(spec)
     runner = HttpRunner(app, spec)
     task = asyncio.create_task(runner.execute(claimed))
@@ -306,7 +325,8 @@ async def test_changed_request_bytes_fail_before_the_business_handler(mailbox):
         return {"accepted": True}
 
     row = store.submit(
-        "user", batch["id"], lease, "POST", "/documents/upload", "", [], b"original"
+        "user", batch["id"], lease, "POST", "/documents/upload", "", [], b"original",
+        revision=batch["active"],
     )
     claimed = store.claim(spec)
     (store.directory(batch["id"], row["id"]) / "request.bin").write_bytes(b"changed")
@@ -317,7 +337,10 @@ async def test_changed_request_bytes_fail_before_the_business_handler(mailbox):
 
 def test_application_waits_for_http_work_without_signalling_the_worker(mailbox):
     control, policy, batch, runtime, lease, store, _ = mailbox
-    row = store.submit("user", batch["id"], lease, "GET", "/graphs", "label=*", [], b"")
+    row = store.submit(
+        "user", batch["id"], lease, "GET", "/graphs", "label=*", [], b"",
+        revision=batch["active"],
+    )
     document = control.read("user", batch["id"])[2]
     saved = control.save(
         "user",
@@ -381,7 +404,8 @@ async def test_actual_workers_serve_business_http_in_the_requested_workspace(
     chain_setup,  # noqa: F811
 ):
     control, policy, *_ = chain_setup
-    batches = [control.create("user", "HTTP batch", key) for key in ("a", "b")]
+    batches = [control.create("user", f"HTTP batch {key}", key) for key in ("a", "b")]
+    assert batches[0]["workspace"] != batches[1]["workspace"]
     deployment = BatchDeployment(control, policy)
     app = FastAPI()
     app.include_router(create_control_routes(deployment, lambda: "user"))

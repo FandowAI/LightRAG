@@ -426,7 +426,7 @@ def test_retrieval_masks_only_rewritten_sources_and_serves_approved_paragraph(tm
     paragraph = {
         "id": f"topic-{tid}-v{approved['revision']}",
         "content": first["sentences"][0]["text"],
-        "file_path": f"议题沿革/{topic['title']}",
+        "file_path": f"讨论整理/{topic['title']}",
         "topic_id": tid,
         "revision": approved["revision"],
     }

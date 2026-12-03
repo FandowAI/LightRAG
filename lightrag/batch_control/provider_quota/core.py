@@ -85,10 +85,31 @@ def configuration(value):
     return {"defaults": defaults, "endpoints": overrides}
 
 
-def process_owner():
+def verified_pid_namespace():
     namespace = os.readlink("/proc/self/ns/pid")
-    if namespace != os.readlink("/proc/1/ns/pid"):
+    try:
+        visible = os.readlink("/proc/1/ns/pid")
+    except PermissionError:
+        # Linux lists thread-group IDs from the procfs mount's PID namespace
+        # through our own. Exactly one matching ID proves both endpoints agree
+        # even when this unprivileged service cannot inspect PID 1.
+        pid = str(os.getpid())
+        status = Path("/proc/self/status").read_text()
+        tgids = [
+            line.split()[1:]
+            for line in status.splitlines()
+            if line.startswith("NStgid:")
+        ]
+        if tgids != [[pid]] or os.readlink("/proc/self") != pid:
+            raise QuotaError("Unable to verify the procfs PID namespace") from None
+        visible = namespace
+    if namespace != visible:
         raise QuotaError("Procfs does not represent this process's PID namespace")
+    return namespace
+
+
+def process_owner():
+    namespace = verified_pid_namespace()
     stat = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()
     return {
         "pid": os.getpid(),

@@ -333,11 +333,14 @@ class BatchControl:
         if reranker_profile is not None:
             identity["reranker_profile"] = reranker_profile
         fingerprint = digest(identity)
-        previous = self.registry.previous(actor, "create", "", request_id, fingerprint)
-        if previous:
-            self.allow(actor, "read", previous["id"])
-            return previous
         with self.registry.transaction() as db:
+            # Initialize the registry before checking the first create request.
+            previous = self.registry.prior(
+                db, actor, "create", "", request_id, fingerprint
+            )
+            if previous:
+                self.allow(actor, "read", previous["id"])
+                return previous
             if db.execute(
                 "SELECT 1 FROM batches WHERE name=? LIMIT 1", (name,)
             ).fetchone():

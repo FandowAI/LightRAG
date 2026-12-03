@@ -11,6 +11,7 @@ import IssueMembershipReviews from './IssueMembershipReviews'
 import TopicMembershipCorrection from './TopicMembershipCorrection'
 
 const base = '/knowledge-conflicts/topics'
+const topicsPerPage = 8
 const input = 'rounded-md border border-input bg-background px-3 py-2 text-sm'
 const panel = 'space-y-3 rounded-lg border p-4'
 function message(e: unknown) {
@@ -63,13 +64,13 @@ function RetrievalStatus({ topic }: { topic: Topic }) {
   let text = ''
   if (version && topic.published_valid) {
     if (version.origin === 'ai') text = `AI 已自动保存第 ${version.revision} 版整理稿，普通检索已使用此版。`
-    else if (version.origin === 'existing') text = `已有改写已启用，普通检索正在使用第 ${version.revision} 版整理稿。`
+    else if (version.origin === 'existing') text = `已启用第 ${version.revision} 版整理稿，普通检索正在使用此版。`
     else text = `第 ${version.revision} 版整理稿已用于普通检索，由${version.actor}保存。`
     if (topic.draft && topic.revision !== version.revision) text += ' 下方是更新的草稿。'
   } else if (topic.published) {
     text = '材料已变更，上一版整理稿已停用。新稿通过引文校验后将自动替换原文块。'
   } else if (topic.draft) {
-    text = '此稿尚未用于普通检索，对应原文块已隐藏。可点击「重新生成改写」自动启用新稿，或在下方保存人工版本。'
+    text = '此稿尚未用于普通检索，对应原文块已隐藏。可点击「重新整理」自动启用新稿，或在下方保存人工版本。'
   }
   const status = topic.verification_status
   return <div className="space-y-2 text-sm">
@@ -140,8 +141,8 @@ function TopicDetail({ id, refreshVersion, topics, onCorrected, onSelect }: {
         <div className="flex flex-wrap items-center gap-3">
           <Button size="sm" variant="outline" disabled={submitting || running || !topic.members.length}
             onClick={() => void update('generate', { revision: topic.revision })}>
-            {topic.generation_status === 'failed' ? '重试生成改写' : topic.draft ? '重新生成改写' : '生成改写'}</Button>
-          {running && <p role="status" className="text-sm">{topic.generation_status === 'queued' ? '整理稿已排队。' : 'AI 正在改写。通过引文校验后会自动保存，供普通检索使用。'}</p>}
+            {topic.generation_status === 'failed' ? '重试整理' : topic.draft ? '重新整理' : '生成整理稿'}</Button>
+          {running && <p role="status" className="text-sm">{topic.generation_status === 'queued' ? '整理稿已排队。' : '正在整理讨论内容，核对引文后会自动保存整理稿，供普通检索使用。'}</p>}
           {topic.generation_status === 'failed' && <p role="alert" className="text-sm text-destructive">{topic.error || '生成失败，请重试。'}</p>}
           {!running && topic.dirty && <p className="text-sm text-muted-foreground">材料已变更，等待重新整理。</p>}
         </div>
@@ -164,6 +165,15 @@ export default function KnowledgeTopicHistory() {
   const [caseId, setCaseId] = useState(() => linkedCorpusId('case'))
   const [selected, setSelected] = useState(() => linkedCorpusId('topic'))
   const [topics, setTopics] = useState<TopicSummary[]>([])
+  const [onlyDisagreements, setOnlyDisagreements] = useState(false)
+  const [browsingPage, setBrowsingPage] = useState<number | null>(null)
+  const disagreements = topics.filter(row => row.focus_kind === '观点分歧' || row.focus_kind === '制度或版本冲突')
+  const filteredTopics = onlyDisagreements ? disagreements : topics
+  const selectedIndex = Math.max(0, filteredTopics.findIndex(row => row.id === selected))
+  const totalPages = Math.max(1, Math.ceil(filteredTopics.length / topicsPerPage))
+  const page = Math.min(browsingPage ?? Math.floor(selectedIndex / topicsPerPage) + 1, totalPages)
+  const firstTopic = (page - 1) * topicsPerPage
+  const visibleTopics = filteredTopics.slice(firstTopic, firstTopic + topicsPerPage)
   const [title, setTitle] = useState('')
   const touched = useRef(false)
   const [error, setError] = useState('')
@@ -191,6 +201,8 @@ export default function KnowledgeTopicHistory() {
     return () => abort.abort()
   }, [caseId])
   function select(id: number) {
+    setBrowsingPage(null)
+    if (onlyDisagreements && !disagreements.some(row => row.id === id)) setOnlyDisagreements(false)
     const url = corpusDetailUrl('topic', id)
     window.history.replaceState(window.history.state, '', url)
     setCaseId(null); setSelected(id); setTitle(''); setError(''); setDiscoveryWarning('')
@@ -207,6 +219,7 @@ export default function KnowledgeTopicHistory() {
     finally { setCreating(false) }
   }
   return <section aria-label={t('cpt.topicSection')} className="space-y-5">
+    <p className="text-sm leading-relaxed text-muted-foreground">从议题列表选一个问题，先读「整理后的段落」，了解各次会议怎么说。想查某句话的出处，展开「核对主张和逐句原文」。需要下载训练文本时，用下方的 CPT 导出。</p>
     <CptCorpusExport refreshVersion={refresh} />
     <IssueMembershipReviews onReviewed={() => setRefresh(n => n + 1)} />
     <div className="grid items-start gap-5 lg:grid-cols-[minmax(240px,26%)_minmax(0,1fr)]">
@@ -218,13 +231,31 @@ export default function KnowledgeTopicHistory() {
           <Button size="sm" disabled={creating || !title.trim()} type="submit">{creating ? '正在创建…' : '创建议题'}</Button>
         </form>
         {error && <div role="alert" className="text-sm text-destructive">{error} <Button variant="link" onClick={() => { setError(''); setRefresh(n => n + 1) }}>刷新列表</Button></div>}
-        <nav aria-label="议题列表" className="divide-y rounded-lg border">{topics.map(topic =>
+        <nav aria-label="议题列表" className="overflow-hidden rounded-lg border">
+          <div className="space-y-2 border-b p-3">
+            <h3 className="text-sm font-semibold">{t('cpt.topicList')}</h3>
+            <div className="flex flex-wrap gap-1">
+              <Button size="sm" variant={onlyDisagreements ? 'outline' : 'secondary'} aria-pressed={!onlyDisagreements}
+                onClick={() => { setOnlyDisagreements(false); setBrowsingPage(null) }}>{t('cpt.allTopics', { count: topics.length })}</Button>
+              <Button size="sm" variant={onlyDisagreements ? 'secondary' : 'outline'} aria-pressed={onlyDisagreements}
+                onClick={() => { setOnlyDisagreements(true); setBrowsingPage(null) }}>{t('cpt.disagreements', { count: disagreements.length })}</Button>
+            </div>
+            {onlyDisagreements && <p className="text-xs leading-relaxed text-muted-foreground">{t('cpt.disagreementScope')}</p>}
+          </div>
+          {onlyDisagreements && !loading && !disagreements.length && <p role="status" className="p-3 text-sm text-muted-foreground">{t('cpt.noDisagreements')}</p>}
+          <div className="divide-y">{visibleTopics.map(topic =>
           <button key={topic.id} className={'block w-full break-words p-3 text-left text-sm hover:bg-muted ' + (selected === topic.id ? 'border-l-2 border-primary bg-muted font-medium' : '')}
             aria-current={selected === topic.id || undefined} disabled={creating} onClick={() => select(topic.id)}>
             {topic.focus_kind && <span className="mb-1 block text-xs text-muted-foreground">{topic.focus_kind}</span>}
             <span>{topic.focus_question || topic.title}</span>
             {topic.merged_into && <span className="block text-xs text-muted-foreground">{t('cpt.correct.redirect', { id: topic.merged_into })}</span>}
-          </button>)}</nav>
+          </button>)}</div>
+          {totalPages > 1 && <div className="flex flex-wrap items-center justify-between gap-1 border-t p-2">
+            <Button size="sm" variant="outline" disabled={page === 1} onClick={() => setBrowsingPage(page - 1)}>{t('pagination.prevPage')}</Button>
+            <span aria-live="polite" className="text-xs tabular-nums text-muted-foreground">{t('cpt.topicPage', { page, total: totalPages })}</span>
+            <Button size="sm" variant="outline" disabled={page === totalPages} onClick={() => setBrowsingPage(page + 1)}>{t('pagination.nextPage')}</Button>
+          </div>}
+        </nav>
       </aside>
       {selected ? <div className="min-w-0 space-y-3">{discoveryWarning && <p role="status" className="text-sm">{discoveryWarning}</p>}
         <TopicDetail key={selected} id={selected} refreshVersion={refresh} topics={topics}

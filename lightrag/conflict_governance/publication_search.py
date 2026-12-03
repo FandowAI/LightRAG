@@ -11,7 +11,7 @@ def published_paragraph(row):
     sentences = json.loads(row["report"])["sentences"]
     return {
         "id": f"topic-{topic_id}-v{revision}",
-        "file_path": f"议题沿革/{row['title']}",
+        "file_path": f"讨论整理/{row['title']}",
         "content": "".join(line["text"] for line in sentences),
         "topic_id": topic_id,
         "revision": revision,

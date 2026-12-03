@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import Button from '@/components/ui/Button'
 import Input from '@/components/ui/Input'
+import { backendBaseUrl } from '@/lib/constants'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/Dialog'
 import { requestId, type BatchClient, type BatchRecord } from '@/api/batchControl'
 import { useBatchContext } from '@/stores/batchContext'
@@ -14,7 +15,7 @@ export default function BatchWorkbenchSelector({ client }: { client: BatchClient
   const { t } = useTranslation()
   const selected = useBatchContext((state) => state.batch)
   const username = useAuthStore((state) => state.username)
-  const [batches, setBatches] = useState<BatchRecord[]>([])
+  const [batches, setBatches] = useState<BatchRecord[] | null>(null)
   const [error, setError] = useState('')
   const [opening, setOpening] = useState(false)
   const [creating, setCreating] = useState(false)
@@ -58,13 +59,16 @@ export default function BatchWorkbenchSelector({ client }: { client: BatchClient
     void client.list(controller.signal).then((result) => {
       if (!controller.signal.aborted) { setBatches(result.items); setError('') }
     }).catch((failure) => {
-      if (!controller.signal.aborted && failure.status !== 404) setError(String(failure))
+      if (!controller.signal.aborted) {
+        setBatches(null)
+        setError(failure.status === 404 ? '' : String(failure))
+      }
     })
     return () => { controller.abort(); entry.current?.abort() }
   }, [client])
 
   useEffect(() => {
-    if (selected || restoredStorageKey.current === storageKey || batches.length === 0) return
+    if (selected || restoredStorageKey.current === storageKey || !batches?.length) return
     restoredStorageKey.current = storageKey
     const linkedBatch = linkedCorpusBatch(new URL(window.location.href))
     const rememberedId = linkedBatch ?? localStorage.getItem(storageKey)
@@ -90,22 +94,26 @@ export default function BatchWorkbenchSelector({ client }: { client: BatchClient
     try {
       const batch = await client.create(value, attempt.current.id)
       if (controller.signal.aborted) return
-      setBatches((items) => [...items.filter((item) => item.id !== batch.id), batch])
+      setBatches((items) => [...(items ?? []).filter((item) => item.id !== batch.id), batch])
       attempt.current = null; setName(''); setDialog(false)
       await open(batch)
     } catch (failure) {
       if (!controller.signal.aborted) setError(String(failure))
     } finally { if (!controller.signal.aborted || !attempt.current) setCreating(false) }
   }
+  if (!batches && !error) return null
   return <section aria-label={t('batchWorkbench.context')} className="border-b px-4 py-2 text-sm">
     <div className="flex flex-wrap items-center gap-3">
       <label className="flex items-center gap-2">{t('batchWorkbench.current')}
-        <select aria-label={t('batchWorkbench.current')} value={selected?.id ?? ''} disabled={opening || creating} onChange={(event) => void open(batches.find((item) => item.id === event.target.value) ?? null)} className="bg-background rounded-md border p-1">
+        <select aria-label={t('batchWorkbench.current')} value={selected?.id ?? ''} disabled={opening || creating} onChange={(event) => void open(batches?.find((item) => item.id === event.target.value) ?? null)} className="bg-background rounded-md border p-1">
           <option value="">{t(isBatchOnlyDeployment() ? 'batchWorkbench.choose' : 'batchWorkbench.legacy')}</option>
-          {batches.map((batch) => <option key={batch.id} value={batch.id}>{batch.name}</option>)}
+          {batches?.map((batch) => <option key={batch.id} value={batch.id}>{batch.name}</option>)}
         </select>
       </label>
-      <Button size="sm" variant="outline" disabled={opening || creating} onClick={() => setDialog(true)}>{t('batchSettings.create')}</Button>
+      {batches && <>
+        <Button size="sm" variant="outline" disabled={opening || creating} onClick={() => setDialog(true)}>{t('batchSettings.create')}</Button>
+        <a className="font-medium text-primary underline-offset-4 hover:underline" href={`${backendBaseUrl}/batch-settings/`}>{t('batchWorkbench.manage')}</a>
+      </>}
       {opening && <span role="status">{t('batchWorkbench.opening')}</span>}
     </div>
     {error && <p role="alert" className="mt-2 text-destructive">{error}</p>}

@@ -9,6 +9,9 @@ WORKDIR /app
 
 # Copy frontend source code
 COPY lightrag_webui/ ./lightrag_webui/
+# Vite includes these server-owned templates in its clean production build.
+COPY lightrag/api/webui/batch-manager.html lightrag/api/webui/batch-configuration.html ./lightrag/api/webui/
+COPY lightrag/api/webui/assets/batch-manager.js ./lightrag/api/webui/assets/
 
 # Build frontend assets for inclusion in the API package
 RUN --mount=type=cache,target=/root/.bun/install/cache \

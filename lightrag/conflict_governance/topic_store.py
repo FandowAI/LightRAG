@@ -112,10 +112,10 @@ AND c.action='merge' AND NOT EXISTS(SELECT 1 FROM history_migrations WHERE name=
 AND ((c.actor IN ('AI 自动改写','系统启用已有改写') AND c.rationale LIKE '%已在沿革正文引用本案双方证据%')
      OR (c.actor='AI 辩论自动裁决' AND c.rationale LIKE '%未能确定唯一口径，按历史分歧保留%'));
 INSERT INTO decisions(case_id,action,actor,rationale,merged_text,decided_at)
-SELECT case_id,'defer','AI 证据核对','旧版据双方引文发布了沿革，原始裁决依据仍需核实。','',strftime('%s','now')
+SELECT case_id,'defer','AI 证据核对','旧版整理稿引用了双方原文，仍需核实裁决依据。','',strftime('%s','now')
 FROM legacy_reopen;
 UPDATE cases SET status='open',action='defer',actor='AI 证据核对',merged_text='',
-rationale='旧版据双方引文发布了沿革，原始裁决依据仍需核实。'
+rationale='旧版整理稿引用了双方原文，仍需核实裁决依据。'
 WHERE id IN (SELECT case_id FROM legacy_reopen);
 UPDATE history_topics SET revision=revision+1,dirty=1,state='queued',token=NULL,deadline=0,error=NULL
 WHERE id IN (SELECT l.topic_id FROM legacy_reopen o JOIN cases c ON c.id=o.case_id
@@ -777,6 +777,25 @@ class TopicStoreMixin:
                WHERE l.claim_id=? AND r.claim_id=? AND l.selected=1 AND r.selected=1""",
             (case["lhs"], case["rhs"]),
         ).fetchall()
+        if not rows:
+            pair = (case["lhs"], case["rhs"])
+            # A manual verdict on this specific pair warrants a paragraph even
+            # when discovery has not yet established a topic. Respect previous
+            # editorial assignments and exclusions: never conflate two topics.
+            if not db.execute(
+                "SELECT 1 FROM history_members WHERE claim_id IN (?,?) LIMIT 1", pair
+            ).fetchone():
+                field = db.execute(
+                    "SELECT subject,predicate FROM claims WHERE id=?", (case["lhs"],)
+                ).fetchone()
+                title = f"{field['subject']}：{field['predicate']}"[:240]
+                if db.execute("SELECT 1 FROM history_topics WHERE title=?", (title,)).fetchone():
+                    title = f"{title}（核实记录 {case['id']}）"
+                    while db.execute("SELECT 1 FROM history_topics WHERE title=?", (title,)).fetchone():
+                        title += "·"
+                tid = db.execute("INSERT INTO history_topics(title) VALUES(?)", (title,)).lastrowid
+                self._offer(db, tid, pair)
+            return
         for row in rows:
             # Edits may be in flight with a different evidence set. Never bless
             # the stale draft by resaving it against a new revision.

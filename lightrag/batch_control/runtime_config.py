@@ -56,6 +56,7 @@ class RuntimePolicy:
     stop_timeout: float = 30
     heartbeat_seconds: float = 1
     health_timeout: float = 10
+    governance_env_file: Path | None = None
 
     def __post_init__(self):
         if self.storage_mode not in {"neo4j_milvus", "local"}:
@@ -386,6 +387,46 @@ def compile_startup(
         f"*:{rag.parse_engine}-te{selector},*:legacy-{legacy_selector}"
     )
     secrets = {}
+    if policy.governance_env_file is not None and index_purpose == "rag":
+        if not policy.governance_env_file.is_file():
+            raise ValueError("Missing deployment governance environment file")
+        settings = dotenv_values(policy.governance_env_file, interpolate=False)
+        for key in (
+            "ENABLE_KNOWLEDGE_CONFLICTS",
+            "KNOWLEDGE_ISSUE_AUTO_DISCOVER",
+            "KNOWLEDGE_ISSUE_AUTO_PROMOTE",
+            "KNOWLEDGE_ISSUE_JOINT_EXTRACTION",
+            "KNOWLEDGE_ISSUE_PROMOTE_MIN_DOCS",
+            "KNOWLEDGE_TOPIC_SUPPLEMENT",
+            "KNOWLEDGE_TOPIC_WORKERS",
+            "KNOWLEDGE_CLAIM_WORKERS",
+            "KNOWLEDGE_CONFLICT_AUTO_DEBATE",
+            "KNOWLEDGE_CONFLICT_DEBATE_CONCURRENCY",
+            "KNOWLEDGE_REWRITE_REVIEW",
+            "KNOWLEDGE_REWRITE_LLM_ENABLED",
+            "KNOWLEDGE_DEBATE_LLM_ENABLED",
+            "KNOWLEDGE_GOVERNANCE_LLM_BASE_URL",
+            "KNOWLEDGE_GOVERNANCE_LLM_MODEL",
+            "KNOWLEDGE_GOVERNANCE_LLM_MAX_ASYNC",
+            "KNOWLEDGE_GOVERNANCE_LLM_TIMEOUT",
+            "KNOWLEDGE_GOVERNANCE_LLM_MAX_RETRIES",
+        ):
+            if settings.get(key):
+                environment[key] = settings[key]
+        if endpoint := environment.get("KNOWLEDGE_GOVERNANCE_LLM_BASE_URL"):
+            target = urlsplit(endpoint)
+            if (
+                target.scheme not in {"https", "http"}
+                or not target.hostname
+                or target.username
+                or target.password
+                or target.query
+                or target.fragment
+            ):
+                raise ValueError("Invalid governance model base URL")
+        key = "KNOWLEDGE_GOVERNANCE_LLM_API_KEY"
+        if settings.get(key):
+            secrets[key] = settings[key]
     storage_keys = {
         "NEO4J_URI",
         "NEO4J_USERNAME",
@@ -536,11 +577,10 @@ def compile_startup(
     }
     from .provider_quota.wiring import runtime_spec
 
-    startup["provider_admission"] = runtime_spec(
-        control,
-        batch["id"],
-        [profile.api_url for profile in provider_profiles],
-    )
+    urls = [profile.api_url for profile in provider_profiles]
+    if governance_url := environment.get("KNOWLEDGE_GOVERNANCE_LLM_BASE_URL"):
+        urls.append(governance_url)
+    startup["provider_admission"] = runtime_spec(control, batch["id"], urls)
     if binding_record:
         startup["storage_binding"] = binding_record["binding"]
         startup["storage_binding_digest"] = binding_record["digest"]

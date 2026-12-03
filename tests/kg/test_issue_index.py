@@ -136,3 +136,36 @@ def test_backfill_indexes_old_claims_and_queues_their_jobs_once(tmp_path):
     assert index.pending_claims() == []
     assert index.queue_unobserved_jobs() == 2
     assert index.queue_unobserved_jobs() == 0
+
+
+def test_vector_neighbor_rank_survives_dense_irrelevant_chunks(tmp_path):
+    store = GovernanceStore(tmp_path / "ranked.sqlite3")
+    index = IssueIndex(store)
+    # The lexicographically first chunk has enough unrelated issues to fill the budget.
+    store.enqueue("noise", "noise.md", {"aaa": " ".join(f"noise{i}" for i in range(12))})
+    job = store.take_job()
+    store.finish(job, [dict(subject=f"noise{i}", predicate="filler", value=f"noise{i}", quote=f"noise{i}") for i in range(12)])
+    _, truth = add(store, "old", "zzz", "Term length set centrally", "board", "authority", "centrally")
+    _, query = add(store, "new", "current", "发放长奖短奖由职工自选", "激励", "选择权", "自选")
+    index.index_claims(index.pending_claims())
+    assert index.recall([query])["other"] == []
+    candidates = index.recall([query], ["zzz", "aaa"], limit=2)["other"]
+    assert len(candidates) == 2
+    assert candidates[0]["id"] == issue_of(store, truth["id"])
+
+
+def test_long_first_claims_leave_recall_budget_for_later_subjects(tmp_path):
+    store = GovernanceStore(tmp_path / "terms.sqlite3")
+    index = IssueIndex(store)
+    _, truth = add(store, "old", "seed", "policy on stipend", "stipend", "scale", "daily")
+    rows = []
+    for prefix in ("aaa", "bbb"):
+        text = " ".join(f"{prefix}{i}" for i in range(80))
+        _, row = add(store, prefix, prefix, text, prefix, prefix, text)
+        rows.append(row)
+    _, later = add(store, "last", "target", "stipend abolished", "stipend", "funding", "abolished")
+    rows.append(later)
+    index.index_claims(index.pending_claims())
+    recalled = index.recall(rows)
+    assert recalled["truncated"]
+    assert issue_of(store, truth["id"]) in {c["id"] for c in recalled["other"]}
