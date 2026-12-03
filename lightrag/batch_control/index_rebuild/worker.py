@@ -93,9 +93,9 @@ class CaptureRunner:
         if any(not task.done() for task in drives):
             return False
         batch = self.spec["data_batch_id"]
-        return not HttpStore(self.registry, self.paths).active(batch) and not TaskStore(
-            self.registry
-        ).list(batch, states={"admitted", "running"})
+        return not HttpStore(self.registry, self.paths).active_reconciled(
+            batch
+        ) and not TaskStore(self.registry).list(batch, states={"admitted", "running"})
 
     async def capture(self, record):
         operation, batch = record["operation_id"], record["data_batch_id"]

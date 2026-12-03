@@ -35,8 +35,11 @@ def digest(value) -> str:
 
 
 class VersionFiles:
-    def __init__(self, paths: ControlPaths):
+    def __init__(self, paths: ControlPaths, *, source_prompt_roots=()):
         self.paths = paths
+        self.source_prompt_roots = tuple(
+            Path(root).expanduser().resolve() for root in source_prompt_roots
+        )
 
     def capture(
         self, recipe: dict, batch: dict, inherited: dict[str, str] | None, builtin
@@ -55,6 +58,7 @@ class VersionFiles:
                 allowed = (
                     self.paths.prompts(batch["namespace"]),
                     self.paths.prompts("defaults"),
+                    *self.source_prompt_roots,
                 )
                 if (
                     path.is_symlink()

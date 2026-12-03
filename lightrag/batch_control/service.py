@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import threading
 import hashlib
+import re
 import time
+import unicodedata
 from pathlib import Path
 from typing import Callable, Literal
 
@@ -13,6 +16,7 @@ from pydantic import TypeAdapter
 from .contracts import (
     Configuration,
     Name,
+    RagConfig,
     TaskSource,
     identifier,
 )
@@ -23,6 +27,18 @@ from .storage import Conflict, Registry
 from .references import Catalog, no_plaintext_secrets
 from ..integrations.data_workflow.config import BridgeSettings
 from ..integrations.data_workflow.recipe_schema import STAGES, WORKFLOW, probe_schema
+
+
+def storage_workspace_name(batch_name: str) -> str:
+    """Return a stable backend-safe workspace name derived from the batch name."""
+
+    normalized = unicodedata.normalize("NFKC", batch_name).strip()
+    safe = re.sub(r"[^A-Za-z0-9_]+", "_", normalized).strip("_")
+    safe = safe or "batch"
+    if safe == normalized and len(safe) <= 128:
+        return safe
+    suffix = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:10]
+    return f"{safe[:117].rstrip('_')}_{suffix}"
 
 
 class BatchControl:
@@ -36,6 +52,8 @@ class BatchControl:
         authorize: Callable[[str, str, str], bool],
         *,
         probe: Callable = probe_schema,
+        source_prompt_roots=(),
+        workspace_profile_file: Path | None = None,
     ):
         self.paths, self.catalog, self.authorize, self.probe = (
             paths,
@@ -44,7 +62,15 @@ class BatchControl:
             probe,
         )
         self.defaults = Configuration.model_validate(deepcopy(defaults.model_dump()))
-        self.registry, self.files = Registry(paths.registry), VersionFiles(paths)
+        self.workspace_profile_file = workspace_profile_file
+        self._workspace_profile_digest = None
+        self._ready_lease_cache = {}
+        self._ready_lease_locks = {}
+        self._ready_lease_guard = threading.Lock()
+        self.registry, self.files = (
+            Registry(paths.registry),
+            VersionFiles(paths, source_prompt_roots=source_prompt_roots),
+        )
         from .provider_quota.core import configuration
 
         self.provider_limits = configuration({})
@@ -56,6 +82,55 @@ class BatchControl:
         TypeAdapter(Name).validate_python(actor, strict=True)
         if not self.authorize(actor, action, resource):
             raise PermissionError("Configuration access is not authorized")
+
+    def apply_workspace_profile(self, profile: dict) -> None:
+        """Make the deployment profile authoritative for future operations.
+
+        Prompt files are intentionally excluded: they are selected and
+        captured by the batch revision workflow. All RAG/model settings are
+        refreshed here so the process does not retain a stale duplicate.
+        """
+
+        data = self.defaults.model_dump()
+        for key in ("rag", "retrieval"):
+            if key in profile:
+                data[key] = {**data.get(key, {}), **deepcopy(profile[key])}
+        self.defaults = Configuration.model_validate(data)
+        self.catalog.profiles.update(deepcopy(profile.get("profiles", {})))
+
+    def refresh_workspace_profile(self) -> None:
+        """Reload the global profile when it changed outside this process."""
+
+        if self.workspace_profile_file is None:
+            return
+        from .workspace_profile import digest, load
+
+        profile = load(Path(self.workspace_profile_file))
+        current = digest(profile)
+        if current != self._workspace_profile_digest:
+            self.apply_workspace_profile(profile)
+            self._workspace_profile_digest = current
+
+    def effective_rag(self, document: Configuration) -> RagConfig:
+        """Return the document RAG view overlaid by the global profile."""
+
+        self.refresh_workspace_profile()
+        if self.workspace_profile_file is None:
+            return document.rag
+        profile = self.defaults.rag.model_dump()
+        profile.update(document.rag.model_dump())
+        # The profile is authoritative, including values that existed in an
+        # older batch revision. Keep only the document's fields absent from it.
+        from .workspace_profile import load
+
+        global_rag = load(Path(self.workspace_profile_file)).get("rag", {})
+        profile.update(deepcopy(global_rag))
+        if document.rag.pin_embedding_profile:
+            profile["embedding_profile"] = document.rag.embedding_profile
+            profile["embedding_send_dim"] = document.rag.embedding_send_dim
+        profile["pin_embedding_profile"] = document.rag.pin_embedding_profile
+        profile["reranker_profile"] = document.rag.reranker_profile
+        return RagConfig.model_validate(profile)
 
     def read(self, actor: str, batch: str, revision: str | None = None):
         self.allow(actor, "read", batch)
@@ -182,6 +257,59 @@ class BatchControl:
                 inherited = self._inherit(source, prompts)
         return result, inherited, sources
 
+    def model_options(self, actor):
+        self.allow(actor, "create", "batches")
+        self.refresh_workspace_profile()
+        from urllib.parse import urlsplit
+
+        from .runtime_config import EmbeddingProfile, RerankerProfile
+
+        embedding_choices = None
+        if self.workspace_profile_file is not None:
+            from .workspace_profile import load
+
+            workspace = load(Path(self.workspace_profile_file))
+            configured = workspace.get("new_batch_embedding_profiles")
+            if configured is not None:
+                embedding_choices = {self.defaults.rag.embedding_profile, *configured}
+
+        defaults = self.defaults.rag
+        result = {
+            "embedding": [],
+            "reranker": [
+                {
+                    "id": "",
+                    "model": defaults.rerank_model,
+                    "port": urlsplit(defaults.rerank_binding_host).port,
+                }
+            ],
+        }
+        for name, entry in sorted(self.catalog.profiles.items()):
+            if not self.authorize(actor, "use_profile", name):
+                continue
+            if "dimensions" in entry:
+                if embedding_choices is not None and name not in embedding_choices:
+                    continue
+                profile = EmbeddingProfile.model_validate(entry)
+                result["embedding"].append(
+                    {
+                        "id": name,
+                        "model": profile.model_name,
+                        "dimensions": profile.dimensions,
+                        "default": name == self.defaults.rag.embedding_profile,
+                    }
+                )
+            elif entry.get("binding") == "cohere":
+                profile = RerankerProfile.model_validate(entry)
+                result["reranker"].append(
+                    {
+                        "id": name,
+                        "model": profile.model_name,
+                        "port": urlsplit(profile.api_url).port,
+                    }
+                )
+        return result
+
     def create(
         self,
         actor: str,
@@ -190,6 +318,8 @@ class BatchControl:
         *,
         copies: dict | None = None,
         overrides: dict | None = None,
+        embedding_profile: str | None = None,
+        reranker_profile: str | None = None,
     ) -> dict:
         self.allow(actor, "create", "batches")
         TypeAdapter(Name).validate_python(request_id, strict=True)
@@ -197,19 +327,30 @@ class BatchControl:
             raise ValueError(
                 "A nonblank batch name of at most 256 characters is required"
             )
-        fingerprint = digest({"name": name, "copies": copies, "overrides": overrides})
+        identity = {"name": name, "copies": copies, "overrides": overrides}
+        if embedding_profile is not None:
+            identity["embedding_profile"] = embedding_profile
+        if reranker_profile is not None:
+            identity["reranker_profile"] = reranker_profile
+        fingerprint = digest(identity)
         previous = self.registry.previous(actor, "create", "", request_id, fingerprint)
         if previous:
             self.allow(actor, "read", previous["id"])
             return previous
+        with self.registry.transaction() as db:
+            if db.execute(
+                "SELECT 1 FROM batches WHERE name=? LIMIT 1", (name,)
+            ).fetchone():
+                raise Conflict("A batch with this name already exists")
+        workspace = storage_workspace_name(name)
         batch_id = identifier("batch")
-        workspace = "batch_" + batch_id.removeprefix("batch-")
         owner = {
             "id": batch_id,
             "workspace": workspace,
             "namespace": hashlib.sha256(workspace.encode()).hexdigest()[:16],
             "name": name,
         }
+        self.refresh_workspace_profile()
         document = Configuration.model_validate(deepcopy(self.defaults.model_dump()))
         if overrides is not None:
             document = Configuration.model_validate(
@@ -219,6 +360,25 @@ class BatchControl:
                 }
             )
         document, inherited, sources = self._copies(actor, document, copies)
+        if embedding_profile is not None or reranker_profile is not None:
+            from .runtime_config import EmbeddingProfile, RerankerProfile, _profile
+
+            rag = document.rag.model_dump()
+            if embedding_profile is not None:
+                selected = _profile(self, actor, embedding_profile, EmbeddingProfile)
+                rag.update(
+                    embedding_profile=embedding_profile,
+                    pin_embedding_profile=True,
+                    embedding_send_dim=(
+                        False if selected.full_endpoint else rag["embedding_send_dim"]
+                    ),
+                )
+            if reranker_profile is not None:
+                _profile(self, actor, reranker_profile, RerankerProfile)
+                rag.update(reranker_profile=reranker_profile, rerank_enabled=True)
+            document = Configuration.model_validate(
+                {**document.model_dump(), "rag": rag}
+            )
         # The new batch always keeps deployment defaults for retrieval.
         document = Configuration.model_validate(
             {**document.model_dump(), "retrieval": deepcopy(self.defaults.retrieval)}
@@ -242,6 +402,13 @@ class BatchControl:
             },
         )
         return self.registry.create(actor, request_id, fingerprint, owner, revision)
+
+    def delete(self, actor: str, batch: str) -> dict:
+        self.allow(actor, "delete", batch)
+        owner = self.registry.get(batch)
+        from .deletion import delete_batch_resources
+
+        return delete_batch_resources(self, owner)
 
     def preview(self, actor: str, batch: str, expected: str, *, copies: dict) -> dict:
         self.allow(actor, "edit", batch)
@@ -316,6 +483,10 @@ class BatchControl:
         draft, inherited = self._inline_prompts(
             draft, {**self._inherit(before, original), **copied}, prompt_contents
         )
+        if before.rag.pin_embedding_profile and not draft.rag.pin_embedding_profile:
+            raise Conflict(
+                "An explicitly selected embedding profile must remain pinned"
+            )
         document, prompts, execution, bridge = self._prepare(
             actor, owner, draft, inherited
         )

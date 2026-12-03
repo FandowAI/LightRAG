@@ -12,6 +12,9 @@ from .http_store import HttpStore, TERMINAL, business_action
 from .storage import Conflict
 
 
+POLL_INTERVAL = 0.15
+
+
 async def business_response(deployment, actor, batch, path, request):
     control = deployment.control
     path = "/" + path
@@ -21,7 +24,9 @@ async def business_response(deployment, actor, batch, path, request):
     if request.method not in {"GET", "HEAD"} and action == "edit":
         control.allow(actor, "submit", batch)
     control.allow(actor, "run_runtime", batch)
-    owner, _, document, _, _ = await run_in_threadpool(control.read, actor, batch)
+    owner, _, document, _, manifest = await run_in_threadpool(
+        control.read, actor, batch
+    )
     if owner["pending"]:
         raise Conflict("Batch configuration is pending application")
     limit = document.bridge.max_input_bytes + 1024 * 1024
@@ -33,7 +38,16 @@ async def business_response(deployment, actor, batch, path, request):
             )
         body.extend(chunk)
     runtime = deployment.service(actor).runtime
-    lease = await run_in_threadpool(runtime.start, batch, owner["active"])
+    lease = await run_in_threadpool(
+        runtime.ready_lease,
+        batch,
+        owner["active"],
+        owner=owner,
+        document=document,
+        manifest=manifest,
+    )
+    if lease is None:
+        lease = await run_in_threadpool(runtime.start, batch, owner["active"])
     store = HttpStore(control.registry, control.paths)
     record = await run_in_threadpool(
         store.submit,
@@ -50,6 +64,7 @@ async def business_response(deployment, actor, batch, path, request):
             in {"content-type", "accept", "range", "if-none-match", "if-modified-since"}
         ],
         bytes(body),
+        revision=owner["active"],
     )
     identity = record["id"]
     deadline = time.monotonic() + 600
@@ -97,7 +112,7 @@ async def business_response(deployment, actor, batch, path, request):
                 raise HTTPException(
                     503, record.get("error") or "Batch request interrupted"
                 )
-            await asyncio.sleep(0.03)
+            await asyncio.sleep(POLL_INTERVAL)
     except BaseException:
         await cancel_owned()
         raise
@@ -124,7 +139,7 @@ async def business_response(deployment, actor, batch, path, request):
                     break
                 if state["state"] in TERMINAL:
                     raise RuntimeError(state.get("error") or "Batch stream interrupted")
-                await asyncio.sleep(0.03)
+                await asyncio.sleep(POLL_INTERVAL)
         finally:
             with anyio.CancelScope(shield=True):
                 latest = await run_in_threadpool(store.get, batch, identity)

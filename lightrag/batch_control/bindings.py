@@ -208,37 +208,47 @@ class BindingStore:
         )
 
     def get(self, batch):
-        with self.registry.transaction() as db:
-            if not self.exists(db, "storage_bindings"):
-                return None
-            row = db.execute(
-                "SELECT digest,state,record FROM storage_bindings WHERE batch=?",
-                (batch,),
-            ).fetchone()
-            if row is None:
-                return None
-            value = json.loads(row["record"])
-            if digest(value) != row["digest"]:
-                raise IntegrityError("Adopted storage binding changed")
-            binding = StorageBinding.model_validate(value)
-            if row["state"] not in {"registered", "adopted"}:
-                raise IntegrityError("Unknown adopted storage state")
-            owner = self.registry.row(db, batch)
-            if binding.workspace != owner["workspace"]:
-                raise IntegrityError("Adopted storage workspace changed")
-            return {"binding": value, "digest": row["digest"], "state": row["state"]}
-
-    def profiles(self):
-        with self.registry.transaction() as db:
-            if not self.exists(db, "adopted_profiles"):
-                return {}
-            result = {}
-            for row in db.execute("SELECT id,digest,record FROM adopted_profiles"):
+        try:
+            with self.registry.read_transaction() as db:
+                if not self.exists(db, "storage_bindings"):
+                    return None
+                row = db.execute(
+                    "SELECT digest,state,record FROM storage_bindings WHERE batch=?",
+                    (batch,),
+                ).fetchone()
+                if row is None:
+                    return None
                 value = json.loads(row["record"])
                 if digest(value) != row["digest"]:
-                    raise IntegrityError("Adopted model profile changed")
-                result[row["id"]] = value
-            return result
+                    raise IntegrityError("Adopted storage binding changed")
+                binding = StorageBinding.model_validate(value)
+                if row["state"] not in {"registered", "adopted"}:
+                    raise IntegrityError("Unknown adopted storage state")
+                owner = self.registry.row(db, batch)
+                if binding.workspace != owner["workspace"]:
+                    raise IntegrityError("Adopted storage workspace changed")
+                return {
+                    "binding": value,
+                    "digest": row["digest"],
+                    "state": row["state"],
+                }
+        except FileNotFoundError:
+            return None
+
+    def profiles(self):
+        try:
+            with self.registry.read_transaction() as db:
+                if not self.exists(db, "adopted_profiles"):
+                    return {}
+                result = {}
+                for row in db.execute("SELECT id,digest,record FROM adopted_profiles"):
+                    value = json.loads(row["record"])
+                    if digest(value) != row["digest"]:
+                        raise IntegrityError("Adopted model profile changed")
+                    result[row["id"]] = value
+                return result
+        except FileNotFoundError:
+            return {}
 
     def register(self, db, batch, binding, profiles):
         from .references import no_plaintext_secrets

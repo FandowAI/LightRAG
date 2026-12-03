@@ -1,0 +1,76 @@
+version: 1
+profile_id: workspace-h200-lightrag-v1
+workspace: h200_lightrag
+recipe_file: /root/MasterRAG/config/data_workflow_job.yaml
+
+# This file is the public, non-secret source of truth for new managed batches.
+# API keys remain in the credential file referenced by batch-control-9621.yaml.
+# Workflow prompt defaults are the files referenced by recipe_file; edit those
+# source files in place rather than creating another default prompt version.
+rag:
+  parse_engine: native
+  chunking_strategy: semantic_vector
+  chunk_size: 800
+  chunk_overlap_size: 100
+  chunking_params:
+    breakpoint_threshold_type: percentile
+    buffer_size: 1
+  max_parallel_insert: 20
+  max_parallel_parse_native: 5
+  model_profiles:
+    primary: workspace-chat-v1
+  role_profiles:
+    extract: primary
+    keyword: primary
+    query: primary
+  role_concurrency:
+    query: 30
+    extract: 100
+    keyword: 30
+  embedding_profile: workspace-embedding-v1
+  entity_extraction_use_json: true
+  summary_language: Chinese
+  enterprise_knowledge_enabled: true
+  entity_type_prompt_file: fando_enterprise.yml
+  identity_registry_file: /data/lightrag/config/entity-identities.private.json
+  enable_llm_cache: false
+  enable_llm_cache_for_entity_extract: true
+  embedding_send_dim: true
+  legacy_parser_selector: R
+
+profiles:
+  workspace-chat-v1:
+    binding: openai
+    model_name: DeepSeek-V4.1-Flash-1017
+    api_url: https://tokenhub.tencentmaas.com/v1
+    max_async: 15
+    timeout: 240
+    credential_id: system-model-keys
+    key_name_of_api_key: LLM_BINDING_API_KEY
+  workspace-embedding-v1:
+    binding: openai
+    model_name: Qwen3-VL-Embedding-8B
+    api_url: http://127.0.0.1:9622/v1
+    max_async: 20
+    timeout: 180
+    credential_id: system-model-keys
+    key_name_of_api_key: EMBEDDING_BINDING_API_KEY
+    dimensions: 4096
+    batch_size: 32
+    max_tokens: 8192
+  windows-embedding-v1:
+    binding: openai
+    model_name: qwen3-embedding-0.6b
+    api_url: http://10.17.84.16:18081/v1/embedding
+    full_endpoint: true
+    dimensions: 1024
+    batch_size: 4
+    max_async: 2
+    max_tokens: 4096
+  windows-reranker-v1:
+    binding: cohere
+    model_name: bce-reranker-base_v1
+    api_url: http://10.17.84.16:18082/v1/rerank
+
+new_batch_embedding_profiles:
+  - windows-embedding-v1

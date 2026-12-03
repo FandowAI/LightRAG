@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import secrets
+import threading
 import time
 
 from .contracts import Name, RuntimeLease
@@ -128,6 +129,7 @@ class RuntimeSupervisor:
         if age < -2 or age > self.policy.health_timeout:
             return None
         environment = spec["startup"]["environment"]
+        vector_workspace = environment.get("MILVUS_WORKSPACE", vector_workspace)
         if (
             proof.get("working_directory") != environment["WORKING_DIR"]
             or proof.get("input_directory") != environment["INPUT_DIR"]
@@ -305,6 +307,123 @@ class RuntimeSupervisor:
         with self.locked(data_batch_id):
             return self._inspect(data_batch_id)
 
+    @staticmethod
+    def _same_startup(running, requested):
+        # Recipe-only revisions do not replace the RAG process.
+        ignored = {"config_revision_id", "bridge"}
+        return {key: value for key, value in running.items() if key not in ignored} == {
+            key: value for key, value in requested.items() if key not in ignored
+        }
+
+    def _ready_stamp(self, owner, record):
+        """Detect mutable startup inputs before reusing a verified ready lease."""
+        project = self.policy.project_directory
+        hasher = hashlib.sha256()
+
+        def include(path):
+            path = Path(path)
+            hasher.update(str(path).encode())
+            hasher.update(hashlib.sha256(path.read_bytes()).digest())
+
+        for path in sorted((project / "lightrag").rglob("*.py")):
+            include(path)
+        include(project / "uv.lock")
+        if self.control.workspace_profile_file is not None:
+            include(self.control.workspace_profile_file)
+        if self.policy.storage_credentials_file is not None:
+            include(self.policy.storage_credentials_file)
+        for path in sorted(self.control.catalog.credentials.values()):
+            include(path)
+        include(record["spec_path"])
+        hasher.update(
+            json.dumps(
+                {
+                    "active": owner["active"],
+                    "pending": owner["pending"],
+                    "state": record["state"],
+                    "generation": record["generation"],
+                    "lease_id": record["lease_id"],
+                    "startup_digest": record["startup_digest"],
+                    "pid": record["pid"],
+                    "process_identity": record["process_identity"],
+                    "collections": record.get("collections"),
+                },
+                sort_keys=True,
+            ).encode()
+        )
+        return hasher.digest()
+
+    def _cached_ready_lease(self, batch, stamp, record):
+        entry = self.control._ready_lease_cache.get(batch)
+        if (
+            entry is not None
+            and entry[0] == stamp
+            and time.monotonic() < entry[1]
+            and self.backend.ownership(record) == "owned"
+        ):
+            return entry[2]
+        return None
+
+    def ready_lease(self, batch, revision, *, owner, document, manifest):
+        """Verify an already-ready runtime without taking the startup/stop lock.
+
+        Admission checks the lease and active revision again in one registry
+        transaction, so a concurrent stop or configuration change cannot send a
+        request to this generation after it has been retired.
+        """
+        self.control.allow(self.actor, "run_runtime", batch)
+        if owner["active"] != revision or owner["pending"] is not None:
+            raise Conflict(
+                "Runtime requires the active revision without a pending application"
+            )
+        record = self.store.get(batch)
+        if not record or record["state"] != "ready":
+            return None
+        stamp = self._ready_stamp(owner, record)
+        cached = self._cached_ready_lease(batch, stamp, record)
+        if cached is not None:
+            return cached
+        with self.control._ready_lease_guard:
+            lock = self.control._ready_lease_locks.setdefault(batch, threading.Lock())
+        with lock:
+            record = self.store.get(batch)
+            if not record or record["state"] != "ready":
+                return None
+            stamp = self._ready_stamp(owner, record)
+            cached = self._cached_ready_lease(batch, stamp, record)
+            if cached is not None:
+                return cached
+            startup, _ = compile_startup(
+                self.control,
+                self.actor,
+                owner,
+                revision,
+                document,
+                manifest,
+                self.policy,
+            )
+            proof = self._proof(record)
+            if proof is None:
+                return None
+            if not self._same_startup(self._spec(record)["startup"], startup):
+                raise Conflict(
+                    "The running startup snapshot differs; stop it explicitly before restarting"
+                )
+            lease = RuntimeLease.model_validate(
+                {
+                    key: record[key]
+                    for key in RuntimeLease.model_fields
+                    if key != "collections"
+                }
+                | {"collections": proof["collections"]}
+            )
+            self.control._ready_lease_cache[batch] = (
+                stamp,
+                time.monotonic() + 5,
+                lease,
+            )
+            return lease
+
     def start(
         self,
         batch,
@@ -360,10 +479,7 @@ class RuntimeSupervisor:
                 spec = self._spec(self.store.get(batch))["startup"]
                 # Recipe-only revisions do not change the RAG process, but a
                 # deployment-policy or storage-endpoint change does.
-                ignored = {"config_revision_id", "bridge"}
-                if {k: v for k, v in spec.items() if k not in ignored} != {
-                    k: v for k, v in startup.items() if k not in ignored
-                }:
+                if not self._same_startup(spec, startup):
                     raise Conflict(
                         "The running startup snapshot differs; stop it explicitly before restarting"
                     )

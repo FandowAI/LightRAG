@@ -25,6 +25,10 @@ class ResetRequest(RevisionRequest):
     language: Literal["zh", "en"] = "zh"
 
 
+class RollbackRequest(RevisionRequest):
+    target_version: int = Field(ge=1)
+
+
 def create_prompt_admin_routes(manager: PromptAdmin, api_key: str | None) -> APIRouter:
     router = APIRouter(prefix="/prompt-admin", tags=["prompt-admin"])
     auth = get_combined_auth_dependency(api_key, respect_whitelist=False)
@@ -61,6 +65,15 @@ def create_prompt_admin_routes(manager: PromptAdmin, api_key: str | None) -> API
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
 
+    @router.get("/{group}/versions", dependencies=[Depends(auth)])
+    def versions(group: str) -> list[dict[str, Any]]:
+        if not (utils_api.auth_configured or api_key):
+            raise HTTPException(403, "Configure authentication before viewing prompt versions")
+        try:
+            return manager.versions(group)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
     @router.put("/{group}/draft", dependencies=[Depends(auth)])
     def save_draft(group: str, body: DraftRequest, request: Request) -> dict[str, Any]:
         writable()
@@ -86,6 +99,16 @@ def create_prompt_admin_routes(manager: PromptAdmin, api_key: str | None) -> API
         writable()
         try:
             return manager.reset(group, body.revision, actor(request), body.language)
+        except PromptEditorConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @router.post("/{group}/rollback", dependencies=[Depends(auth)])
+    def rollback(group: str, body: RollbackRequest, request: Request) -> dict[str, Any]:
+        writable()
+        try:
+            return manager.rollback(group, body.target_version, body.revision, actor(request))
         except PromptEditorConflict as exc:
             raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:

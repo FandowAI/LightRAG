@@ -54,20 +54,29 @@ class TaskStore:
         )
 
     def list(self, batch=None, *, states=None):
-        with self.registry.transaction() as db:
-            rows = (
-                db.execute(
-                    "SELECT record FROM tasks WHERE batch=? ORDER BY rowid", (batch,)
+        try:
+            with self.registry.read_transaction() as db:
+                if not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'"
+                ).fetchone():
+                    return []
+                rows = (
+                    db.execute(
+                        "SELECT record FROM tasks WHERE batch=? ORDER BY rowid",
+                        (batch,),
+                    )
+                    if batch
+                    else db.execute("SELECT record FROM tasks ORDER BY rowid")
                 )
-                if batch
-                else db.execute("SELECT record FROM tasks ORDER BY rowid")
-            )
-            return [
-                task
-                for row in rows
-                if (task := json.loads(row[0])).get("payload", {}).get("version") == 1
-                and (states is None or task["state"] in states)
-            ]
+                return [
+                    task
+                    for row in rows
+                    if (task := json.loads(row[0])).get("payload", {}).get("version")
+                    == 1
+                    and (states is None or task["state"] in states)
+                ]
+        except FileNotFoundError:
+            return []
 
     def get(self, batch, task):
         return self.registry.task(batch, task)

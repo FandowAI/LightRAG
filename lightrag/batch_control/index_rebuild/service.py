@@ -75,6 +75,7 @@ class IndexRebuilds:
             self.control.allow(self.actor, "use_profile", embedding_profile)
             value = before.model_dump()
             value["rag"]["embedding_profile"] = embedding_profile
+            value["rag"]["pin_embedding_profile"] = True
             document, prompts, execution, bridge = self.control._prepare(
                 self.actor,
                 owner,

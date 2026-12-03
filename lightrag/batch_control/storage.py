@@ -49,6 +49,21 @@ class Registry:
         finally:
             db.close()
 
+    @contextmanager
+    def read_transaction(self):
+        """Read current registry state without reserving SQLite's writer slot."""
+        if not self.path.is_file():
+            raise FileNotFoundError(self.path)
+        db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=15)
+        db.row_factory = sqlite3.Row
+        try:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version not in (0, 1):
+                raise IntegrityError("Unsupported control registry version")
+            yield db
+        finally:
+            db.close()
+
     @staticmethod
     def prior(db, owner, kind, batch, key, fingerprint):
         row = db.execute(
@@ -62,8 +77,11 @@ class Registry:
         return None
 
     def previous(self, owner, kind, batch, key, fingerprint):
-        with self.transaction() as db:
-            return self.prior(db, owner, kind, batch, key, fingerprint)
+        try:
+            with self.read_transaction() as db:
+                return self.prior(db, owner, kind, batch, key, fingerprint)
+        except FileNotFoundError:
+            return None
 
     @staticmethod
     def remember(db, owner, kind, batch, key, fingerprint, result):
@@ -80,17 +98,23 @@ class Registry:
         return BatchRecord.model_validate(dict(row)).model_dump()
 
     def get(self, batch):
-        with self.transaction() as db:
-            return self.row(db, batch)
+        try:
+            with self.read_transaction() as db:
+                return self.row(db, batch)
+        except FileNotFoundError as exc:
+            raise KeyError(batch) from exc
 
     def revision(self, batch, revision):
-        with self.transaction() as db:
-            row = db.execute(
-                "SELECT * FROM revisions WHERE batch=? AND id=?", (batch, revision)
-            ).fetchone()
-            if row is None:
-                raise KeyError((batch, revision))
-            return {**dict(row), "components": json.loads(row["components"])}
+        try:
+            with self.read_transaction() as db:
+                row = db.execute(
+                    "SELECT * FROM revisions WHERE batch=? AND id=?", (batch, revision)
+                ).fetchone()
+                if row is None:
+                    raise KeyError((batch, revision))
+                return {**dict(row), "components": json.loads(row["components"])}
+        except FileNotFoundError as exc:
+            raise KeyError((batch, revision)) from exc
 
     @staticmethod
     def add_revision(db, batch, revision):
@@ -195,29 +219,39 @@ class Registry:
             return task
 
     def referenced_directories(self):
-        with self.transaction() as db:
-            return {row[0] for row in db.execute("SELECT directory FROM revisions")}
+        try:
+            with self.read_transaction() as db:
+                return {row[0] for row in db.execute("SELECT directory FROM revisions")}
+        except FileNotFoundError:
+            return set()
 
     def operation(self, batch, operation):
-        with self.transaction() as db:
-            row = db.execute(
-                "SELECT * FROM operations WHERE batch=? AND id=?", (batch, operation)
-            ).fetchone()
-            if row is None:
-                raise KeyError(operation)
-            return {
-                "id": row["id"],
-                "data_batch_id": batch,
-                "config_revision_id": row["revision"],
-                "status": row["status"],
-                "requires_restart": bool(row["requires_restart"]),
-            }
+        try:
+            with self.read_transaction() as db:
+                row = db.execute(
+                    "SELECT * FROM operations WHERE batch=? AND id=?",
+                    (batch, operation),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(operation)
+                return {
+                    "id": row["id"],
+                    "data_batch_id": batch,
+                    "config_revision_id": row["revision"],
+                    "status": row["status"],
+                    "requires_restart": bool(row["requires_restart"]),
+                }
+        except FileNotFoundError as exc:
+            raise KeyError(operation) from exc
 
     def task(self, batch, task):
-        with self.transaction() as db:
-            row = db.execute(
-                "SELECT record FROM tasks WHERE batch=? AND id=?", (batch, task)
-            ).fetchone()
-            if row is None:
-                raise KeyError(task)
-            return json.loads(row[0])
+        try:
+            with self.read_transaction() as db:
+                row = db.execute(
+                    "SELECT record FROM tasks WHERE batch=? AND id=?", (batch, task)
+                ).fetchone()
+                if row is None:
+                    raise KeyError(task)
+                return json.loads(row[0])
+        except FileNotFoundError as exc:
+            raise KeyError(task) from exc

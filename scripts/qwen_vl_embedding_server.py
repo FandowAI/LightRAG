@@ -24,6 +24,7 @@ MODEL_ID = "Qwen3-VL-Embedding-8B"
 MODEL_PATH = Path(os.getenv("QWEN_VL_MODEL_PATH", "/data/Qwen3-VL-Embedding-8B"))
 EMBEDDING_DIM = 4096
 MAX_BATCH = 4
+MAX_REQUEST_BATCH = 32
 MAX_TOKENS = 8192
 INSTRUCTION = "Represent the user's input."
 logger = logging.getLogger(__name__)
@@ -123,8 +124,10 @@ def prepare_request(request: EmbeddingRequest) -> tuple[list[str], int]:
     if request.model != MODEL_ID:
         raise HTTPException(status_code=400, detail="Unknown embedding model")
     texts = [request.input] if isinstance(request.input, str) else request.input
-    if not texts or len(texts) > MAX_BATCH:
-        raise HTTPException(status_code=400, detail=f"Batch size must be 1–{MAX_BATCH}")
+    if not texts or len(texts) > MAX_REQUEST_BATCH:
+        raise HTTPException(
+            status_code=400, detail=f"Batch size must be 1–{MAX_REQUEST_BATCH}"
+        )
     if any(not text.strip() for text in texts):
         raise HTTPException(status_code=400, detail="Input text must be nonempty")
     return texts, request.dimensions or EMBEDDING_DIM
@@ -174,9 +177,17 @@ def create_app(encoder_factory: Callable[[], TransformerTextEncoder] | None = No
         texts, dimensions = prepare_request(request)
         try:
             async with app.state.inference_lock:
-                vectors, token_count = await asyncio.to_thread(
-                    app.state.encoder.encode, texts, dimensions
-                )
+                vector_batches = []
+                token_count = 0
+                for start in range(0, len(texts), MAX_BATCH):
+                    vectors, batch_tokens = await asyncio.to_thread(
+                        app.state.encoder.encode,
+                        texts[start : start + MAX_BATCH],
+                        dimensions,
+                    )
+                    vector_batches.append(vectors)
+                    token_count += batch_tokens
+                vectors = np.concatenate(vector_batches, axis=0)
         except Exception as exc:
             logger.exception("Qwen embedding inference failed")
             raise HTTPException(status_code=500, detail="Embedding inference failed") from exc

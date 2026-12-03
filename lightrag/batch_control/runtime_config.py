@@ -11,12 +11,14 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from typing import Literal
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 from pydantic import Field
 
 from .contracts import Contract, Name
+from .paths import milvus_workspace_name
 from .resources import digest
 
 
@@ -34,6 +36,11 @@ class EmbeddingProfile(ModelProfile):
     dimensions: int = Field(gt=0)
     batch_size: int = Field(default=16, gt=0)
     max_tokens: int = Field(default=8192, gt=0)
+    full_endpoint: bool = False
+
+
+class RerankerProfile(ModelProfile):
+    binding: Literal["cohere"] = "cohere"
 
 
 @dataclass(frozen=True)
@@ -147,12 +154,13 @@ def _credential(control, actor, profile) -> str:
     return value
 
 
-def _profile(control, actor, reference, model_type):
+def _profile(control, actor, reference, model_type, *, snapshot=None):
     control.allow(actor, "use_profile", reference)
-    profile = model_type.model_validate(control.catalog.profiles[reference])
+    profiles = control.catalog.profiles if snapshot is None else snapshot
+    profile = model_type.model_validate(profiles[reference])
     endpoint = urlsplit(profile.api_url)
     if (
-        profile.binding != "openai"
+        profile.binding != ("cohere" if model_type is RerankerProfile else "openai")
         or endpoint.scheme not in {"http", "https"}
         or not endpoint.hostname
         or endpoint.username
@@ -163,6 +171,11 @@ def _profile(control, actor, reference, model_type):
         raise ValueError(
             "Managed RAG supports credential-free OpenAI-compatible base URLs"
         )
+    if isinstance(profile, EmbeddingProfile) and profile.full_endpoint:
+        if endpoint.path != "/v1/embedding":
+            raise ValueError("Full embedding endpoint must use /v1/embedding")
+    if isinstance(profile, RerankerProfile) and endpoint.path != "/v1/rerank":
+        raise ValueError("Reranker profile must use /v1/rerank")
     return profile
 
 
@@ -170,7 +183,10 @@ def compile_startup(
     control, actor, batch, revision, document, manifest, policy, *, index_purpose="rag"
 ):
     """Refuse unsupported settings rather than launch a process with ignored values."""
-    rag = document.rag
+    # Chunking and model settings are deployment-owned. A revision may still
+    # contain an older snapshot for prompt/recovery purposes, but it must not
+    # silently override the current Workspace Profile at runtime.
+    rag = control.effective_rag(document)
     from .bindings import BindingStore
 
     binding_record = BindingStore(control.registry).get(batch["id"])
@@ -205,7 +221,6 @@ def compile_startup(
     if binding and binding["storage_mode"] != policy.storage_mode:
         raise ValueError("Adopted storage backend differs from the deployment policy")
     strategies = {
-        "token": "F",
         "fixed_token": "F",
         "recursive_character": "R",
         "semantic_vector": "V",
@@ -214,9 +229,14 @@ def compile_startup(
     if rag.chunking_strategy not in strategies:
         raise ValueError("Unsupported managed chunking strategy")
     selector = strategies[rag.chunking_strategy]
+    legacy_selector = rag.legacy_parser_selector or selector
     if not rag.model_profiles:
         raise ValueError("Managed runtime requires an explicit model profile")
-    if control.catalog.profile_snapshot(rag) != manifest["execution"]["rag_profiles"]:
+    if (
+        control.workspace_profile_file is None
+        and control.catalog.profile_snapshot(rag)
+        != manifest["execution"]["rag_profiles"]
+    ):
         raise ValueError("Model profile changed; register a new configuration revision")
     paths = control.paths
     runtime_root = paths.under(paths.runtime_root, "rag", batch["namespace"])
@@ -245,11 +265,9 @@ def compile_startup(
         if policy.storage_mode == "neo4j_milvus"
         else "NanoVectorDBStorage",
         "CHUNK_SIZE": str(rag.chunk_size),
-        "LIGHTRAG_BATCH_CHUNKING_STRATEGY": "fixed_token"
-        if rag.chunking_strategy == "token"
-        else rag.chunking_strategy,
+        "LIGHTRAG_BATCH_CHUNKING_STRATEGY": rag.chunking_strategy,
         "CHUNK_OVERLAP_SIZE": str(rag.chunk_overlap_size),
-        "LIGHTRAG_PARSER": f"*:{rag.parse_engine}-te{selector},*:legacy-{selector}",
+        "LIGHTRAG_PARSER": f"*:{rag.parse_engine}-te{selector},*:legacy-{legacy_selector}",
         "CHUNK_P_SIZE": str(rag.chunk_size),
         "CHUNK_P_OVERLAP_SIZE": str(rag.chunk_overlap_size),
         "CHUNK_R_SIZE": str(rag.chunk_size),
@@ -259,12 +277,78 @@ def compile_startup(
         "LIGHTRAG_DATA_WORKFLOW_CONFIG_ROOT": str(paths.config_root / "business"),
         "MAX_PARALLEL_INSERT": str(rag.max_parallel_insert),
         "MAX_PARALLEL_PARSE_NATIVE": str(rag.max_parallel_parse_native),
-        "RERANK_BINDING": "null",
-        "ENTERPRISE_KNOWLEDGE_ENABLED": "false",
+        "RERANK_BINDING": "cohere" if rag.rerank_enabled else "null",
+        "RERANK_MODEL": rag.rerank_model,
+        "RERANK_BINDING_HOST": rag.rerank_binding_host,
+        "RERANK_ENABLE_CHUNKING": str(rag.rerank_enable_chunking).lower(),
+        "RERANK_MAX_TOKENS_PER_DOC": str(rag.rerank_max_tokens_per_doc),
+        "MIN_RERANK_SCORE": str(rag.min_rerank_score),
         "VLM_PROCESS_ENABLE": "true" if "vlm" in rag.role_profiles else "false",
         "PROMPT_DIR": str(policy.project_directory / "prompts"),
         "LIGHTRAG_BATCH_OUTPUT_DIR": str(paths.runtime_root / "retrieval"),
+        "ENTITY_EXTRACTION_USE_JSON": str(rag.entity_extraction_use_json).lower(),
+        "SUMMARY_LANGUAGE": rag.summary_language,
+        "ENTERPRISE_KNOWLEDGE_ENABLED": str(rag.enterprise_knowledge_enabled).lower(),
+        "ENABLE_LLM_CACHE": str(rag.enable_llm_cache).lower(),
+        "ENABLE_LLM_CACHE_FOR_EXTRACT": str(
+            rag.enable_llm_cache_for_entity_extract
+        ).lower(),
+        "EMBEDDING_SEND_DIM": str(rag.embedding_send_dim).lower(),
     }
+    chunking_params = rag.chunking_params
+    if rag.chunking_strategy == "fixed_token":
+        if "split_by_character" in chunking_params:
+            environment["CHUNK_F_SPLIT_BY_CHARACTER"] = str(
+                chunking_params["split_by_character"]
+            )
+        if "split_by_character_only" in chunking_params:
+            environment["CHUNK_F_SPLIT_BY_CHARACTER_ONLY"] = str(
+                chunking_params["split_by_character_only"]
+            ).lower()
+    elif rag.chunking_strategy == "recursive_character":
+        if "separators" in chunking_params:
+            environment["CHUNK_R_SEPARATORS"] = json.dumps(
+                chunking_params["separators"], ensure_ascii=False
+            )
+    elif rag.chunking_strategy == "semantic_vector":
+        if "breakpoint_threshold_type" in chunking_params:
+            environment["CHUNK_V_BREAKPOINT_THRESHOLD_TYPE"] = str(
+                chunking_params["breakpoint_threshold_type"]
+            )
+        if "breakpoint_threshold_amount" in chunking_params:
+            environment["CHUNK_V_BREAKPOINT_THRESHOLD_AMOUNT"] = str(
+                chunking_params["breakpoint_threshold_amount"]
+            )
+        if "buffer_size" in chunking_params:
+            environment["CHUNK_V_BUFFER_SIZE"] = str(chunking_params["buffer_size"])
+    elif rag.chunking_strategy == "paragraph_semantic":
+        if "drop_references" in chunking_params:
+            environment["CHUNK_P_DROP_REFERENCES"] = str(
+                chunking_params["drop_references"]
+            ).lower()
+    if rag.entity_type_prompt_file:
+        environment["ENTITY_TYPE_PROMPT_FILE"] = rag.entity_type_prompt_file
+    if rag.identity_registry_file:
+        environment["ENTITY_IDENTITY_REGISTRY_FILE"] = str(
+            Path(rag.identity_registry_file).expanduser().resolve()
+        )
+    optional_environment = {
+        "MAX_GLEANING": rag.max_gleaning,
+        "MAX_EXTRACTION_RECORDS": rag.max_extraction_records,
+        "MAX_EXTRACTION_ENTITIES": rag.max_extraction_entities,
+        "FORCE_LLM_SUMMARY_ON_MERGE": rag.force_llm_summary_on_merge,
+        "SUMMARY_MAX_TOKENS": rag.summary_max_tokens,
+        "SUMMARY_CONTEXT_SIZE": rag.summary_context_size,
+        "SUMMARY_LENGTH_RECOMMENDED": rag.summary_length_recommended,
+        "EMBEDDING_CHUNK_OVERLAP_TOKEN_SIZE": rag.embedding_chunk_overlap_token_size,
+    }
+    environment.update(
+        {
+            key: str(value)
+            for key, value in optional_environment.items()
+            if value is not None
+        }
+    )
     if binding:
         environment.update(binding["environment"])
         environment["WORKING_DIR"] = binding["working_directory"]
@@ -299,7 +383,7 @@ def compile_startup(
                     Path(binding["retrieval_directory"]).parent
                 )
     environment["LIGHTRAG_PARSER"] = (
-        f"*:{rag.parse_engine}-te{selector},*:legacy-{selector}"
+        f"*:{rag.parse_engine}-te{selector},*:legacy-{legacy_selector}"
     )
     secrets = {}
     storage_keys = {
@@ -373,7 +457,31 @@ def compile_startup(
             }
         )
         secrets[f"{prefix}_LLM_BINDING_API_KEY"] = _credential(control, actor, model)
-    embedding = _profile(control, actor, rag.embedding_profile, EmbeddingProfile)
+    snapshots = manifest["execution"]["rag_profiles"]
+    embedding = _profile(
+        control,
+        actor,
+        rag.embedding_profile,
+        EmbeddingProfile,
+        snapshot=snapshots if rag.pin_embedding_profile or index_record else None,
+    )
+    reranker = None
+    if rag.reranker_profile:
+        reranker = _profile(
+            control, actor, rag.reranker_profile, RerankerProfile, snapshot=snapshots
+        )
+        environment.update(
+            RERANK_BINDING="cohere",
+            RERANK_MODEL=reranker.model_name,
+            RERANK_BINDING_HOST=reranker.api_url,
+        )
+        secrets["RERANK_BINDING_API_KEY"] = _credential(control, actor, reranker)
+    if embedding.full_endpoint:
+        environment.update(
+            EMBEDDING_OPENAI_ENDPOINT=embedding.api_url,
+            EMBEDDING_USE_BASE64="false",
+            EMBEDDING_SEND_DIM="false",
+        )
     if index_record and {
         "model": embedding.model_name,
         "dimensions": embedding.dimensions,
@@ -401,6 +509,9 @@ def compile_startup(
     bridge["workflow_config"] = str(
         paths.revision(batch["id"], revision) / "data_workflow_job.yaml"
     )
+    provider_profiles = [*profiles.values(), embedding]
+    if reranker:
+        provider_profiles.append(reranker)
     startup = {
         "schema_version": 1,
         "purpose": index_purpose,
@@ -413,7 +524,7 @@ def compile_startup(
         "credential_references": sorted(
             {
                 profile.credential_id
-                for profile in [*profiles.values(), embedding]
+                for profile in provider_profiles
                 if profile.credential_id
             }
         ),
@@ -428,7 +539,7 @@ def compile_startup(
     startup["provider_admission"] = runtime_spec(
         control,
         batch["id"],
-        [profile.api_url for profile in [*profiles.values(), embedding]],
+        [profile.api_url for profile in provider_profiles],
     )
     if binding_record:
         startup["storage_binding"] = binding_record["binding"]
@@ -440,6 +551,11 @@ def compile_startup(
             environment["MILVUS_WORKSPACE"] = vector["vector_workspace"]
     elif index_purpose == "index_build":
         raise ValueError("An index build requires its declared vector binding")
+    if policy.storage_mode == "neo4j_milvus" and not binding:
+        workspace = batch["workspace"]
+        vector_name = milvus_workspace_name(workspace)
+        if vector_name != workspace:
+            environment["MILVUS_WORKSPACE"] = vector_name
     return startup, {
         **clean_environment(policy.project_directory),
         **environment,

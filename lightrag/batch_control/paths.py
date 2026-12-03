@@ -10,6 +10,11 @@ from pydantic import TypeAdapter
 from .contracts import Name
 
 
+def milvus_workspace_name(workspace: str) -> str:
+    """Prefix digit-leading batch workspaces for Milvus collection names."""
+    return f"_{workspace}" if workspace and workspace[0].isdigit() else workspace
+
+
 @dataclass(frozen=True)
 class ControlPaths:
     config_root: Path
