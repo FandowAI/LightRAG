@@ -19,6 +19,7 @@ from typing import Any
 
 from lightrag.parser.routing import resolve_parser_directives
 from lightrag.prompt import PROMPTS
+from lightrag.prompt_catalog import KEYWORD_PROMPT_ID, PromptCatalog
 from lightrag.prompt_multimodal import MULTIMODAL_PROMPTS
 from lightrag.parser.docx.smart_heading import title_block
 from lightrag.prompt_admin_cache import set_prompt_admin_cache_digest
@@ -132,6 +133,25 @@ class PromptAdmin:
             "zh": self.zh_defaults,
             "configured": self.defaults,
         })
+        self.catalog = PromptCatalog(self.path, workspace)
+        migrated_keyword = {
+            key: self._state["active"][key]
+            for key in GROUPS["keywords"]
+            if key in self._state["active"]
+        }
+        catalog_keyword = self.catalog.ensure_keyword_prompt(
+            self.defaults["keywords_extraction"],
+            self.defaults["keywords_extraction_examples"],
+            migrated_content=(
+                migrated_keyword if len(migrated_keyword) == len(GROUPS["keywords"]) else None
+            ),
+        )
+        for key in GROUPS["keywords"]:
+            value = catalog_keyword[key]
+            if value == self.defaults[key]:
+                self._state["active"].pop(key, None)
+            else:
+                self._state["active"][key] = deepcopy(value)
         for key, value in self._state["active"].items():
             self._validate_field(key, value)
         if not isinstance(self._state["drafts"], dict) or not isinstance(self._state["draft_bases"], dict):
@@ -387,6 +407,7 @@ class PromptAdmin:
             self._write_state(next_state)
             self._state = next_state
             self._apply_active()
+            self._sync_catalog(group, fields, "publish", actor)
             return self.snapshot()
 
     def reset(
@@ -414,7 +435,76 @@ class PromptAdmin:
             self._write_state(next_state)
             self._state = next_state
             self._apply_active()
+            self._sync_catalog(
+                group,
+                {key: self.defaults[key] if language == "zh" else self.project_defaults[key] for key in GROUPS[group]},
+                "reset",
+                actor,
+                source="default" if language == "zh" else "manual",
+            )
             return self.snapshot()
+
+    def versions(self, group: str) -> list[dict[str, Any]]:
+        """Return immutable catalog versions for a registered prompt group."""
+        if group not in GROUPS:
+            raise ValueError(f"Unknown prompt group: {group}")
+        if group != "keywords":
+            return []
+        return self.catalog.versions(KEYWORD_PROMPT_ID)
+
+    def rollback(
+        self,
+        group: str,
+        target_version: int,
+        revision: int,
+        actor: str = "unknown",
+    ) -> dict[str, Any]:
+        """Activate a previous immutable version and record a new audit event."""
+        with self._lock:
+            self._check_revision(revision)
+            if group not in GROUPS:
+                raise ValueError(f"Unknown prompt group: {group}")
+            if group != "keywords":
+                raise ValueError(f"Version rollback is not migrated for prompt group: {group}")
+            fields = self.catalog.version_content(target_version, KEYWORD_PROMPT_ID)
+            self._validate_group(group, fields)
+            active = dict(self._state["active"])
+            for key, value in fields.items():
+                if value == self.defaults[key]:
+                    active.pop(key, None)
+                else:
+                    active[key] = deepcopy(value)
+            next_state = {
+                **self._state,
+                "revision": revision + 1,
+                "active": active,
+                "drafts": {key: value for key, value in self._state["drafts"].items() if key != group},
+                "draft_bases": {key: value for key, value in self._state["draft_bases"].items() if key != group},
+            }
+            self._record_history(next_state, group, "rollback", fields, actor)
+            self._write_state(next_state)
+            self._state = next_state
+            self._apply_active()
+            self._sync_catalog(group, fields, "rollback", actor)
+            return self.snapshot()
+
+    def _sync_catalog(
+        self,
+        group: str,
+        fields: dict[str, Any],
+        action: str,
+        actor: str,
+        *,
+        source: str = "manual",
+    ) -> None:
+        if group == "keywords":
+            self.catalog.record_and_activate(
+                fields,
+                action=action,
+                actor=actor,
+                source=source,
+                prompt_id=KEYWORD_PROMPT_ID,
+            )
 
     def _check_revision(self, revision: int) -> None:
         if not self.write_enabled:

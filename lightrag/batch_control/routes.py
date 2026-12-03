@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import os
 from pathlib import Path
+from threading import Lock
 from typing import Annotated, Literal
 from pydantic import Field
 
@@ -13,10 +14,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 
-from .contracts import Configuration, Contract, Name, Group
+from .contracts import Configuration, Contract, JsonValue, Name, Group, RagConfig
 from .settings import SettingsService
 from .storage import Conflict, IntegrityError
 from .task_contracts import TaskCommand
+from .workspace_profile import digest as workspace_profile_digest
+from .workspace_profile import load as load_workspace_profile
+from .workspace_profile import prepare_update as prepare_workspace_profile_update
+from .workspace_profile import save as save_workspace_profile
+from .runtime_config import compile_startup
+from ..integrations.data_workflow.recipe_schema import STAGES
 
 
 class CopyReference(Contract):
@@ -47,6 +54,8 @@ class IndexRecoveryRequest(Contract):
 class CreateBatch(Contract):
     name: str
     request_id: Name
+    embedding_profile: Name | None = None
+    reranker_profile: Name | None = None
     copies: dict[Group, CopyReference] | None = None
 
 
@@ -68,6 +77,12 @@ class SaveConfiguration(Contract):
     configuration: Configuration
     copies: dict[Group, CopyReference] | None = None
     prompt_contents: dict[str, str] | None = None
+
+
+class SaveWorkspaceProfile(Contract):
+    expected_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    request_id: Name
+    profile: dict[str, JsonValue]
 
 
 def authenticated_principal(api_key):
@@ -97,6 +112,91 @@ def authenticated_principal(api_key):
 def create_control_routes(deployment, principal_dependency):
     router = APIRouter(prefix="/data-batches", tags=["data-batches"])
     control = deployment.control
+    restart_all_lock = Lock()
+
+    deployment_router = APIRouter(prefix="/deployment", tags=["deployment"])
+
+    @deployment_router.get("/workspace-profile")
+    async def workspace_profile(actor=Depends(principal_dependency)):
+        def read():
+            control.allow(actor, "read", "deployment")
+            if deployment.workspace_profile_file is None:
+                raise KeyError("workspace profile")
+            path = Path(deployment.workspace_profile_file)
+            profile = load_workspace_profile(path)
+            return {
+                "profile": profile,
+                "digest": workspace_profile_digest(profile),
+                "requires_restart": True,
+                "source": str(path),
+            }
+
+        return await invoke(read)
+
+    @deployment_router.put("/workspace-profile")
+    async def save_workspace_profile_route(
+        body: SaveWorkspaceProfile, actor=Depends(principal_dependency)
+    ):
+        def save():
+            control.allow(actor, "edit", "deployment")
+            if deployment.workspace_profile_file is None:
+                raise KeyError("workspace profile")
+            path = Path(deployment.workspace_profile_file)
+            current = load_workspace_profile(path)
+            current_digest = workspace_profile_digest(current)
+            if current_digest != body.expected_digest:
+                raise Conflict("Workspace profile changed; reload it before saving")
+            profile = prepare_workspace_profile_update(current, dict(body.profile))
+            candidate_rag = control.defaults.rag.model_dump()
+            candidate_rag.update(profile.get("rag", {}))
+            RagConfig.model_validate(candidate_rag)
+            digest = save_workspace_profile(path, profile)
+            # Refresh the in-process deployment defaults immediately. Batch
+            # revisions keep prompt snapshots only; model and chunking values
+            # continue to come from this global profile after restart.
+            deployment.control.apply_workspace_profile(profile)
+            return {
+                "profile": profile,
+                "digest": digest,
+                "request_id": body.request_id,
+                "requires_restart": True,
+                "source_of_truth": "workspace_profile",
+            }
+
+        return await invoke(save)
+
+    @deployment_router.get("/prompts/{stage}")
+    async def prompt_versions(
+        stage: str,
+        include_content: bool = Query(default=False),
+        actor=Depends(principal_dependency),
+    ):
+        def read():
+            control.allow(actor, "read", "deployment")
+            if stage not in STAGES:
+                raise ValueError("Unknown workflow prompt stage")
+            root = Path(deployment.control.paths.config_root)
+            candidates = sorted(
+                path
+                for path in root.rglob(f"{stage}-*.md")
+                if path.is_file() and not path.is_symlink()
+            )
+            items = []
+            for path in candidates:
+                content = path.read_text(encoding="utf-8")
+                item = {
+                    "version": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                    "filename": path.name,
+                    "source": str(path.relative_to(root)),
+                    "is_workspace_default": "prompts/defaults/"
+                    in str(path.relative_to(root)),
+                }
+                if include_content:
+                    item["content"] = content
+                items.append(item)
+            return {"stage": stage, "items": items}
+
+        return await invoke(read)
 
     @router.api_route(
         "/{batch}/api/{business_path:path}",
@@ -192,6 +292,10 @@ def create_control_routes(deployment, principal_dependency):
         await invoke(service.retry_stop, operation)
         return await invoke(service.public, operation)
 
+    @router.get("/model-options")
+    async def model_options(actor=Depends(principal_dependency)):
+        return await invoke(control.model_options, actor)
+
     @router.post("", status_code=201)
     async def create(body: CreateBatch, actor=Depends(principal_dependency)):
         return await invoke(
@@ -199,6 +303,8 @@ def create_control_routes(deployment, principal_dependency):
             actor,
             body.name,
             body.request_id,
+            embedding_profile=body.embedding_profile,
+            reranker_profile=body.reranker_profile,
             copies={key: value.model_dump() for key, value in body.copies.items()}
             if body.copies is not None
             else None,
@@ -245,6 +351,51 @@ def create_control_routes(deployment, principal_dependency):
             }
 
         return await invoke(read)
+
+    @router.delete("/{batch}")
+    async def delete_batch(batch: Name, actor=Depends(principal_dependency)):
+        def remove():
+            runtime = deployment.service(actor).runtime
+            with runtime.locked(batch):
+                record = runtime.store.get(batch)
+                if record and record["state"] not in {
+                    "stopped",
+                    "failed",
+                }:
+                    raise Conflict("Stop the batch runtime before deleting the batch")
+                return control.delete(actor, batch)
+
+        return await invoke(remove)
+
+    @router.get("/{batch}/prompts")
+    async def batch_prompts(
+        batch: Name,
+        revision: Name | None = Query(default=None),
+        actor=Depends(principal_dependency),
+    ):
+        def read():
+            owner, record, document, prompts, _ = control.read(actor, batch, revision)
+            return {
+                "batch": owner,
+                "revision": record["id"],
+                "items": [
+                    {
+                        "stage": stage,
+                        "version": hashlib.sha256(
+                            prompts[stage].encode("utf-8")
+                        ).hexdigest(),
+                        "content": prompts[stage],
+                        "selected": document.recipe["workflow"]["parameters"][
+                            stage
+                        ].get("prompt_file"),
+                    }
+                    for stage in STAGES
+                ],
+            }
+
+        return await invoke(read)
+
+    router.include_router(deployment_router)
 
     @router.get("/{batch}/provider-admission")
     async def provider_admission(
@@ -439,15 +590,94 @@ def create_control_routes(deployment, principal_dependency):
 
         return await invoke(read)
 
+    @router.post("/runtime/restart-all")
+    async def restart_all(actor=Depends(principal_dependency)):
+        def restart():
+            control.allow(actor, "read", "batches")
+            if not restart_all_lock.acquire(blocking=False):
+                raise Conflict("A batch restart is already in progress")
+            try:
+                with control.registry.transaction() as db:
+                    ids = [
+                        row[0]
+                        for row in db.execute("SELECT id FROM batches ORDER BY rowid")
+                    ]
+                runtime = deployment.service(actor).runtime
+                items = []
+                for batch in ids:
+                    if not control.authorize(actor, "read", batch):
+                        continue
+                    item = {"id": batch}
+                    try:
+                        control.allow(actor, "stop_runtime", batch)
+                        control.allow(actor, "run_runtime", batch)
+                        owner, *_ = control.read(actor, batch)
+                        item["name"] = owner["name"]
+                        if owner["pending"]:
+                            raise Conflict("A configuration application is pending")
+                        runtime.stop(batch)
+                        owner, *_ = control.read(actor, batch)
+                        runtime.start(batch, owner["active"])
+                        item["state"] = "ready"
+                    except (
+                        PermissionError,
+                        Conflict,
+                        IntegrityError,
+                        KeyError,
+                        OSError,
+                        RuntimeError,
+                        ValueError,
+                    ) as exc:
+                        item.update(state="failed", error=str(exc))
+                    items.append(item)
+                return {"items": items}
+            finally:
+                restart_all_lock.release()
+
+        return await invoke(restart)
+
     @router.get("/{batch}/runtime")
     async def runtime_status(batch: Name, actor=Depends(principal_dependency)):
         def read():
             service = deployment.service(actor)
             lease = service.runtime.inspect(batch)
             record = service.runtime.store.get(batch)
+            owner = control.registry.get(batch)
+            runtime_revision = record.get("config_revision_id") if record else None
+            configuration_stale = bool(
+                record
+                and record.get("state") not in {"stopped", "failed"}
+                and runtime_revision
+                and runtime_revision != owner.get("active")
+            )
+            if record and record.get("state") not in {"stopped", "failed"}:
+                _, _, document, _, manifest = control.read(actor, batch)
+                current_startup, _ = compile_startup(
+                    control,
+                    actor,
+                    owner,
+                    owner["active"],
+                    document,
+                    manifest,
+                    deployment.policy,
+                )
+                running_startup = service.runtime._spec(record)["startup"]
+                ignored = {"config_revision_id", "bridge"}
+                configuration_stale = configuration_stale or {
+                    key: value
+                    for key, value in running_startup.items()
+                    if key not in ignored
+                } != {
+                    key: value
+                    for key, value in current_startup.items()
+                    if key not in ignored
+                }
             return {
                 "state": record["state"] if record else "unprovisioned",
                 "lease": lease.model_dump() if lease else None,
+                "config_revision_id": runtime_revision,
+                "active_revision": owner.get("active"),
+                "configuration_stale": configuration_stale,
             }
 
         return await invoke(read)

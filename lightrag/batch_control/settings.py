@@ -41,6 +41,20 @@ class SettingsService:
         owner, record, active, active_prompts, _ = control.read(actor, batch)
         revision = owner["desired"] or owner["active"]
         _, selected_record, document, prompts, _ = control.read(actor, batch, revision)
+        effective_document = Configuration.model_validate(
+            {
+                **document.model_dump(),
+                "rag": control.effective_rag(document).model_dump(),
+                "retrieval": control.defaults.retrieval,
+            }
+        )
+        effective_active = Configuration.model_validate(
+            {
+                **active.model_dump(),
+                "rag": control.effective_rag(active).model_dump(),
+                "retrieval": control.defaults.retrieval,
+            }
+        )
         bridge = load_settings(
             control.paths.revision(batch, revision) / "data_workflow.yaml"
         )
@@ -63,8 +77,8 @@ class SettingsService:
             "schema_version": 1,
             "batch": owner,
             "revision": revision,
-            "configuration": document.model_dump(),
-            "active_configuration": active.model_dump(),
+            "configuration": effective_document.model_dump(),
+            "active_configuration": effective_active.model_dump(),
             "prompts": prompts,
             "active_prompts": active_prompts,
             "recipe_values": recipe_values(document.recipe),

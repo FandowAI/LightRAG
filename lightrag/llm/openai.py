@@ -1163,6 +1163,10 @@ async def openai_embed(
 
         texts = truncated_texts
 
+    endpoint = os.getenv("EMBEDDING_OPENAI_ENDPOINT") if not use_azure else None
+    if endpoint and not api_key:
+        api_key = "local-embedding"
+
     # Create the OpenAI client (supports both OpenAI and Azure)
     openai_async_client = create_openai_async_client(
         api_key=api_key,
@@ -1193,7 +1197,21 @@ async def openai_embed(
             api_params["dimensions"] = embedding_dim
 
         # Make API call
-        response = await openai_async_client.embeddings.create(**api_params)
+        if endpoint:
+            from openai.types import CreateEmbeddingResponse
+
+            response = await openai_async_client.post(
+                endpoint, cast_to=CreateEmbeddingResponse, body=api_params
+            )
+            if response.model != api_model or sorted(
+                item.index for item in response.data
+            ) != list(range(len(texts))):
+                raise ValueError(
+                    "Embedding response model or input indices do not match"
+                )
+            response.data.sort(key=lambda item: item.index)
+        else:
+            response = await openai_async_client.embeddings.create(**api_params)
 
         if token_tracker and hasattr(response, "usage"):
             token_counts = {

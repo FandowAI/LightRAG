@@ -87,7 +87,9 @@ class HttpStore:
             self.paths.runtime_root, "business-http", owner["namespace"], identity
         )
 
-    def submit(self, actor, batch, lease, method, path, query, headers, body):
+    def submit(
+        self, actor, batch, lease, method, path, query, headers, body, *, revision
+    ):
         business_action(method, path)
         identity = "http-" + uuid.uuid4().hex
         directory = self.directory(batch, identity)
@@ -111,6 +113,7 @@ class HttpStore:
             runtime = json.loads(runtime_row[0]) if runtime_row else {}
             if (
                 owner["pending"]
+                or owner["active"] != revision
                 or runtime.get("state") != "ready"
                 or runtime.get("lease_id") != lease.lease_id
                 or runtime.get("generation") != lease.generation
@@ -137,9 +140,15 @@ class HttpStore:
             )
 
     def get(self, batch, identity):
-        with self.transaction() as db:
-            self.reconcile(db, batch)
-            return self.read(db, batch, identity)
+        try:
+            with self.registry.read_transaction() as db:
+                if not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='business_http'"
+                ).fetchone():
+                    raise KeyError(identity)
+                return self.read(db, batch, identity)
+        except FileNotFoundError as exc:
+            raise KeyError(identity) from exc
 
     def reconcile(self, db, batch):
         """Retire only requests whose owning lease is authoritatively gone."""
@@ -166,16 +175,31 @@ class HttpStore:
                 )
                 self.write(db, record)
 
-    def active(self, batch):
+    def reconcile_stale(self, batch):
+        """Explicitly retire envelopes that belong to a dead runtime lease."""
         with self.transaction() as db:
             self.reconcile(db, batch)
-            return [
-                json.loads(row[0])
-                for row in db.execute(
-                    "SELECT record FROM business_http WHERE batch=? AND state IN ('queued','running') ORDER BY rowid",
-                    (batch,),
-                )
-            ]
+
+    def active(self, batch):
+        try:
+            with self.registry.read_transaction() as db:
+                if not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='business_http'"
+                ).fetchone():
+                    return []
+                return [
+                    json.loads(row[0])
+                    for row in db.execute(
+                        "SELECT record FROM business_http WHERE batch=? AND state IN ('queued','running') ORDER BY rowid",
+                        (batch,),
+                    )
+                ]
+        except FileNotFoundError:
+            return []
+
+    def active_reconciled(self, batch):
+        self.reconcile_stale(batch)
+        return self.active(batch)
 
     def claim(self, spec):
         with self.transaction() as db:
@@ -222,5 +246,10 @@ class HttpStore:
             return self.write(db, record)
 
     def cancel(self, batch, identity):
-        record = self.get(batch, identity)
-        return self.update(batch, identity, record["generation"], state="cancelled")
+        with self.transaction() as db:
+            self.reconcile(db, batch)
+            record = self.read(db, batch, identity)
+            if record["state"] in TERMINAL:
+                return record
+            record["state"] = "cancelled"
+            return self.write(db, record)

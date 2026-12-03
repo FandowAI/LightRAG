@@ -190,14 +190,14 @@ class HttpRunner:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
                 del self.running[identity]
-        while admit and len(self.running) < 16:
+        while admit and len(self.running) < 30:
             record = self.store.claim(self.spec)
             if not record:
                 break
             self.running[record["id"]] = asyncio.create_task(self.execute(record))
 
     async def drain(self):
-        for record in self.store.active(self.spec["data_batch_id"]):
+        for record in self.store.active_reconciled(self.spec["data_batch_id"]):
             if record["state"] == "queued":
                 self.store.update(
                     record["batch"],

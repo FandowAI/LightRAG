@@ -2740,7 +2740,7 @@ def _resolve_text_chunking(
             background work is scheduled.
     """
     if chunking is None and os.getenv("LIGHTRAG_MANAGED_BATCH_ID"):
-        strategy = os.getenv("LIGHTRAG_BATCH_CHUNKING_STRATEGY", "paragraph_semantic")
+        strategy = os.getenv("LIGHTRAG_BATCH_CHUNKING_STRATEGY", "semantic_vector")
         chunking = TextChunkingConfig(strategy=strategy)
     if chunking is None:
         # No request-driven config: reproduce today's behavior verbatim,

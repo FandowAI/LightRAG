@@ -363,6 +363,25 @@ def test_builtin_extraction_profile_becomes_chinese_at_startup(tmp_path):
     ]
 
 
+def test_keyword_catalog_versions_can_be_rolled_back(tmp_path):
+    manager = PromptAdmin(RagStub(), str(tmp_path), "keyword-versions", 1)
+    group = next(item for item in manager.snapshot()["groups"] if item["id"] == "keywords")
+    fields = {item["key"]: item["draft"] for item in group["fields"]}
+    fields["keywords_extraction"] += "\nUse the normalized topic first."
+
+    manager.save_draft("keywords", fields, 0, "alice")
+    manager.publish("keywords", 1, "alice")
+    custom_version = manager.versions("keywords")[0]["version"]
+    assert PROMPTS["keywords_extraction"].endswith("Use the normalized topic first.")
+
+    manager.rollback("keywords", 1, 2, "alice")
+
+    assert manager.snapshot()["revision"] == 3
+    assert PROMPTS["keywords_extraction"] == manager.catalog.version_content(1)["keywords_extraction"]
+    assert manager.history("keywords")[0]["action"] == "rollback"
+    assert custom_version > 1
+
+
 def test_explicit_external_profile_is_preserved_even_when_text_matches_builtin(tmp_path):
     rag = RagStub()
     rag.addon_params = {"entity_type_prompt_file": "configured.yml"}

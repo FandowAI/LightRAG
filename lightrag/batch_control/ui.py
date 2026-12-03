@@ -86,10 +86,10 @@ def mount_settings_ui(app, directory=None):
 
     @app.get("/batch-settings/", include_in_schema=False)
     async def index(request: Request):
-        path = directory / "batch-settings.html"
+        path = directory / "batch-manager.html"
         if not path.is_file():
             raise HTTPException(
-                503, "Build the batch-settings WebUI and configure ui_directory"
+                503, "Build the batch manager WebUI and configure ui_directory"
             )
         prefix = request.scope.get("root_path", "").rstrip("/")
         payload = json.dumps(
@@ -100,6 +100,48 @@ def mount_settings_ui(app, directory=None):
             "<script>window.__LIGHTRAG_CONFIG__=" + payload + ";</script>",
         )
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+    @app.get("/batch-settings/configuration/{batch_id}", include_in_schema=False)
+    async def configuration_redirect(batch_id: str, request: Request):
+        prefix = request.scope.get("root_path", "").rstrip("/")
+        return RedirectResponse(
+            prefix + "/batch-settings/configuration/" + batch_id + "/"
+        )
+
+    @app.get("/batch-settings/configuration/{batch_id}/", include_in_schema=False)
+    async def configuration_page(batch_id: str, request: Request):
+        path = directory / "batch-configuration.html"
+        if not path.is_file():
+            raise HTTPException(503, "The batch configuration WebUI is unavailable")
+        prefix = request.scope.get("root_path", "").rstrip("/")
+        payload = json.dumps(
+            {
+                "apiPrefix": prefix,
+                "webuiPrefix": prefix + "/batch-settings/",
+                "batchConfiguration": True,
+                "batchId": batch_id,
+            }
+        ).replace("<", "\\u003c")
+        html = path.read_text(encoding="utf-8").replace(
+            "<!-- __LIGHTRAG_RUNTIME_CONFIG__ -->",
+            "<script>window.__LIGHTRAG_CONFIG__=" + payload + ";</script>",
+        )
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+    @app.get("/workspace-profile", include_in_schema=False)
+    async def workspace_profile_redirect(request: Request):
+        prefix = request.scope.get("root_path", "").rstrip("/")
+        return RedirectResponse(prefix + "/workspace-profile/")
+
+    @app.get("/workspace-profile/", include_in_schema=False)
+    async def workspace_profile_page():
+        path = directory / "workspace-profile.html"
+        if not path.is_file():
+            raise HTTPException(503, "Workspace profile UI is unavailable")
+        return HTMLResponse(
+            path.read_text(encoding="utf-8"),
+            headers={"Cache-Control": "no-store"},
+        )
 
     app.mount(
         "/batch-settings/assets",

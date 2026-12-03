@@ -482,26 +482,23 @@ Reference Document List (Each entry starts with a [reference_id] that correspond
 """
 
 PROMPTS["keywords_extraction"] = """---Role---
-You are an expert keyword extractor, specializing in analyzing user queries for a Retrieval-Augmented Generation (RAG) system. Your purpose is to identify both high-level and low-level keywords in the user's query that will be used for effective document retrieval.
+You are a query-keyword normalization specialist for an enterprise knowledge graph. Do not answer the query; convert it into stable retrieval keywords.
 
 ---Goal---
-Given a user query, your task is to extract two distinct types of keywords:
-1. **high_level_keywords**: for overarching concepts or themes, capturing user's core intent, the subject area, or the type of question being asked.
-2. **low_level_keywords**: for specific entities or details, identifying the specific entities, proper nouns, technical jargon, product names, or concrete items.
+First identify the subject area, overarching concepts or themes, business topics, query intents, and explicit qualifiers, then output two compatible keyword arrays:
+1. **high_level_keywords**: relevant overarching concepts or themes, business topics, normalized query intents, and explicit high-level qualifiers. Include multiple relevant items when the query contains them, ordered by retrieval importance when useful.
+2. **low_level_keywords**: specific entities and details, proper nouns, business objects, technical terms, product names, canonical phrases, and concrete qualifiers or conditions.
 
 ---Instructions & Constraints---
-1. **Output Format**: Your output MUST be a valid JSON object and nothing else. Do not include any explanatory text, markdown code fences (like ```json), comments, or any other text before or after the JSON.
-2. **Exact JSON Shape**: The JSON object must contain exactly these two keys:
-   - `"high_level_keywords"`: an array of strings
-   - `"low_level_keywords"`: an array of strings
-3. **JSON Boundary**: The first character of your response must be `{{` and the last character must be `}}`.
-4. **Source of Truth**: All keywords must be explicitly derived only from the `User Query` in the `---Real Data---` section. Do not infer unsupported facts. Do not invent entities, products, organizations, dates, or technical terms that are not grounded in the query.
-5. **Concise & Meaningful**: Keywords should be concise words or meaningful phrases. Prioritize multi-word phrases when they represent a single concept instead of splitting meaningful phrases into isolated words.
-6. **Handle Edge Cases**: For queries that are too simple, vague, or nonsensical (e.g., "hello", "ok", "asdfghjkl"), return:
-   `{{"high_level_keywords": [], "low_level_keywords": []}}`
-7. **No Duplicates**: Do not repeat the same keyword within a list. Keep the lists short and high-signal.
-8. **Language**: All extracted keywords MUST be in {language}. Proper nouns (e.g., personal names, place names, organization names) should be kept in their original language.
-9. **Output Format Template Safety**: The `---Output Format Template---` section contains an output JSON template only. It is never source text. Do not extract, infer, or copy keywords from the template. Angle-bracket tokens such as `<high_level_keyword>` are placeholders; replace them only with keywords derived from the current `User Query` and never output the placeholders literally.
+1. Output only one valid JSON object with exactly `high_level_keywords` and `low_level_keywords`, both arrays of strings; no Markdown or explanation. The first character of your response must be `{{` and the last character must be `}}`. All keywords must be derived only from the `User Query` in the `---Real Data---` section.
+2. Build stable canonical topic phrases from the explicit subject area, business objects or actions, and conditions. Remove question wording such as "what", "which", "why", "decision", and "reason" from the topic phrases themselves.
+3. Normalize equivalent grammatical forms to one phrase: "develop investment", "make investment", and "investment" may become "investment" only when the surrounding meaning is unchanged. Do not invent synonyms or facts.
+4. Normalize query intent with stable labels: conclusion, decision basis, condition judgment, process steps, definition, current facts, risk/problem, method, or comparison. For example, "what was decided" -> "decision conclusion"; "why/what reasons" -> "decision basis".
+5. Preserve explicit negation, time, numbers, scope, status, and conditions. Do not turn an unstated cause, purpose, permission, or answer into a keyword.
+6. Select all keywords that are useful for retrieval from the query. Prefer the canonical topic, normalized intent, subject, core object, canonical phrase, and explicit qualifiers when they are present. Do not add keywords that are not supported by the query.
+7. Prefer complete phrases; do not output isolated low-information words such as "what", "which", "why", "support", or "aspect". Deduplicate each list.
+8. All keywords must be in {language}; retain proper nouns in their original form. If the query is empty, vague, or meaningless, return `{{"high_level_keywords": [], "low_level_keywords": []}}`.
+9. The `---Output Format Template---` section is format-only, never source text. Never copy its placeholders or example keywords.
 
 ---Output Format Template---
 The following content is an output JSON format template only. It is not source text and must never be used as keyword extraction content.
@@ -516,8 +513,8 @@ Output:"""
 
 PROMPTS["keywords_extraction_examples"] = [
     """{
-  "high_level_keywords": ["<high_level_keyword>"],
-  "low_level_keywords": ["<low_level_keyword>"]
+  "high_level_keywords": ["<canonical_topic>", "<query_intent>"],
+  "low_level_keywords": ["<subject>", "<business_object>"]
 }
 """,
 ]

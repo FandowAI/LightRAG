@@ -58,7 +58,9 @@ class RebuildController:
         return bool(
             proof
             and proof.get("business_activity", {}).get("busy")
-            or HttpStore(self.control.registry, self.control.paths).active(batch)
+            or HttpStore(self.control.registry, self.control.paths).active_reconciled(
+                batch
+            )
             or TaskStore(self.control.registry).list(
                 batch, states={"admitted", "running"}
             )
@@ -175,7 +177,12 @@ class RebuildController:
         owner, _, document, _, manifest = self.control.read(
             self.service.actor, batch, record["config_revision_id"]
         )
-        if self.control.catalog.snapshot(document) != manifest["execution"]:
+        current_execution = self.control.catalog.snapshot(document)
+        expected_execution = manifest["execution"]
+        if current_execution["environment"] != expected_execution["environment"] or (
+            self.control.workspace_profile_file is None
+            and current_execution["rag_profiles"] != expected_execution["rag_profiles"]
+        ):
             raise IntegrityError(
                 "Execution references changed after rebuild publication"
             )

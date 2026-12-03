@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LightRAG Batch Settings</title>
+    <!-- __LIGHTRAG_RUNTIME_CONFIG__ -->
+    <script>
+      (() => {
+        const desired = window.__LIGHTRAG_CONFIG__?.batchId;
+        if (!desired) return;
+        const originalFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const response = await originalFetch(input, init);
+          const url = typeof input === "string" ? input : input.url;
+          const method = init?.method || (typeof input === "string" ? "GET" : input.method);
+          if (method === "GET" && url.replace(/\?.*$/, "").endsWith("/data-batches")) {
+            const payload = await response.clone().json();
+            const selected = payload.items?.find((item) => item.id === desired);
+            if (selected) {
+              payload.items = [selected, ...payload.items.filter((item) => item.id !== desired)];
+              return new Response(JSON.stringify(payload), {
+                status: response.status,
+                statusText: response.statusText,
+                headers: response.headers,
+              });
+            }
+          }
+          return response;
+        };
+      })();
+    </script>
+    <style>
+      body.detail-mode main > div > div.flex.flex-wrap.items-end.gap-3 { display: none; }
+      body.detail-mode main > div > header { margin-bottom: 8px; }
+    </style>
+    <script type="module" crossorigin src="../../assets/batchSettings-profile-b611e18f8b4b.js"></script>
+    <script type="module" crossorigin src="../../assets/batch-delete.js"></script>
+    <link rel="modulepreload" crossorigin href="../../assets/rolldown-runtime-hePW80VL.js" />
+    <link rel="modulepreload" crossorigin href="../../assets/Input-D72aqRy8.js" />
+    <link rel="modulepreload" crossorigin href="../../assets/batchControl-BsJ6xcSy.js" />
+    <link rel="modulepreload" crossorigin href="../../assets/RecipeModelSettings-pYlnUxSI.js" />
+    <link rel="stylesheet" crossorigin href="../../assets/Input-CsdlGIfn.css" />
+  </head>
+  <body class="detail-mode">
+    <div id="root"></div>
+  </body>
+</html>

@@ -326,7 +326,11 @@ class TaskEngine:
                     options = dict(self.task["payload"]["query"])
                     text = options.pop("query")
                     self.results["query"] = await self.rag.aquery_data(
-                        text, param=QueryParam(**options, enable_rerank=False)
+                        text,
+                        param=QueryParam(
+                            **options,
+                            enable_rerank=self.rag.rerank_model_func is not None,
+                        ),
                     )
                     self.update(
                         progress={"unit": "queries", "total": 1, "processed": 1}

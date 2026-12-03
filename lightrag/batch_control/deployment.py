@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from fnmatch import fnmatchcase
+import os
 from pathlib import Path
 
 from pydantic import Field
@@ -18,6 +19,7 @@ from .paths import ControlPaths
 from .references import Catalog
 from .runtime_config import RuntimePolicy
 from .service import BatchControl
+from .workspace_profile import load as load_workspace_profile, merge_deployment
 from .training_export.service import ExportLimits, ExportStore, TrainingExports
 from .index_rebuild.coordinator import RebuildCoordinator
 from .index_rebuild.service import IndexRebuilds
@@ -40,6 +42,7 @@ class DeploymentSettings(Contract):
     version: int = Field(default=1, ge=1, le=1)
     config_root: str
     runtime_root: str
+    workspace_profile_file: str | None = None
     recipe_file: str
     rag: dict
     retrieval: dict = Field(default_factory=dict)
@@ -57,8 +60,9 @@ class DeploymentSettings(Contract):
 
 
 class BatchDeployment:
-    def __init__(self, control, policy):
+    def __init__(self, control, policy, *, workspace_profile_file=None):
         self.control, self.policy = control, policy
+        self.workspace_profile_file = workspace_profile_file
         self.dispatcher = BatchDispatcher(control, policy)
         self.background = None
         self.application_coordinator = ApplicationCoordinator(
@@ -163,7 +167,16 @@ class BatchDeployment:
 
 
 def load_deployment(path: Path):
-    settings = DeploymentSettings.model_validate(read_yaml(path))
+    raw = read_yaml(path)
+    profile_path = raw.get("workspace_profile_file")
+    if profile_path:
+        profile_path = Path(profile_path).expanduser()
+        if not profile_path.is_absolute():
+            profile_path = path.parent / profile_path
+        profile_path = Path(os.path.abspath(profile_path))
+        raw = merge_deployment(raw, load_workspace_profile(profile_path))
+        raw["workspace_profile_file"] = str(profile_path)
+    settings = DeploymentSettings.model_validate(raw)
 
     def absolute(value):
         # Keep the virtual-environment interpreter symlink rather than resolving it.
@@ -245,8 +258,12 @@ def load_deployment(path: Path):
         defaults,
         catalog,
         authorize,
+        source_prompt_roots=(recipe_file.parent / "prompts",),
+        workspace_profile_file=profile_path,
     )
-    deployment = BatchDeployment(control, policy)
+    deployment = BatchDeployment(
+        control, policy, workspace_profile_file=profile_path
+    )
     from .provider_quota.core import configuration
 
     control.provider_limits = configuration(settings.provider_limits)

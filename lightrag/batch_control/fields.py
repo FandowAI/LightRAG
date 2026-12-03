@@ -31,12 +31,37 @@ LABELS = {
     "chunk_size": "分块大小",
     "chunk_overlap_size": "重叠长度",
     "chunking_strategy": "分块策略",
+    "chunking_params": "分块策略参数",
     "max_parallel_insert": "文档并行数",
     "max_parallel_parse_native": "原生解析并行数",
     "model_profiles": "模型档案引用",
     "role_profiles": "模型角色绑定",
     "role_concurrency": "角色请求并发",
+    "reranker_profile": "重排序模型档案",
     "embedding_profile": "向量模型档案引用",
+    "rerank_enabled": "启用重排序",
+    "rerank_model": "重排序模型",
+    "rerank_binding_host": "重排序服务地址",
+    "rerank_enable_chunking": "重排序前切分长文本",
+    "rerank_max_tokens_per_doc": "重排序单块最大 tokens",
+    "min_rerank_score": "重排序最低分",
+    "embedding_chunk_overlap_token_size": "向量分块重叠长度",
+    "embedding_send_dim": "发送向量维度",
+    "enable_llm_cache": "启用 LLM 缓存",
+    "enable_llm_cache_for_entity_extract": "实体抽取启用 LLM 缓存",
+    "enterprise_knowledge_enabled": "启用企业知识增强",
+    "entity_extraction_use_json": "实体抽取使用 JSON",
+    "entity_type_prompt_file": "实体类型提示词文件",
+    "force_llm_summary_on_merge": "合并时强制摘要",
+    "identity_registry_file": "身份注册表文件",
+    "legacy_parser_selector": "兼容解析器选择器",
+    "max_extraction_entities": "单次抽取实体上限",
+    "max_extraction_records": "单次抽取记录上限",
+    "max_gleaning": "最大补充抽取轮数",
+    "summary_context_size": "摘要上下文大小",
+    "summary_language": "摘要语言",
+    "summary_length_recommended": "推荐摘要长度",
+    "summary_max_tokens": "摘要最大 tokens",
     "environment_id": "执行环境引用",
     "credential_id": "凭据引用",
     "input_ids": "输入来源引用",
@@ -60,6 +85,7 @@ LABELS = {
 UNITS = {
     "chunk_size": "tokens",
     "chunk_overlap_size": "tokens",
+    "rerank_max_tokens_per_doc": "tokens",
     "timeout_seconds": "seconds",
     "max_input_bytes": "bytes",
     "max_prompt_chars": "characters",
@@ -74,6 +100,8 @@ def describe_fields(workflow_schema: dict | None = None) -> list[dict]:
     ):
         schema = model.model_json_schema()
         for key, field in schema["properties"].items():
+            if key == "pin_embedding_profile":
+                continue
             rules.append(
                 {
                     **asdict(

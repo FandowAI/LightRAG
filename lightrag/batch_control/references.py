@@ -84,6 +84,8 @@ class Catalog:
 
     def profile_snapshot(self, rag) -> dict:
         refs = set(rag.model_profiles.values()) | {rag.embedding_profile}
+        if rag.reranker_profile:
+            refs.add(rag.reranker_profile)
         return {
             reference: deepcopy(self.profiles[reference]) for reference in sorted(refs)
         }
@@ -114,6 +116,8 @@ class Catalog:
         refs = set(document.rag.model_profiles.values()) | {
             document.rag.embedding_profile
         }
+        if document.rag.reranker_profile:
+            refs.add(document.rag.reranker_profile)
         profiles = {}
         for reference in sorted(refs):
             allow("use_profile", reference)

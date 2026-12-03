@@ -54,8 +54,15 @@ class RuntimeStore:
         )
 
     def get(self, batch):
-        with self.transaction() as db:
-            return self._get(db, batch)
+        try:
+            with self.registry.read_transaction() as db:
+                if not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtimes'"
+                ).fetchone():
+                    return None
+                return self._get(db, batch)
+        except FileNotFoundError:
+            return None
 
     @staticmethod
     def revision_allowed(

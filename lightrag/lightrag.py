@@ -44,6 +44,9 @@ from lightrag.prompt import (
     resolve_entity_extraction_prompt_profile,
     validate_entity_extraction_prompt_profile_for_mode,
 )
+from lightrag.prompt_catalog import PromptCatalog
+from lightrag.prompt_admin_cache import set_prompt_admin_cache_digest
+from lightrag.prompt_templates import load_zh_templates
 from lightrag.constants import (
     DEFAULT_CHUNK_P_SIZE,
     DEFAULT_MAX_GLEANING,
@@ -1577,6 +1580,28 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         self._cached_entity_extraction_use_json = self.entity_extraction_use_json
         self._addon_params_dirty = False
 
+    def _load_keyword_prompt_from_catalog(self) -> None:
+        """Load the migrated query-keyword prompt from the local SQLite catalog."""
+        templates = load_zh_templates(
+            {
+                "keywords_extraction": PROMPTS["keywords_extraction"],
+                "keywords_extraction_examples": PROMPTS["keywords_extraction_examples"],
+            }
+        )
+        catalog = PromptCatalog(
+            os.path.join(self.working_dir, "prompt_admin", "prompts.sqlite3"),
+            self.workspace,
+        )
+        active = catalog.ensure_keyword_prompt(
+            templates["keywords_extraction"],
+            templates["keywords_extraction_examples"],
+        )
+        PROMPTS["keywords_extraction"] = active["keywords_extraction"]
+        PROMPTS["keywords_extraction_examples"] = active[
+            "keywords_extraction_examples"
+        ]
+        set_prompt_admin_cache_digest(catalog.active_digest())
+
     def _ensure_addon_params_cache(self) -> None:
         if (
             not self._addon_params_dirty
@@ -1661,6 +1686,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         self._replace_addon_params(addon_params, mark_dirty=False)
         self._apply_chunk_size_overlay()
+        self._load_keyword_prompt_from_catalog()
         self._refresh_addon_params_cache()
 
         # Bounded scheduling page size: 0 disables paging (single-scan legacy

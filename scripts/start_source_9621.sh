@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 ENV_FILE=${LIGHTRAG_ENV_FILE:-"$ROOT/config/runtime/source-9621.env"}
+PROFILE_FILE=${LIGHTRAG_WORKSPACE_PROFILE_FILE:-"$ROOT/config/runtime/workspace-profile-9621.yaml"}
 PID_FILE=${LIGHTRAG_PID_FILE:-/root/MasterRAG/runtime/source-9621.pid}
 LOG_FILE=${LIGHTRAG_LOG_FILE:-/root/MasterRAG/runtime/source-9621.log}
 
@@ -14,8 +15,19 @@ fi
 set -a
 source "$ENV_FILE"
 set +a
+if [[ -f "$PROFILE_FILE" ]]; then
+  eval "$(PYTHONPATH="$ROOT" "$ROOT/.venv/bin/python" \
+    "$ROOT/scripts/render_workspace_profile_env.py" --profile "$PROFILE_FILE")"
+fi
 mkdir -p "$(dirname "$PID_FILE")" "$(dirname "$LOG_FILE")"
 cd "$ROOT"
+if [[ "${LIGHTRAG_FOREGROUND:-false}" == "true" ]]; then
+  echo $$ > "$PID_FILE"
+  exec env PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+    "$ROOT/.venv/bin/lightrag-server" \
+    --host "${HOST:-0.0.0.0}" --port "${PORT:-9621}" \
+    >>"$LOG_FILE" 2>&1
+fi
 nohup env PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" \
   "$ROOT/.venv/bin/lightrag-server" \
   --host "${HOST:-0.0.0.0}" --port "${PORT:-9621}" \

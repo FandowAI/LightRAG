@@ -1,4 +1,4 @@
 {
-  "high_level_keywords": ["<high_level_keyword>"],
-  "low_level_keywords": ["<low_level_keyword>"]
+  "high_level_keywords": ["<规范业务主题>", "<规范查询意图>"],
+  "low_level_keywords": ["<主体实体>", "<核心业务对象>"]
 }

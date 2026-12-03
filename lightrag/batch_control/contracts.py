@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from typing import Annotated, Literal, Protocol
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
@@ -49,9 +50,14 @@ class ApplyOperation(Contract):
 class RagConfig(Contract):
     # Adapter-neutral startup values; server environment compilation belongs to phase 2.
     parse_engine: Literal["native", "mineru", "docling", "legacy"] = "native"
-    chunk_size: int = Field(default=2000, gt=0)
+    chunk_size: int = Field(default=800, gt=0)
     chunk_overlap_size: int = Field(default=100, ge=0)
-    chunking_strategy: Name = "paragraph_semantic"
+    chunking_strategy: Literal[
+        "fixed_token", "recursive_character", "semantic_vector", "paragraph_semantic"
+    ] = "semantic_vector"
+    # Parameters belonging to the selected strategy.  Keeping these in the
+    # deployment profile avoids creating a second batch-owned chunking file.
+    chunking_params: dict[str, JsonValue] = Field(default_factory=dict)
     max_parallel_insert: int = Field(default=3, gt=0)
     max_parallel_parse_native: int = Field(default=5, gt=0)
     model_profiles: dict[Name, Name] = Field(default_factory=dict)
@@ -62,6 +68,36 @@ class RagConfig(Contract):
         Literal["extract", "keyword", "query", "vlm"], Annotated[int, Field(gt=0)]
     ] = Field(default_factory=dict)
     embedding_profile: Name
+    pin_embedding_profile: bool = False
+    reranker_profile: Name | None = None
+    rerank_enabled: bool = True
+    rerank_model: str = Field(default="bce-reranker-base_v1", min_length=1)
+    rerank_binding_host: str = Field(
+        default="http://127.0.0.1:9623/rerank", min_length=1
+    )
+    rerank_enable_chunking: bool = True
+    rerank_max_tokens_per_doc: int = Field(default=192, ge=64)
+    min_rerank_score: float = Field(default=0.0, ge=0)
+
+    # These fields are accepted in legacy revision documents for compatibility;
+    # managed deployments overlay them from the global Workspace Profile.
+    entity_extraction_use_json: bool = False
+    summary_language: str = Field(default="English", min_length=1)
+    enterprise_knowledge_enabled: bool = False
+    entity_type_prompt_file: str | None = None
+    identity_registry_file: str | None = None
+    enable_llm_cache: bool = True
+    enable_llm_cache_for_entity_extract: bool = True
+    embedding_send_dim: bool = False
+    legacy_parser_selector: Literal["R", "P"] | None = None
+    max_gleaning: int | None = Field(default=None, ge=0)
+    max_extraction_records: int | None = Field(default=None, gt=0)
+    max_extraction_entities: int | None = Field(default=None, gt=0)
+    force_llm_summary_on_merge: int | None = Field(default=None, ge=0)
+    summary_max_tokens: int | None = Field(default=None, gt=0)
+    summary_context_size: int | None = Field(default=None, gt=0)
+    summary_length_recommended: int | None = Field(default=None, gt=0)
+    embedding_chunk_overlap_token_size: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def coherent(self):
@@ -69,7 +105,84 @@ class RagConfig(Contract):
             raise ValueError("Chunk overlap must be smaller than chunk size")
         if set(self.role_profiles.values()) - set(self.model_profiles):
             raise ValueError("RAG role references an unknown model profile")
+        endpoint = urlsplit(self.rerank_binding_host)
+        if (
+            endpoint.scheme != "http"
+            or endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}
+            or endpoint.port is None
+            or endpoint.path != "/rerank"
+            or endpoint.username
+            or endpoint.password
+            or endpoint.query
+            or endpoint.fragment
+        ):
+            raise ValueError("Managed rerank endpoint must be a local /rerank URL")
+        _validate_chunking_params(self.chunking_strategy, self.chunking_params)
         return self
+
+
+def _validate_chunking_params(strategy: str, params: dict[str, JsonValue]) -> None:
+    """Validate the small, JSON-safe parameter surface exposed by the profile UI."""
+
+    allowed = {
+        "fixed_token": {"split_by_character", "split_by_character_only"},
+        "recursive_character": {"separators"},
+        "semantic_vector": {
+            "breakpoint_threshold_type",
+            "breakpoint_threshold_amount",
+            "buffer_size",
+        },
+        "paragraph_semantic": {"drop_references"},
+    }[strategy]
+    unknown = set(params) - allowed
+    if unknown:
+        raise ValueError(
+            f"Unsupported {strategy} chunking parameter(s): {', '.join(sorted(unknown))}"
+        )
+    if "split_by_character" in params and not isinstance(
+        params["split_by_character"], str
+    ):
+        raise ValueError("split_by_character must be a string")
+    if "split_by_character_only" in params and not isinstance(
+        params["split_by_character_only"], bool
+    ):
+        raise ValueError("split_by_character_only must be a boolean")
+    if "separators" in params and (
+        not isinstance(params["separators"], list)
+        or not all(isinstance(item, str) for item in params["separators"])
+    ):
+        raise ValueError("separators must be a list of strings")
+    threshold_types = {"percentile", "standard_deviation", "interquartile", "gradient"}
+    if (
+        "breakpoint_threshold_type" in params
+        and params["breakpoint_threshold_type"] not in threshold_types
+    ):
+        raise ValueError("Unsupported breakpoint_threshold_type")
+    if "breakpoint_threshold_amount" in params:
+        amount = params["breakpoint_threshold_amount"]
+        if (
+            isinstance(amount, bool)
+            or not isinstance(amount, (int, float))
+            or amount <= 0
+        ):
+            raise ValueError("breakpoint_threshold_amount must be greater than zero")
+        if (
+            params.get("breakpoint_threshold_type") in {"percentile", "gradient"}
+            and amount > 100
+        ):
+            raise ValueError(
+                "breakpoint_threshold_amount must be within (0, 100] for percentile/gradient"
+            )
+    if "buffer_size" in params:
+        buffer_size = params["buffer_size"]
+        if (
+            isinstance(buffer_size, bool)
+            or not isinstance(buffer_size, int)
+            or buffer_size < 1
+        ):
+            raise ValueError("buffer_size must be a positive integer")
+    if "drop_references" in params and not isinstance(params["drop_references"], bool):
+        raise ValueError("drop_references must be a boolean")
 
 
 class BridgeConfig(Contract):
@@ -178,7 +291,15 @@ class RuntimeLease(Contract):
     process_identity: str = Field(min_length=1)
     startup_digest: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
     workspace: Name
-    collections: dict[Name, Name]
+    collections: dict[
+        Name,
+        Annotated[
+            str,
+            Field(
+                min_length=1, max_length=255, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$"
+            ),
+        ],
+    ]
 
 
 class RuntimePort(Protocol):

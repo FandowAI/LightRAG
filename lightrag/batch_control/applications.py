@@ -306,7 +306,12 @@ class ApplicationService:
         _, _, active, _, _ = self.control.read(
             self.actor, batch, record["previous_revision"]
         )
-        if self.control.catalog.snapshot(desired) != manifest["execution"]:
+        current_execution = self.control.catalog.snapshot(desired)
+        expected_execution = manifest["execution"]
+        if current_execution["environment"] != expected_execution["environment"] or (
+            self.control.workspace_profile_file is None
+            and current_execution["rag_profiles"] != expected_execution["rag_profiles"]
+        ):
             raise IntegrityError("Execution references changed after publication")
         if desired.rag.embedding_profile != active.rag.embedding_profile and (
             self.runtime.store.get(batch) is not None
@@ -358,9 +363,9 @@ class ApplicationService:
                             )
                     if (
                         activity
-                        or HttpStore(self.control.registry, self.control.paths).active(
-                            batch
-                        )
+                        or HttpStore(
+                            self.control.registry, self.control.paths
+                        ).active_reconciled(batch)
                         or TaskStore(self.control.registry).list(
                             batch, states={"admitted", "running"}
                         )

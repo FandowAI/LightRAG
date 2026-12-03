@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LightRAG 批次管理</title>
+    <!-- __LIGHTRAG_RUNTIME_CONFIG__ -->
+    <style>
+      :root { color-scheme: light; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: #f8fafc; color: #0f172a; }
+      main { max-width: 1180px; margin: 0 auto; padding: 28px 18px 48px; }
+      header { display: flex; justify-content: space-between; align-items: end; gap: 16px; flex-wrap: wrap; margin-bottom: 22px; }
+      h1 { margin: 0; font-size: 28px; }
+      h2 { margin: 0; font-size: 18px; }
+      p { color: #475569; }
+      .toolbar, .card { background: white; border: 1px solid #e2e8f0; border-radius: 12px; box-shadow: 0 1px 2px #0f172a0d; }
+      .toolbar { padding: 14px; display: flex; align-items: end; gap: 10px; flex-wrap: wrap; margin-bottom: 18px; }
+      label { display: grid; gap: 5px; color: #475569; font-size: 13px; }
+      input { min-width: 280px; padding: 9px 10px; border: 1px solid #cbd5e1; border-radius: 7px; font: inherit; }
+      button { border: 1px solid #cbd5e1; border-radius: 7px; background: white; color: #0f172a; padding: 9px 12px; font: inherit; cursor: pointer; }
+      button:hover:not(:disabled) { background: #f1f5f9; }
+      button.primary { border-color: #2563eb; background: #2563eb; color: white; }
+      button.danger { border-color: #dc2626; color: #b91c1c; }
+      button:disabled { cursor: not-allowed; opacity: .5; }
+      .message { margin: 14px 0; padding: 11px 13px; border-radius: 8px; background: #eff6ff; color: #1e40af; white-space: pre-wrap; }
+      .error { background: #fef2f2; color: #b91c1c; }
+      .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+      .card { padding: 18px; }
+      .card-head { display: flex; justify-content: space-between; gap: 12px; align-items: start; }
+      .id { margin-top: 5px; color: #64748b; font-size: 12px; word-break: break-all; }
+      .state { display: inline-flex; align-items: center; border-radius: 999px; padding: 4px 9px; background: #e2e8f0; color: #334155; font-size: 12px; white-space: nowrap; }
+      .state.ready { background: #dcfce7; color: #166534; }
+      .state.running, .state.starting, .state.stopping { background: #fef3c7; color: #92400e; }
+      .state.stopped, .state.unprovisioned { background: #f1f5f9; color: #475569; }
+      .state.failed, .state.stale { background: #fee2e2; color: #991b1b; }
+      .meta { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin: 18px 0; font-size: 13px; }
+      .meta div { padding: 9px; background: #f8fafc; border-radius: 7px; }
+      .meta strong { display: block; margin-top: 3px; color: #0f172a; }
+      .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+      .empty { padding: 34px; text-align: center; background: white; border: 1px dashed #cbd5e1; border-radius: 12px; }
+      .hint { margin: 0 0 18px; font-size: 14px; }
+      @media (max-width: 560px) { input { min-width: 0; width: 100%; } .toolbar label { width: 100%; } .meta { grid-template-columns: 1fr; } }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <h1>批次管理</h1>
+          <p class="hint">统一管理批次运行时。<strong>就绪</strong>表示进程常驻但当前空闲，不代表任务正在执行。</p>
+        </div>
+        <button id="refresh" type="button">刷新状态</button>
+      </header>
+      <section class="toolbar" aria-label="连接设置">
+        <a href="../webui/">打开 LightRAG</a>
+        <span id="last-refresh" class="id"></span>
+      </section>
+      <form id="create-batch" class="toolbar">
+        <label>批次名称 <input id="batch-name" required maxlength="256" /></label>
+        <label>Embedding <select id="embedding-choice" required></select></label>
+        <label>Reranker <select id="reranker-choice"></select></label>
+        <button id="create-submit" class="primary" type="submit" disabled>新建批次</button>
+      </form>
+      <div id="create-message" role="status"></div>
+      <div id="message" class="message" hidden></div>
+      <section id="batches" class="cards" aria-live="polite"></section>
+    </main>
+    <script src="./assets/batch-manager.js?v=80e9ecc4345a"></script>
+  </body>
+</html>

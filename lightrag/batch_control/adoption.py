@@ -455,7 +455,7 @@ class AdoptionService:
                     "max_parallel_parse_native",
                 )
             },
-            "chunking_strategy": "token",
+            "chunking_strategy": "fixed_token",
             "parse_engine": "native",
             "model_profiles": {
                 role: reference
