@@ -1,10 +1,13 @@
 import { lazy, Suspense, useState, useCallback, useEffect, useRef, useMemo, useLayoutEffect } from 'react'
+import { useTranslation } from 'react-i18next'
+import Button from '@/components/ui/Button'
 import ThemeProvider from '@/components/ThemeProvider'
 import TabVisibilityProvider from '@/contexts/TabVisibilityProvider'
 import ApiKeyAlert from '@/components/ApiKeyAlert'
 import StatusIndicator from '@/components/status/StatusIndicator'
 import { SiteInfo } from '@/lib/constants'
 import { entryHomeHref } from '@/lib/pathPrefix'
+import { linkedCorpusBatch } from '@/lib/corpusLink'
 import { useBackendState, useAuthStore } from '@/stores/state'
 import { useSettingsStore } from '@/stores/settings'
 import { getAuthStatus } from '@/api/lightrag'
@@ -33,6 +36,9 @@ import { createBatchClient } from '@/api/batchControl'
 import { createRetrievalHistoryStore } from '@/stores/retrievalHistory'
 
 
+const KnowledgeConflictReview = lazy(() => import('@/features/KnowledgeConflictReview'))
+const KnowledgeTopicHistory = lazy(() => import('@/features/KnowledgeTopicHistory'))
+
 const BatchRetrievalView = lazy(() => import('@/features/BatchRetrievalView'))
 
 import { Tabs, TabsContent } from '@/components/ui/Tabs'
@@ -40,11 +46,24 @@ import ErrorBoundary from '@/components/ErrorBoundary'
 import usePageRestoreGeneration from '@/hooks/usePageRestoreGeneration'
 
 function App() {
+  const { t } = useTranslation()
   const message = useBackendState.use.message()
   const enableHealthCheck = useSettingsStore.use.enableHealthCheck()
   const storedTab = useSettingsStore.use.currentTab()
   const currentTab = storedTab === 'batch-settings' ? 'documents' : storedTab
   useEffect(() => { if (storedTab === 'batch-settings') useSettingsStore.getState().setCurrentTab('documents') }, [storedTab])
+  useEffect(() => {
+    const url = new URL(window.location.href)
+    const tab = url.searchParams.get('tab')
+    if (tab === 'conflicts') {
+      url.searchParams.set('tab', 'topics')
+      url.searchParams.set('view', 'review')
+      window.history.replaceState(window.history.state, '', url)
+    }
+    if (tab === 'conflicts' || tab === 'topics') {
+      useSettingsStore.getState().setCurrentTab(url.searchParams.get('view') === 'review' ? 'conflicts' : 'topics')
+    }
+  }, [])
   const [apiKeyAlertOpen, setApiKeyAlertOpen] = useState(false)
   const [initializing, setInitializing] = useState(true) // Add initializing state
   // Bumped by the cross-tab identity watch: remounting the retrieval view
@@ -57,6 +76,7 @@ function App() {
   const batchClient = useMemo(() => createBatchClient(apiKey), [apiKey])
   const batchHistory = useMemo(() => batch ? createRetrievalHistoryStore(`lightrag::batch-history::${encodeURIComponent(username ?? 'guest')}::${batch.id}`) : undefined, [batch, username])
   const viewKey = `${identityEpoch}:${batchEpoch}`
+  const corpusBatch = linkedCorpusBatch(new URL(window.location.href))
   const priorApiKey = useRef(apiKey)
   useEffect(() => {
     if (priorApiKey.current !== apiKey) { priorApiKey.current = apiKey; useBatchContext.getState().select(null) }
@@ -194,7 +214,20 @@ function App() {
   }, []); // Empty dependency array ensures it only runs once on mount
 
   const handleTabChange = useCallback(
-    (tab: string) => useSettingsStore.getState().setCurrentTab(tab as any),
+    (tab: string) => {
+      const url = new URL(window.location.href)
+      if (tab === 'conflicts' || tab === 'topics') url.searchParams.set('tab', 'topics')
+      else url.searchParams.delete('tab')
+      if (tab === 'conflicts') url.searchParams.set('view', 'review')
+      else url.searchParams.delete('view')
+      if (tab !== 'topics') {
+        url.searchParams.delete('case')
+        url.searchParams.delete('topic')
+        url.searchParams.delete('corpusBatch')
+      }
+      window.history.replaceState(window.history.state, '', url)
+      useSettingsStore.getState().setCurrentTab(tab as typeof currentTab)
+    },
     []
   )
 
@@ -246,7 +279,7 @@ function App() {
           // Main content after initialization
           <main className="flex h-screen w-screen overflow-hidden">
             <Tabs
-              value={currentTab}
+              value={currentTab === 'conflicts' ? 'topics' : currentTab}
               className="!m-0 flex grow flex-col !p-0 overflow-hidden"
               onValueChange={handleTabChange}
             >
@@ -279,6 +312,30 @@ function App() {
                       <PromptManager />
                     </ErrorBoundary>
                   </TabsContent>
+                <TabsContent value="topics" className="absolute inset-0 overflow-auto">
+                  <div className="mx-auto max-w-[1440px] space-y-4 p-4 pb-20 md:p-6">
+                    <h1 className="text-xl font-semibold">{t('cpt.workspaceTitle')}</h1>
+                    <div role="group" aria-label={t('cpt.workspaceTitle')} className="flex flex-wrap gap-2">
+                      {(['topics', 'conflicts'] as const).map(section => (
+                        <Button key={section} size="sm" aria-pressed={currentTab === section}
+                          variant={currentTab === section ? 'default' : 'outline'}
+                          onClick={() => { if (section !== currentTab) handleTabChange(section) }}>
+                          {t(section === 'topics' ? 'cpt.topicSection' : 'cpt.reviewSection')}
+                        </Button>
+                      ))}
+                    </div>
+                    <ErrorBoundary>
+                      <Suspense fallback={null}>
+                        {currentTab === 'topics' && (
+                          corpusBatch === undefined || corpusBatch === (batch?.id ?? '')
+                            ? <KnowledgeTopicHistory key={viewKey} />
+                            : <p role="status">{t('batchWorkbench.chooseHint')}</p>
+                        )}
+                        {currentTab === 'conflicts' && <KnowledgeConflictReview key={viewKey} />}
+                      </Suspense>
+                    </ErrorBoundary>
+                  </div>
+                </TabsContent>
                 </BatchWorkbenchContent>
               </div>
             </Tabs>

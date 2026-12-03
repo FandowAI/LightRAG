@@ -101,6 +101,7 @@ from lightrag.constants import (
     KG_WRITE_STATE_PRE_GRAPH,
 )
 from lightrag.utils import get_env_value
+from lightrag.conflict_governance.lifecycle import ledger_path, withdraw_evidence
 from lightrag.parser.routing import _chunk_env_int
 
 from lightrag.kg import (
@@ -684,6 +685,17 @@ def _run_sync(
 # of a chunk-commit failure on the rows it can actually strand. See *LLM
 # extraction cache reachability* in ``docs/design/PurgeRecoveryContract.md``.
 _REFERENCE_CARRYING_CACHE_TYPES: frozenset[str] = frozenset({"extract"})
+
+
+def _knowledge_query_options(rag: LightRAG) -> dict[str, Any]:
+    store = getattr(rag, "_knowledge_rewrite_store", None)
+    if store is None:
+        return {}
+    return {
+        "knowledge_rewrite_resolver": partial(asyncio.to_thread, store.resolve_rewrite_chunks),
+        "knowledge_rewrite_entity_chunks": rag.entity_chunks,
+        "knowledge_rewrite_relation_chunks": rag.relation_chunks,
+    }
 
 
 @final
@@ -1374,6 +1386,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     shifted 43 of them. See ``tests/test_dataclass_positional_compatibility.py``.
     """
 
+    enable_knowledge_conflicts: bool = field(
+        default_factory=lambda: get_env_value("ENABLE_KNOWLEDGE_CONFLICTS", False, bool),
+        kw_only=True,
+    )
+    """Extract competing source claims in an independent workspace queue."""
+
     def _mark_addon_params_dirty(self) -> None:
         self._addon_params_dirty = True
 
@@ -2019,6 +2037,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         self._log_llm_role_config("initialized")
 
         self._storages_status = StoragesStatus.CREATED
+        # A running service owns Tasks; keep it outside dataclass/asdict config.
+        self.conflict_governance = None
+        self._knowledge_rewrite_store = None
 
     async def initialize_storages(self):
         """Storage initialization must be called one by one to prevent deadlock"""
@@ -2070,6 +2091,18 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 require=bool(self.pipeline_require_strict_storage_reads),
             )
 
+            path = ledger_path(self.working_dir, self.workspace)
+            # Pausing conflict detection must not put previously masked sources
+            # back into answers. Fresh, ungoverned workspaces need no ledger.
+            if self.enable_knowledge_conflicts or path.is_file():
+                from lightrag.conflict_governance.store import GovernanceStore
+
+                self._knowledge_rewrite_store = await asyncio.to_thread(GovernanceStore, path)
+            if self.enable_knowledge_conflicts:
+                from lightrag.conflict_governance.service import ConflictGovernance
+
+                self.conflict_governance = ConflictGovernance(self, self._knowledge_rewrite_store)
+                self.conflict_governance.start()
             self._storages_status = StoragesStatus.INITIALIZED
             logger.debug("All storage types initialized")
 
@@ -2212,6 +2245,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         reachability* in ``docs/design/PurgeRecoveryContract.md``, whose
         residue table records what this still cannot close.
         """
+        if getattr(self, "conflict_governance", None) is not None:
+            await self.conflict_governance.stop()
         self._shutdown_parser_executor()
         # A release-time queue drive still running at shutdown is
         # cancelled, not awaited: its auto-rescan flag stays armed in the
@@ -2929,6 +2964,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         # operation's anchor); candidates are UNIONED into the base
                         # rows only at commit. Create mode uses the merge's normal
                         # write-ahead anchor prewrite.
+                        if getattr(self, "conflict_governance", None) is not None:
+                            await self.conflict_governance.stage(doc_key, file_path, inserting_chunks)
                         if chunk_results:
                             merge_func = merge_manager.merge_unlocked if merge_manager else merge_nodes_and_edges
                             await merge_func(
@@ -3033,6 +3070,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             f"{doc_key}: {bookkeeping_error}"
                         )
                     raise
+                else:
+                    if getattr(self, "conflict_governance", None) is not None:
+                        await self.conflict_governance.record(
+                            doc_key, file_path, inserting_chunks
+                        )
 
         finally:
             # Everything here is gated on busy_acquired. If we rejected
@@ -3547,6 +3589,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         )
         row = warning_rows.get(doc_id, row)
 
+        await withdraw_evidence(
+            self, doc_id, staged_chunks=staged_chunk_ids if mode == "patch" else None
+        )
         if mode == "create":
             # The document did not exist before this operation: remove its
             # body and status row entirely. The purge above (whole-document
@@ -3810,9 +3855,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         truncation_tally: TokenLimitTruncationTally | None = None,
     ) -> list:
         try:
+            extraction_config = self._build_global_config()
+            if getattr(self, "conflict_governance", None) is not None:
+                extraction_config["joint_issue_extraction"] = get_env_value(
+                    "KNOWLEDGE_ISSUE_JOINT_EXTRACTION", True, bool
+                )
             chunk_results = await extract_entities(
                 chunk,
-                global_config=self._build_global_config(),
+                global_config=extraction_config,
                 pipeline_status=pipeline_status,
                 pipeline_status_lock=pipeline_status_lock,
                 llm_response_cache=self.llm_response_cache,
@@ -5065,6 +5115,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             query = validate_rag_query(query)
 
         global_config = self._build_global_config()
+        global_config.update(_knowledge_query_options(self))
 
         # Create a copy of param to avoid modifying the original
         data_param = QueryParam(
@@ -5112,6 +5163,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 self.entity_chunks,
                 self.relation_chunks,
                 data_param,
+                rewrite_config=global_config,
             )
         elif data_param.mode == "naive":
             logger.debug(f"[aquery_data] Using naive_query for mode: {data_param.mode}")
@@ -5186,6 +5238,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         results: list[dict[str, Any]] = []
         successful = 0
+        rewrite_config = _knowledge_query_options(self)
 
         for requested_entity in entities:
             root_entity = normalize_entity_name(requested_entity)
@@ -5222,6 +5275,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 self.text_chunks,
                 self.entity_chunks,
                 self.relation_chunks,
+                rewrite_config=rewrite_config,
+                query_param=param,
                 candidate_nodes=len(traversal.nodes),
                 candidate_relationships=len(traversal.relations),
             )
@@ -5276,6 +5331,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         logger.debug(f"[aquery_llm] Query param: {param}")
 
         global_config = self._build_global_config()
+        global_config.update(_knowledge_query_options(self))
 
         try:
             query_result = None
@@ -7183,6 +7239,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     # doc_status record is already gone so the retry finds no record and
                     # treats the document as already deleted rather than creating a zombie.
                     deletion_stage = "delete_doc_entries"
+                    await withdraw_evidence(self, doc_id)
                     await self.doc_status.delete([doc_id])
                     await self.full_docs.delete([doc_id])
                 except Exception as e:
@@ -7381,6 +7438,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             try:
                 deletion_stage = "delete_doc_entries"
                 in_final_delete_stage = True
+                await withdraw_evidence(self, doc_id)
                 await self.doc_status.delete([doc_id])
                 await self.full_docs.delete([doc_id])
             except Exception as e:

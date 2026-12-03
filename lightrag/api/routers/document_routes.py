@@ -6100,6 +6100,11 @@ def create_document_routes(
                     f"evicted under capacity pressure: {job_clear_error}"
                 )
 
+            # Retire derived evidence while the destructive reservation still
+            # excludes new documents and evidence backfill.
+            from lightrag.conflict_governance.lifecycle import withdraw_evidence
+
+            await withdraw_evidence(rag)
             # Use drop method to clear all data
             drop_tasks = []
             storages = [

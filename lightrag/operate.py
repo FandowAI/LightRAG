@@ -4254,6 +4254,11 @@ async def extract_entities(
                 "entity_continue_extraction_user_prompt"
             ].format(**{**context_base, "input_text": content})
 
+        joint_issues = use_json_extraction and global_config.get("joint_issue_extraction")
+        if joint_issues:
+            from lightrag.conflict_governance.joint_extraction import JOINT_INSTRUCTION
+
+            entity_extraction_user_prompt += JOINT_INSTRUCTION
         final_result, timestamp = await use_llm_func_with_cache(
             entity_extraction_user_prompt,
             use_llm_func,
@@ -4268,6 +4273,12 @@ async def extract_entities(
         )
 
         _report_truncation(final_result, "initial")
+        if joint_issues and not is_truncated_response(final_result):
+            from lightrag.conflict_governance.joint_extraction import joint_claims
+
+            joint = joint_claims(final_result)
+            if joint is not None:
+                chunk_dp["_cpt_joint_claims"] = joint
 
         history = pack_user_ass_to_openai_messages(
             entity_extraction_user_prompt, final_result
@@ -4702,7 +4713,7 @@ _ANSWER_CACHE_POLICY_VERSION = "query-answer-cache-v2"
 
 
 def _answer_cache_kv(
-    query_param: QueryParam, hashing_kv: BaseKVStorage | None
+    query_param: QueryParam, hashing_kv: BaseKVStorage | None, global_config: dict
 ) -> BaseKVStorage | None:
     """Return the storage backing the query-answer cache, or None to bypass it.
 
@@ -4722,6 +4733,10 @@ def _answer_cache_kv(
     Keyword extraction is unaffected and keeps using ``hashing_kv`` directly: it
     derives keywords from the query text alone and never receives the history.
     """
+    # Publication and withdrawal change visible evidence without changing the
+    # query or the index. Never replay or write an answer under the static key.
+    if global_config.get("knowledge_rewrite_resolver") is not None:
+        return None
     if query_param.conversation_history:
         logger.debug(
             " == LLM cache == Query answer cache bypassed: conversation_history "
@@ -5003,6 +5018,23 @@ def _reachable_graph_nodes(
     return reachable
 
 
+async def _project_graph_query_chunks(
+    chunks, config, param, entities, relations, node_records, edge_records
+):
+    # Exact graph mode only follows this traversal. An unrelated publication
+    # matching the root's name must not be introduced by a free-text lookup.
+    rows = {
+        "entities_context": entities,
+        "relations_context": relations,
+        "entity_id_to_original": {r["entity"]: node_records[r["entity"]] for r in entities},
+        "relation_id_to_original": {
+            (r["entity1"], r["entity2"]): edge_records[(r["entity1"], r["entity2"])]
+            for r in relations
+        },
+    }
+    return await _project_knowledge_rewrites(chunks, config, "", param, rows)
+
+
 async def _graph_raw_data_from_traversal(
     query: str,
     graph_depth: int,
@@ -5011,6 +5043,8 @@ async def _graph_raw_data_from_traversal(
     entity_chunks_storage: BaseKVStorage,
     relation_chunks_storage: BaseKVStorage,
     *,
+    rewrite_config: dict | None = None,
+    query_param: QueryParam | None = None,
     candidate_nodes: int | None = None,
     candidate_relationships: int | None = None,
     deduplicated_relationships: list[str] | None = None,
@@ -5030,6 +5064,11 @@ async def _graph_raw_data_from_traversal(
         entity_chunks_storage,
         relation_chunks_storage,
     )
+    if rewrite_config and rewrite_config.get("knowledge_rewrite_resolver") is not None:
+        chunks = await _project_graph_query_chunks(
+            chunks, rewrite_config, query_param, entities_context, relations_context,
+            entity_id_to_original, relation_id_to_original,
+        )
     deduplicated_chunks: list[str] = []
     if exclude_chunk_ids:
         retained_chunks: list[dict[str, Any]] = []
@@ -5084,6 +5123,8 @@ async def graph_query_data(
     entity_chunks_storage: BaseKVStorage,
     relation_chunks_storage: BaseKVStorage,
     query_param: QueryParam,
+    *,
+    rewrite_config: dict | None = None,
 ) -> QueryResult | None:
     """Return the complete bounded exact-entity subgraph without LLM truncation."""
 
@@ -5105,6 +5146,8 @@ async def graph_query_data(
         text_chunks_db,
         entity_chunks_storage,
         relation_chunks_storage,
+        rewrite_config=rewrite_config,
+        query_param=query_param,
     )
     return QueryResult(content="", raw_data=raw_data, llm_generated=False)
 
@@ -5217,6 +5260,12 @@ async def graph_query(
         relation_chunks_storage,
     )
 
+    if global_config.get("knowledge_rewrite_resolver") is not None:
+        chunks = await _project_graph_query_chunks(
+            chunks, global_config, query_param, entities_context, relations_context,
+            entity_id_to_original, relation_id_to_original,
+        )
+
     # Graph mode intentionally ignores the vector/rerank chunk controls. Token
     # budgeting remains active so /query and /query/stream cannot overfill the
     # answering model's context window.
@@ -5303,7 +5352,7 @@ async def graph_query(
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),
     )
-    answer_cache_kv = _answer_cache_kv(query_param, hashing_kv)
+    answer_cache_kv = _answer_cache_kv(query_param, hashing_kv, global_config)
     cached_result = await handle_cache(
         answer_cache_kv, args_hash, query, "graph", cache_type="query"
     )
@@ -5423,7 +5472,7 @@ async def kg_query(
         if len(query) < 50:
             logger.warning(f"Forced low_level_keywords to origin query: {query}")
             ll_keywords = [query]
-        else:
+        elif global_config.get("knowledge_rewrite_resolver") is None:
             return QueryResult(content=PROMPTS["fail_response"], llm_generated=False)
 
     ll_keywords_str = ", ".join(ll_keywords) if ll_keywords else ""
@@ -5444,6 +5493,7 @@ async def kg_query(
         # The token budget must be computed against the template this function
         # will actually render below, not the default one.
         system_prompt=system_prompt,
+        rewrite_config=global_config,
     )
 
     if context_result is None:
@@ -5502,7 +5552,7 @@ async def kg_query(
         )
 
     # Handle cache
-    answer_cache_kv = _answer_cache_kv(query_param, hashing_kv)
+    answer_cache_kv = _answer_cache_kv(query_param, hashing_kv, global_config)
     # The chunk-selection settings must be read from the STORAGE snapshot, not
     # from the `global_config` parameter, even though the two usually agree.
     # A storage captures `asdict(self)` once at construction, while `aquery`
@@ -6737,7 +6787,140 @@ async def _build_context_str(
     return result, final_data
 
 
-# Now let's update the old _build_query_context to use the new architecture
+async def _graph_evidence_sources(
+    originals: dict, tracking_store: BaseKVStorage | None, *, relations: bool = False
+) -> dict:
+    """Load complete source lists; graph source_id can be only a FIFO/KEEP window."""
+    if not originals:
+        return {}
+    keys = list(originals)
+    if tracking_store is not None:
+        storage_keys = (
+            [make_relation_chunk_key(*key) for key in keys] if relations else keys
+        )
+        tracked = await tracking_store.get_by_ids(storage_keys)
+    else:
+        tracked = [None] * len(keys)
+
+    result = {}
+    for key, row in zip(keys, tracked, strict=True):
+        graph_row = originals[key]
+        # A truncated legacy row without a durable tracking entry has unknown
+        # contributors. Its raw chunks are still evaluated individually.
+        if has_chunk_tracking_row(row):
+            ids = row["chunk_ids"]
+        elif graph_row.get("truncate"):
+            ids = []
+        else:
+            ids = (graph_row.get("source_id") or "").split(GRAPH_FIELD_SEP)
+        result[key] = [
+            sid for sid in ids if sid and sid not in RELATION_NO_EVIDENCE_SOURCE_IDS
+        ]
+        if (
+            not result[key]
+            and graph_row.get("file_path") == "manual_creation"
+            and not graph_row.get("truncate")
+            and graph_row.get("source_id") in (None, "", "manual_creation", "UNKNOWN")
+        ):
+            # Explicit manual graph objects have no document to supersede.
+            # A stale document row with an empty tracking list is different.
+            result[key] = ["manual_creation"]
+    return result
+
+
+async def _project_knowledge_rewrites(
+    chunks: list[dict],
+    config: dict,
+    query: str,
+    query_param: QueryParam,
+    kg: dict | None = None,
+) -> list[dict]:
+    """Resolve all hits in one snapshot before reranking, references and generation."""
+    resolver = config.get("knowledge_rewrite_resolver")
+    if resolver is None:
+        return chunks
+
+    entity_sources, relation_sources = {}, {}
+    if kg is not None:
+        entity_sources, relation_sources = await asyncio.gather(
+            _graph_evidence_sources(
+                kg["entity_id_to_original"],
+                config.get("knowledge_rewrite_entity_chunks"),
+            ),
+            _graph_evidence_sources(
+                kg["relation_id_to_original"],
+                config.get("knowledge_rewrite_relation_chunks"),
+                relations=True,
+            ),
+        )
+
+    chunk_ids = [chunk.get("chunk_id") for chunk in chunks]
+    graph_sources = [*entity_sources.values(), *relation_sources.values()]
+    candidates = dict.fromkeys(sid for sid in chunk_ids if sid)
+    for sources in graph_sources:
+        candidates.update(dict.fromkeys(sources))
+    # A publication can introduce vocabulary absent from the entire raw index.
+    # Fetch direct matches and source substitutions in the same read snapshot.
+    replacements = await resolver(
+        list(candidates),
+        question=query,
+        limit=query_param.chunk_top_k or query_param.top_k,
+    )
+
+    def safe_summary(sources):
+        return bool(sources) and all(sid not in replacements for sid in sources)
+
+    if kg is not None:
+        # A merged summary and its keywords can paraphrase either side. Removing
+        # the whole summary also prevents convert_to_user_format from serializing
+        # its original record. Independently retrieved clean chunks stay usable.
+        kg["entities_context"][:] = [
+            row
+            for row in kg["entities_context"]
+            if safe_summary(entity_sources.get(row["entity"]))
+        ]
+        kg["relations_context"][:] = [
+            row
+            for row in kg["relations_context"]
+            if safe_summary(relation_sources.get((row["entity1"], row["entity2"])))
+        ]
+
+    visible = []
+    seen = set()
+
+    def add_rewrites(sid):
+        for item in replacements[sid]:
+            rid = item["id"]
+            if rid not in seen:
+                visible.append(
+                    {
+                        "chunk_id": rid,
+                        "content": item["content"],
+                        "file_path": item["file_path"],
+                    }
+                )
+                seen.add(rid)
+
+    if None in replacements:
+        add_rewrites(None)
+    for chunk, sid in zip(chunks, chunk_ids):
+        if not sid:
+            continue
+        if sid in replacements:
+            add_rewrites(sid)
+        elif sid not in seen:
+            visible.append(chunk)
+            seen.add(sid)
+
+    # KG sampling can pick only the clean sibling of an affected source. Make
+    # the replacement available even when its raw chunk was never selected.
+    for sources in graph_sources:
+        for sid in sources:
+            if sid in replacements:
+                add_rewrites(sid)
+    return visible
+
+
 async def _build_query_context(
     query: str,
     ll_keywords: str,
@@ -6750,6 +6933,7 @@ async def _build_query_context(
     chunks_vdb: BaseVectorStorage = None,
     progress_callback: ProgressCallback | None = None,
     system_prompt: str | None = None,
+    rewrite_config: dict | None = None,
 ) -> QueryContextResult | None:
     """
     Main query context building function using the new 4-stage architecture:
@@ -6776,12 +6960,14 @@ async def _build_query_context(
         progress_callback=progress_callback,
     )
 
-    if not search_result["final_entities"] and not search_result["final_relations"]:
-        if query_param.mode != "mix":
-            return None
-        else:
-            if not search_result["chunk_tracking"]:
-                return None
+    rewrite_config = rewrite_config or {}
+    if (
+        not search_result["final_entities"]
+        and not search_result["final_relations"]
+        and not (query_param.mode == "mix" and search_result["chunk_tracking"])
+        and rewrite_config.get("knowledge_rewrite_resolver") is None
+    ):
+        return None
 
     # Stage 2: Apply token truncation for LLM efficiency
     truncation_result = await _apply_token_truncation(
@@ -6802,6 +6988,9 @@ async def _build_query_context(
         chunks_vdb=chunks_vdb,
         chunk_tracking=search_result["chunk_tracking"],
         query_embedding=search_result["query_embedding"],
+    )
+    merged_chunks = await _project_knowledge_rewrites(
+        merged_chunks, rewrite_config, query, query_param, truncation_result
     )
 
     if (
@@ -7562,17 +7751,18 @@ async def naive_query(
 
     if progress_callback:
         await progress_callback(QueryProgress.RETRIEVING_CHUNKS)
-    chunks = await _get_vector_context(query, chunks_vdb, query_param, None)
-
-    if chunks is None or len(chunks) == 0:
-        logger.info(
-            "[naive_query] No relevant document chunks found; returning no-result."
-        )
-        return None
+    chunks = await _get_vector_context(query, chunks_vdb, query_param, None) or []
 
     # Backfill heading path before token truncation so it counts toward the budget
     if global_config.get("enable_content_headings", False):
         await _attach_content_headings(chunks, text_chunks_db)
+    total_chunks_found = len(chunks)
+    chunks = await _project_knowledge_rewrites(chunks, global_config, query, query_param)
+    if not chunks:
+        logger.info(
+            "[naive_query] No relevant document chunks found; returning no-result."
+        )
+        return None
 
     # Calculate dynamic token limit for chunks
     max_total_tokens = getattr(
@@ -7655,7 +7845,7 @@ async def naive_query(
         "low_level": [],  # naive mode has no keyword extraction
     }
     raw_data["metadata"]["processing_info"] = {
-        "total_chunks_found": len(chunks),
+        "total_chunks_found": total_chunks_found,
         "final_chunks_count": len(processed_chunks_with_ref_ids),
     }
 
@@ -7693,7 +7883,7 @@ async def naive_query(
         )
 
     # Handle cache
-    answer_cache_kv = _answer_cache_kv(query_param, hashing_kv)
+    answer_cache_kv = _answer_cache_kv(query_param, hashing_kv, global_config)
     args_hash = compute_args_hash(
         _ANSWER_CACHE_POLICY_VERSION,
         query_param.mode,

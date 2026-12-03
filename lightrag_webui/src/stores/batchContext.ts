@@ -24,7 +24,7 @@ export const useBatchContext = create<BatchContext>((set) => ({
   }
 }))
 
-const business = /^\/(?:health(?:[/?]|$)|documents(?:[/?]|$)|graph(?:s)?(?:[/?]|$)|query(?:[/?]|$)|prompt-admin(?:[/?]|$)|integrations\/data-work-flow(?:[/?]|$)|entity-merge(?:[/?]|$)|entity-centers(?:[/?]|$)|batch-retrieval(?:[/?]|$))/
+const business = /^\/(?:health(?:[/?]|$)|documents(?:[/?]|$)|graph(?:s)?(?:[/?]|$)|query(?:[/?]|$)|prompt-admin(?:[/?]|$)|integrations\/data-work-flow(?:[/?]|$)|entity-merge(?:[/?]|$)|entity-centers(?:[/?]|$)|knowledge-conflicts(?:[/?]|$)|batch-retrieval(?:[/?]|$))/
 
 export function isBatchBusinessPath(path: string): boolean {
   return business.test(path)

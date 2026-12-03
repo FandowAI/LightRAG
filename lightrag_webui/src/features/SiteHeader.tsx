@@ -55,6 +55,9 @@ function TabsNavigation() {
         <NavigationTab value="prompts" currentTab={currentTab}>
           {t('header.prompts', 'Prompts')}
         </NavigationTab>
+        <NavigationTab value="topics" currentTab={currentTab === 'conflicts' ? 'topics' : currentTab}>
+          {t('cpt.workspaceTitle')}
+        </NavigationTab>
       </TabsList>
     </div>
   )

@@ -12,6 +12,8 @@ test('business requests route to the selected batch and authentication remains a
   expect(selectedBusinessPath('/entity-merge')).toBe('/data-batches/batch-a/api/entity-merge')
   expect(selectedBusinessPath('/entity-merge/preview')).toBe('/data-batches/batch-a/api/entity-merge/preview')
   expect(selectedBusinessPath('/auth-status')).toBe('/auth-status')
+  expect(selectedBusinessPath('/knowledge-conflicts/cpt/export')).toBe('/data-batches/batch-a/api/knowledge-conflicts/cpt/export')
+  expect(selectedBusinessPath('/knowledge-conflicts-extra')).toBe('/knowledge-conflicts-extra')
   expect(selectedBusinessPath('/data-batches')).toBe('/data-batches')
 })
 

@@ -5747,7 +5747,8 @@ class _PipelineMixin:
                     )
 
                 chunks = build_chunks_dict_from_chunking_result(
-                    chunking_result, doc_id=doc_id, file_path=file_path
+                    chunking_result, doc_id=doc_id, file_path=file_path,
+                    source_text=content if getattr(self, "conflict_governance", None) else None,
                 )
 
                 if not chunks:
@@ -5860,6 +5861,8 @@ class _PipelineMixin:
                     # nodes/edges to merge — but we still need to flush the
                     # chunks_vdb / text_chunks writes (already done above)
                     # and reach PROCESSED.
+                    if getattr(self, "conflict_governance", None) is not None:
+                        await self.conflict_governance.stage(doc_id, file_path, chunks)
                     merge_stats = None
                     if not doc_process_opts.skip_kg:
                         merge_manager = getattr(self, "entity_merge", None)
@@ -5954,6 +5957,9 @@ class _PipelineMixin:
                         # run are the proof from here on.
                         metadata_drop=(KG_PURGE_METADATA_KEY,),
                     )
+
+                    if getattr(self, "conflict_governance", None) is not None:
+                        await self.conflict_governance.record(doc_id, file_path, chunks)
 
                     async with ctx.pipeline_status_lock:
                         log_message = (

@@ -20,6 +20,7 @@ PREFIXES = (
     "entity-merge",
     "prompt-admin",
     "batch-retrieval",
+    "knowledge-conflicts",
 )
 
 

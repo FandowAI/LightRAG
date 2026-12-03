@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import time
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 from httpx import ASGITransport, AsyncClient
 import pytest
@@ -58,6 +58,8 @@ def mailbox(chain_setup, monkeypatch):  # noqa: F811
         "/documents/../login",
         "//documents",
         "/integrations/other-service/recipe-settings",
+        "/knowledge-conflicts-extra/topics",
+        "/knowledge-conflicts/../login",
     ],
 )
 def test_manager_and_auth_routes_are_not_forwarded(path):
@@ -76,10 +78,36 @@ def test_manager_and_auth_routes_are_not_forwarded(path):
         ("POST", "/integrations/data-work-flow/submit", "submit"),
         ("PUT", "/entity-merge", "edit"),
         ("POST", "/entity-merge/preview", "submit"),
+        ("GET", "/knowledge-conflicts/cpt/export", "read"),
+        ("POST", "/knowledge-conflicts/cases/1/decision", "edit"),
+        ("POST", "/query/governed-data", "submit"),
     ],
 )
 def test_entity_merge_routes_have_explicit_batch_permissions(method, path, action):
     assert business_action(method, path) == action
+
+
+@pytest.mark.asyncio
+async def test_cpt_batch_export_uses_only_scoped_child_credentials(mailbox):
+    _, _, batch, _, lease, store, spec = mailbox
+    app = FastAPI()
+
+    @app.get("/knowledge-conflicts/cpt/export")
+    async def export(request: Request):
+        assert "authorization" not in request.headers
+        assert request.headers.getlist("x-api-key") == [spec["capability"]]
+        return {"workspace": batch["workspace"]}
+
+    row = store.submit(
+        "user", batch["id"], lease, "GET", "/knowledge-conflicts/cpt/export", "",
+        [["Authorization", "Bearer manager"], ["X-API-Key", "manager"]],
+        b"", revision=batch["active"],
+    )
+    assert store.claim({**spec, "generation": spec["generation"] + 1}) is None
+    await HttpRunner(app, spec).execute(store.claim(spec))
+    assert store.get(batch["id"], row["id"])["status"] == 200
+    body = store.directory(batch["id"], row["id"]) / "response.bin"
+    assert json.loads(body.read_bytes()) == {"workspace": batch["workspace"]}
 
 
 @pytest.mark.asyncio

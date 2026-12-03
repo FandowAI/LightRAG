@@ -7,6 +7,7 @@ import { requestId, type BatchClient, type BatchRecord } from '@/api/batchContro
 import { useBatchContext } from '@/stores/batchContext'
 import { useAuthStore } from '@/stores/state'
 import { isBatchOnlyDeployment } from '@/lib/runtimeConfig'
+import { clearForeignCorpusLink, linkedCorpusBatch } from '@/lib/corpusLink'
 import { findRememberedBatch, lastBatchStorageKey } from './batchSelection'
 
 export default function BatchWorkbenchSelector({ client }: { client: BatchClient }) {
@@ -30,6 +31,7 @@ export default function BatchWorkbenchSelector({ client }: { client: BatchClient
     const controller = new AbortController()
     entry.current = controller
     if (!batch) {
+      clearForeignCorpusLink('')
       localStorage.removeItem(storageKey)
       useBatchContext.getState().select(null)
       setOpening(false)
@@ -40,6 +42,7 @@ export default function BatchWorkbenchSelector({ client }: { client: BatchClient
     try {
       await client.workbenchHealth(batch.id, controller.signal)
       if (!controller.signal.aborted) {
+        clearForeignCorpusLink(batch.id)
         localStorage.setItem(storageKey, batch.id)
         useBatchContext.getState().select(batch)
       }
@@ -63,11 +66,12 @@ export default function BatchWorkbenchSelector({ client }: { client: BatchClient
   useEffect(() => {
     if (selected || restoredStorageKey.current === storageKey || batches.length === 0) return
     restoredStorageKey.current = storageKey
-    const rememberedId = localStorage.getItem(storageKey)
+    const linkedBatch = linkedCorpusBatch(new URL(window.location.href))
+    const rememberedId = linkedBatch ?? localStorage.getItem(storageKey)
     if (!rememberedId) return
     const remembered = findRememberedBatch(batches, rememberedId)
     if (!remembered) {
-      localStorage.removeItem(storageKey)
+      if (linkedBatch === undefined) localStorage.removeItem(storageKey)
       return
     }
     // Opening a remembered batch is an external health-check side effect; the

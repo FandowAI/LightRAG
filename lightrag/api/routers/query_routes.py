@@ -8,6 +8,7 @@ import time
 from typing import Any, Dict, List, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from lightrag.base import QueryParam
+from lightrag.conflict_governance.lifecycle import EvidenceNotReady
 from lightrag.api.input_limits import count_conversation_input_chars
 from lightrag.api.utils_api import get_combined_auth_dependency, internal_server_error
 from lightrag.constants import (
@@ -25,6 +26,19 @@ from lightrag.constants import (
 from lightrag.query_validation import validate_query_not_empty, validate_rag_query
 from lightrag.utils import logger
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+class GovernedQueryRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=MAX_QUERY_CHARS)
+    limit: int = Field(default=10, ge=1, le=100)
+    view: Literal["claims", "history", "current"] = "claims"
+
+    @field_validator("question")
+    @classmethod
+    def require_question(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("A nonempty question is required")
+        return value.strip()
 
 
 class QueryRequest(BaseModel):
@@ -459,6 +473,25 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
     router = APIRouter(tags=["query"])
 
     combined_auth = get_combined_auth_dependency(api_key)
+
+    @router.post("/query/governed-data", dependencies=[Depends(combined_auth)])
+    async def governed_data(request: GovernedQueryRequest):
+        """Retrieve current governed claims and provenance for independent QA."""
+        service = getattr(rag, "conflict_governance", None)
+        if service is None:
+            raise HTTPException(status_code=503, detail="Knowledge conflict governance is disabled")
+        try:
+            if request.view in {"history", "current"}:
+                if service.backfill_state not in {"complete", "partial"}:
+                    raise EvidenceNotReady("Workspace evidence backfill is incomplete")
+                topics = await service.topic_history.retrieve_published(request.question, request.limit, request.view)
+                return {"topics": topics, "view": request.view, "backfill": service.backfill_state}
+            claims = await service.retrieve(request.question, request.limit)
+        except EvidenceNotReady as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise internal_server_error(exc) from exc
+        return {"claims": claims, "backfill": service.backfill_state}
 
     @router.post(
         "/query",

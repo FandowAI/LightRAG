@@ -146,6 +146,7 @@ def build_chunks_dict_from_chunking_result(
     *,
     doc_id: str,
     file_path: str,
+    source_text: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Assemble the per-doc chunks dict written into chunks_vdb / text_chunks.
 
@@ -192,6 +193,15 @@ def build_chunks_dict_from_chunking_result(
                     seen.add(key)
                     seed_cache_list.append(key)
         stored_chunk = {k: v for k, v in dp.items() if k != "_source_span"}
+        if source_text is not None:
+            span = dp.get("_source_span") or {}
+            if isinstance(span, dict):
+                start, end = span.get("start"), span.get("end")
+                if (type(start) is int and type(end) is int
+                    and 0 <= start < end <= len(source_text)
+                    and source_text[start:end] == chunk_content):
+                    stored_chunk["source_char_start"] = start
+                    stored_chunk["source_char_end"] = end
         chunks[chunk_key] = {
             **stored_chunk,
             "full_doc_id": doc_id,
