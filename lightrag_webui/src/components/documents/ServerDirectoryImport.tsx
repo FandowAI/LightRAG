@@ -15,6 +15,7 @@ import {
 import { ServerIcon } from 'lucide-react'
 import * as api from '@/api/serverImport'
 import { errorMessage } from '@/lib/utils'
+import { useBatchContext } from '@/stores/batchContext'
 
 type Row = api.ServerFile & {
   state: 'ready' | 'sending' | 'submitted' | 'exists' | 'failed'
@@ -135,6 +136,7 @@ export default function ServerDirectoryImport({
 
   async function submit(retry = false) {
     if (runningRef.current || locked) return
+    const workspace = useBatchContext.getState().signal
     const queue = rows.filter((row) => row.state === (retry ? 'failed' : 'ready'))
     if (!queue.length) return
     runningRef.current = true
@@ -149,7 +151,7 @@ export default function ServerDirectoryImport({
     let accepted = false
     try {
       for (const row of queue) {
-        if (stopped.current) break
+        if (stopped.current || workspace.aborted || controller.signal.aborted) break
         const update = (state: Row['state'], message?: string) => {
           if (!controller.signal.aborted)
             setRows((all) =>
@@ -161,17 +163,19 @@ export default function ServerDirectoryImport({
         update('sending')
         try {
           const result = await api.importServerFile(row, controller.signal)
+          if (workspace.aborted || controller.signal.aborted) break
           if (result.status !== 'success') throw new Error(result.message)
           update('submitted')
           if (!accepted) onAccepted?.()
           accepted = true
         } catch (failure) {
+          if (workspace.aborted || controller.signal.aborted) break
           const message = errorMessage(failure)
           if (/already contains|already exists|identical content/i.test(message)) update('exists')
           else update('failed', message)
         }
       }
-      if (accepted && !controller.signal.aborted) await onComplete?.()
+      if (accepted && !workspace.aborted && !controller.signal.aborted) await onComplete?.()
     } catch (failure) {
       if (!controller.signal.aborted) setError(errorMessage(failure))
     } finally {

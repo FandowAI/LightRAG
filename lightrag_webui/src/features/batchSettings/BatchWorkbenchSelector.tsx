@@ -8,7 +8,7 @@ import { requestId, type BatchClient, type BatchRecord } from '@/api/batchContro
 import { useBatchContext } from '@/stores/batchContext'
 import { useAuthStore } from '@/stores/state'
 import { isBatchOnlyDeployment } from '@/lib/runtimeConfig'
-import { clearForeignCorpusLink, linkedCorpusBatch } from '@/lib/corpusLink'
+import { bindCorpusLink, linkedCorpusBatch } from '@/lib/corpusLink'
 import { findRememberedBatch, lastBatchStorageKey } from './batchSelection'
 
 export default function BatchWorkbenchSelector({ client }: { client: BatchClient }) {
@@ -17,7 +17,7 @@ export default function BatchWorkbenchSelector({ client }: { client: BatchClient
   const username = useAuthStore((state) => state.username)
   const [batches, setBatches] = useState<BatchRecord[] | null>(null)
   const [error, setError] = useState('')
-  const [opening, setOpening] = useState(false)
+  const opening = useBatchContext(state => state.openingBatch !== null)
   const [creating, setCreating] = useState(false)
   const [dialog, setDialog] = useState(false)
   const [name, setName] = useState('')
@@ -32,25 +32,28 @@ export default function BatchWorkbenchSelector({ client }: { client: BatchClient
     const controller = new AbortController()
     entry.current = controller
     if (!batch) {
-      clearForeignCorpusLink('')
+      const url = new URL(window.location.href)
+      bindCorpusLink(url, '')
+      window.history.replaceState(window.history.state, '', url)
       localStorage.removeItem(storageKey)
       useBatchContext.getState().select(null)
-      setOpening(false)
       return
     }
-    setOpening(true)
+    useBatchContext.setState({ openingBatch: batch.id })
     setError('')
     try {
       await client.workbenchHealth(batch.id, controller.signal)
       if (!controller.signal.aborted) {
-        clearForeignCorpusLink(batch.id)
+        const url = new URL(window.location.href)
+        bindCorpusLink(url, batch.id)
+        window.history.replaceState(window.history.state, '', url)
         localStorage.setItem(storageKey, batch.id)
         useBatchContext.getState().select(batch)
       }
     } catch (failure) {
       if (!controller.signal.aborted) setError(String(failure))
     } finally {
-      if (!controller.signal.aborted) setOpening(false)
+      if (!controller.signal.aborted) useBatchContext.setState({ openingBatch: null })
     }
   }, [client, storageKey])
 
@@ -64,7 +67,11 @@ export default function BatchWorkbenchSelector({ client }: { client: BatchClient
         setError(failure.status === 404 ? '' : String(failure))
       }
     })
-    return () => { controller.abort(); entry.current?.abort() }
+    return () => {
+      controller.abort()
+      entry.current?.abort()
+      useBatchContext.setState({ openingBatch: null })
+    }
   }, [client])
 
   useEffect(() => {

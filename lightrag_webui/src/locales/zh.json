@@ -7,6 +7,10 @@
     "noDisagreements": "目前还没有议题被标为分歧。",
     "topicPage": "第 {{page}} / {{total}} 页",
     "workspaceTitle": "语料整理",
+    "importBatch": "导入文档所属批次：{{name}}",
+    "waitingForBatch": "此链接属于「{{name}}」。请等待该批次打开，或在上方选择其他批次查看其语料。",
+    "batchMismatch": "导出结果与当前批次不一致，请刷新页面后重试。",
+    "uploadsStopped": "已切换工作区，剩余文件已停止上传。",
     "topicSection": "讨论整理",
     "reviewSection": "核实矛盾记载",
     "correct": {

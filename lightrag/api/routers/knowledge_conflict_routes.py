@@ -8,6 +8,7 @@ service at startup.
 """
 
 import asyncio
+import os
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -59,6 +60,12 @@ def create_knowledge_conflict_routes(rag, api_key=None):
         tags=["knowledge-conflicts"],
         dependencies=[Depends(get_combined_auth_dependency(api_key))],
     )
+    # The manager sets this in the isolated worker's startup environment. All
+    # local document, issue and claim IDs in this snapshot share this scope.
+    corpus_scope = {
+        "data_batch_id": os.environ.get("LIGHTRAG_MANAGED_BATCH_ID") or None,
+        "workspace": getattr(rag, "workspace", ""),
+    }
 
     def get_store():
         service = getattr(rag, "conflict_governance", None)
@@ -133,8 +140,15 @@ def create_knowledge_conflict_routes(rag, api_key=None):
             raise internal_server_error(exc) from exc
         if read_snapshot is cpt_status:
             view = {"summary": view}
-        return {**view, "backfill": getattr(rag.conflict_governance, "backfill_state", None),
-                "discovery": getattr(rag.conflict_governance, "issue_backfill_state", None)}
+        else:
+            # Qualify the provenance without changing the digest of the corpus.
+            view["manifest"]["scope"] = corpus_scope
+        return {
+            **view,
+            "scope": corpus_scope,
+            "backfill": getattr(rag.conflict_governance, "backfill_state", None),
+            "discovery": getattr(rag.conflict_governance, "issue_backfill_state", None),
+        }
 
     @router.get("/cpt/status")
     async def corpus_status():

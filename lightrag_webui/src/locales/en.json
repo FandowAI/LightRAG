@@ -7,6 +7,10 @@
     "noDisagreements": "No topics have been classified as disagreements yet.",
     "topicPage": "Page {{page}} of {{total}}",
     "workspaceTitle": "Corpus preparation",
+    "importBatch": "Source of imported documents: {{name}}",
+    "waitingForBatch": "This link belongs to {{name}}. Open that batch or select another batch above to view its documents.",
+    "batchMismatch": "The export belongs to another batch. Refresh the page and retry.",
+    "uploadsStopped": "The workspace changed. Remaining files were not submitted.",
     "topicSection": "Discussion summaries",
     "reviewSection": "Verify conflicting accounts",
     "correct": {

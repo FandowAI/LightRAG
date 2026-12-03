@@ -3,10 +3,13 @@ import { cleanup, fireEvent, screen, waitFor } from '@testing-library/react'
 import { renderWithProviders } from '@/test/render'
 import FolderUpload from './FolderUpload'
 import * as api from '@/api/lightrag'
+import { useBatchContext } from '@/stores/batchContext'
+import { batchSettingsFixture } from '@/test/batchControl'
 
 afterEach(() => {
   cleanup()
   mock.restore()
+  useBatchContext.getState().select(null)
 })
 
 function file(path: string) {
@@ -60,4 +63,28 @@ test('stopping preserves unsubmitted files and lets the current upload finish', 
   await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Submitted 1'))
   expect(screen.getByRole('status').textContent).toContain('Pending 1')
   expect(calls).toBe(1)
+})
+
+test('switching the import batch while a file is in flight never submits remaining files there', async () => {
+  useBatchContext.getState().select(batchSettingsFixture('batch-a').batch)
+  const submitted: string[] = []
+  const accepted = mock(() => {})
+  const complete = mock(async () => {})
+  const busy = mock(() => {})
+  let finish!: (response: api.DocActionResponse) => void
+  spyOn(api, 'uploadDocument').mockImplementation(() => {
+    submitted.push(useBatchContext.getState().batch!.id)
+    return new Promise(resolve => { finish = resolve })
+  })
+  const { container } = renderWithProviders(<FolderUpload onBusyChange={busy} onAccepted={accepted} onComplete={complete} />)
+  fireEvent.change(container.querySelector('input')!, {
+    target: { files: [file('root/a.md'), file('root/b.md')] }
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Import folder' }))
+  useBatchContext.getState().select(batchSettingsFixture('batch-b').batch)
+  finish({ status: 'success', message: 'submitted' })
+  await waitFor(() => expect(busy).toHaveBeenCalledTimes(2))
+  expect(submitted).toEqual(['batch-a'])
+  expect(accepted).not.toHaveBeenCalled()
+  expect(complete).not.toHaveBeenCalled()
 })

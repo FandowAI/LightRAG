@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from 'bun:test'
 import { batchSettingsFixture } from '@/test/batchControl'
 import { useBatchContext } from '@/stores/batchContext'
-import { clearForeignCorpusLink, corpusDetailUrl, linkedCorpusBatch, linkedCorpusId } from './corpusLink'
+import { bindCorpusLink, corpusDetailUrl, linkedCorpusBatch, linkedCorpusId } from './corpusLink'
 
 afterEach(() => {
   useBatchContext.getState().select(null)
@@ -22,15 +22,16 @@ test('a copied case link binds the record to its source batch and entry', () => 
   expect(linkedCorpusId('case')).toBeNull()
   workspace.select(batchSettingsFixture('batch-b').batch)
   expect(linkedCorpusId('case')).toBeNull()
-  clearForeignCorpusLink('batch-b')
-  expect(window.location.search).toBe('?tab=topics')
+  bindCorpusLink(link, 'batch-b')
+  expect(link.search).toBe('?tab=topics&corpusBatch=batch-b')
 })
 
 test('opening discussion from batch management selects its batch before reading any topics', () => {
   window.history.replaceState(null, '', '/webui/?tab=topics&corpusBatch=batch-a#/')
   expect(linkedCorpusBatch(new URL(window.location.href))).toBe('batch-a')
-  clearForeignCorpusLink('batch-b')
-  expect(linkedCorpusBatch(new URL(window.location.href))).toBeUndefined()
+  const url = new URL(window.location.href)
+  bindCorpusLink(url, '')
+  expect(linkedCorpusBatch(url)).toBe('')
 })
 
 test('unscoped legacy topic IDs refer to the default workspace', () => {

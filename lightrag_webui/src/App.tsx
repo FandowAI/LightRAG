@@ -7,7 +7,7 @@ import ApiKeyAlert from '@/components/ApiKeyAlert'
 import StatusIndicator from '@/components/status/StatusIndicator'
 import { SiteInfo } from '@/lib/constants'
 import { entryHomeHref } from '@/lib/pathPrefix'
-import { linkedCorpusBatch } from '@/lib/corpusLink'
+import { bindCorpusLink } from '@/lib/corpusLink'
 import { useBackendState, useAuthStore } from '@/stores/state'
 import { useSettingsStore } from '@/stores/settings'
 import { getAuthStatus } from '@/api/lightrag'
@@ -29,6 +29,7 @@ import RetrievalView from '@/features/RetrievalView'
 import PromptManager from '@/features/PromptManager'
 import BatchWorkbenchSelector from '@/features/batchSettings/BatchWorkbenchSelector'
 import BatchWorkbenchContent from '@/features/batchSettings/BatchWorkbenchContent'
+import CorpusBatchContent from '@/features/CorpusBatchContent'
 import BatchQueryView from '@/features/batchSettings/BatchQueryView'
 import { useBatchContext } from '@/stores/batchContext'
 import { useGraphStore } from '@/stores/graph'
@@ -76,7 +77,6 @@ function App() {
   const batchClient = useMemo(() => createBatchClient(apiKey), [apiKey])
   const batchHistory = useMemo(() => batch ? createRetrievalHistoryStore(`lightrag::batch-history::${encodeURIComponent(username ?? 'guest')}::${batch.id}`) : undefined, [batch, username])
   const viewKey = `${identityEpoch}:${batchEpoch}`
-  const corpusBatch = linkedCorpusBatch(new URL(window.location.href))
   const priorApiKey = useRef(apiKey)
   useEffect(() => {
     if (priorApiKey.current !== apiKey) { priorApiKey.current = apiKey; useBatchContext.getState().select(null) }
@@ -223,8 +223,10 @@ function App() {
       if (tab !== 'topics') {
         url.searchParams.delete('case')
         url.searchParams.delete('topic')
-        url.searchParams.delete('corpusBatch')
       }
+      if (tab === 'topics' || tab === 'conflicts') {
+        bindCorpusLink(url, useBatchContext.getState().batch?.id ?? '')
+      } else url.searchParams.delete('corpusBatch')
       window.history.replaceState(window.history.state, '', url)
       useSettingsStore.getState().setCurrentTab(tab as typeof currentTab)
     },
@@ -312,30 +314,28 @@ function App() {
                       <PromptManager />
                     </ErrorBoundary>
                   </TabsContent>
-                <TabsContent value="topics" className="absolute inset-0 overflow-auto">
-                  <div className="mx-auto max-w-[1440px] space-y-4 p-4 pb-20 md:p-6">
-                    <h1 className="text-xl font-semibold">{t('cpt.workspaceTitle')}</h1>
-                    <div role="group" aria-label={t('cpt.workspaceTitle')} className="flex flex-wrap gap-2">
-                      {(['topics', 'conflicts'] as const).map(section => (
-                        <Button key={section} size="sm" aria-pressed={currentTab === section}
-                          variant={currentTab === section ? 'default' : 'outline'}
-                          onClick={() => { if (section !== currentTab) handleTabChange(section) }}>
-                          {t(section === 'topics' ? 'cpt.topicSection' : 'cpt.reviewSection')}
-                        </Button>
-                      ))}
+                  <TabsContent value="topics" className="absolute inset-0 overflow-auto">
+                    <div className="mx-auto max-w-[1440px] space-y-4 p-4 pb-20 md:p-6">
+                      <h1 className="text-xl font-semibold">{t('cpt.workspaceTitle')}</h1>
+                      <CorpusBatchContent>
+                        <div role="group" aria-label={t('cpt.workspaceTitle')} className="flex flex-wrap gap-2">
+                          {(['topics', 'conflicts'] as const).map(section => (
+                            <Button key={section} size="sm" aria-pressed={currentTab === section}
+                              variant={currentTab === section ? 'default' : 'outline'}
+                              onClick={() => { if (section !== currentTab) handleTabChange(section) }}>
+                              {t(section === 'topics' ? 'cpt.topicSection' : 'cpt.reviewSection')}
+                            </Button>
+                          ))}
+                        </div>
+                        <ErrorBoundary>
+                          <Suspense fallback={null}>
+                            {currentTab === 'topics' && <KnowledgeTopicHistory key={viewKey} />}
+                            {currentTab === 'conflicts' && <KnowledgeConflictReview key={viewKey} />}
+                          </Suspense>
+                        </ErrorBoundary>
+                      </CorpusBatchContent>
                     </div>
-                    <ErrorBoundary>
-                      <Suspense fallback={null}>
-                        {currentTab === 'topics' && (
-                          corpusBatch === undefined || corpusBatch === (batch?.id ?? '')
-                            ? <KnowledgeTopicHistory key={viewKey} />
-                            : <p role="status">{t('batchWorkbench.chooseHint')}</p>
-                        )}
-                        {currentTab === 'conflicts' && <KnowledgeConflictReview key={viewKey} />}
-                      </Suspense>
-                    </ErrorBoundary>
-                  </div>
-                </TabsContent>
+                  </TabsContent>
                 </BatchWorkbenchContent>
               </div>
             </Tabs>

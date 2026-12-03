@@ -21,6 +21,7 @@ import {
 } from '@/lib/fileTypes'
 import { errorMessage } from '@/lib/utils'
 import { getSupportedFileTypes, uploadDocument } from '@/api/lightrag'
+import { useBatchContext } from '@/stores/batchContext'
 
 import { UploadIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -102,6 +103,7 @@ export default function UploadDocumentsDialog({
 
   const handleDocumentsUpload = useCallback(
     async (filesToUpload: File[]) => {
+      const workspace = useBatchContext.getState().signal
       setIsUploading(true)
       let hasSuccessfulUpload = false
 
@@ -131,6 +133,7 @@ export default function UploadDocumentsDialog({
 
         // Upload files in sequence, not parallel
         for (const file of sortedFiles) {
+          if (workspace.aborted) return
           try {
             // Initialize upload progress
             setProgresses((pre) => ({
@@ -151,6 +154,7 @@ export default function UploadDocumentsDialog({
               }))
             })
 
+            if (workspace.aborted) return
             if (result.status !== 'success') {
               uploadErrors[file.name] = result.message
               setFileErrors((prev) => ({
@@ -166,6 +170,7 @@ export default function UploadDocumentsDialog({
               }
             }
           } catch (err) {
+            if (workspace.aborted) return
             console.error(`Upload failed for ${file.name}:`, err)
 
             // Handle HTTP errors, including 400 errors
@@ -244,6 +249,7 @@ export default function UploadDocumentsDialog({
           id: toastId
         })
       } finally {
+        if (workspace.aborted) toast.info(t('cpt.uploadsStopped'), { id: toastId })
         setIsUploading(false)
       }
     },

@@ -3,7 +3,7 @@ import { useBatchContext } from '@/stores/batchContext'
 // Topic and case numbers are local to a workspace. Only restore the ID when
 // the batch owning this link is selected. Legacy links refer to the default.
 export function linkedCorpusBatch(url: URL): string | undefined {
-  if (url.searchParams.get('tab') !== 'topics') return undefined
+  if (!['topics', 'conflicts'].includes(url.searchParams.get('tab') ?? '')) return undefined
   if (url.searchParams.has('corpusBatch')) return url.searchParams.get('corpusBatch') ?? ''
   return url.searchParams.has('topic') || url.searchParams.has('case') ? '' : undefined
 }
@@ -15,12 +15,14 @@ export function linkedCorpusId(kind: 'case' | 'topic') {
   return Number.isSafeInteger(id) && id > 0 ? id : null
 }
 
-export function clearForeignCorpusLink(batch: string) {
-  const url = new URL(window.location.href)
+export function bindCorpusLink(url: URL, batch: string) {
+  if (!['topics', 'conflicts'].includes(url.searchParams.get('tab') ?? '')) return
   const linked = linkedCorpusBatch(url)
-  if (linked === undefined || linked === batch) return
-  for (const key of ['topic', 'case', 'corpusBatch']) url.searchParams.delete(key)
-  window.history.replaceState(window.history.state, '', url)
+  if (linked !== undefined && linked !== batch) {
+    url.searchParams.delete('topic')
+    url.searchParams.delete('case')
+  }
+  url.searchParams.set('corpusBatch', batch)
 }
 
 export function corpusDetailUrl(kind: 'case' | 'topic', id: number) {

@@ -4,6 +4,7 @@ import type { GenericAbortSignal } from 'axios'
 
 type BatchContext = {
   batch: BatchRecord | null
+  openingBatch: string | null
   epoch: number
   signal: AbortSignal
   unsaved: boolean
@@ -14,13 +15,14 @@ let controller = new AbortController()
 
 export const useBatchContext = create<BatchContext>((set) => ({
   batch: null,
+  openingBatch: null,
   epoch: 0,
   signal: controller.signal,
   unsaved: false,
   select: (batch) => {
     controller.abort()
     controller = new AbortController()
-    set((current) => ({ batch, epoch: current.epoch + 1, signal: controller.signal, unsaved: false }))
+    set((current) => ({ batch, openingBatch: null, epoch: current.epoch + 1, signal: controller.signal, unsaved: false }))
   }
 }))
 

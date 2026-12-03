@@ -10,10 +10,74 @@ import BatchSettingsView from './BatchSettingsView'
 import BatchSettingsPage from './BatchSettingsPage'
 import BatchWorkflows from './BatchWorkflows'
 import BatchWorkbenchContent from './BatchWorkbenchContent'
+import CorpusBatchContent from '@/features/CorpusBatchContent'
 
 const originalRuntime = window.__LIGHTRAG_CONFIG__
 const lastBatchStorageKeyForGuest = lastBatchStorageKey('guest')
 afterEach(() => { cleanup(); localStorage.clear(); useBatchContext.getState().select(null); window.__LIGHTRAG_CONFIG__ = originalRuntime })
+
+test.each(['topics', 'conflicts'])('a batch link mounts %s data only after its own worker is ready', async section => {
+  const previousUrl = window.location.href
+  const { client, state } = batchClientFixture()
+  const mounts: (string | null)[] = []
+  let ready!: () => void
+  client.workbenchHealth.mockImplementationOnce(() => new Promise(resolve => {
+    ready = () => resolve({ configuration: { workspace: state['batch-b'].batch.workspace } })
+  }))
+  function Page() {
+    useEffect(() => { mounts.push(useBatchContext.getState().batch?.id ?? null) }, [])
+    return <div>Corpus records</div>
+  }
+  try {
+    window.history.replaceState(null, '', '/webui/?tab=' + section + '&corpusBatch=batch-b#/')
+    renderWithProviders(<><BatchWorkbenchSelector client={client} /><CorpusBatchContent><Page /></CorpusBatchContent></>)
+    await waitFor(() => expect(client.workbenchHealth.mock.calls.length).toBe(1))
+    expect(screen.getAllByText('Opening batch…').length).toBeGreaterThan(0)
+    expect(mounts).toEqual([])
+    ready()
+    await screen.findByText('Source of imported documents: Batch B')
+    expect(mounts).toEqual(['batch-b'])
+  } finally { window.history.replaceState(null, '', previousUrl) }
+})
+
+test('an unavailable batch link never reads the original workspace', async () => {
+  const previousUrl = window.location.href
+  const { client } = batchClientFixture()
+  try {
+    window.__LIGHTRAG_CONFIG__ = { batchOnly: false }
+    window.history.replaceState(null, '', '/webui/?tab=conflicts&corpusBatch=missing&case=123#/')
+    renderWithProviders(<><BatchWorkbenchSelector client={client} /><CorpusBatchContent><button>Decide case</button></CorpusBatchContent></>)
+    await screen.findByRole('option', { name: 'Batch B' })
+    expect(screen.getByText(/This link belongs to missing/)).toBeTruthy()
+    expect(screen.queryByText('Decide case')).toBeNull()
+    const original = new URL(screen.getByRole('link', { name: 'Original workspace' }).getAttribute('href')!)
+    expect(original.searchParams.get('corpusBatch')).toBe('')
+    expect(original.searchParams.has('case')).toBe(false)
+    expect(client.workbenchHealth.mock.calls).toHaveLength(0)
+  } finally { window.history.replaceState(null, '', previousUrl) }
+})
+
+test('a manual switch hides decisions for the previous batch throughout worker startup', async () => {
+  const previousUrl = window.location.href
+  const { client, state } = batchClientFixture()
+  useBatchContext.getState().select(state['batch-a'].batch)
+  let ready!: () => void
+  client.workbenchHealth.mockImplementationOnce(() => new Promise(resolve => {
+    ready = () => resolve({ configuration: { workspace: state['batch-b'].batch.workspace } })
+  }))
+  try {
+    window.history.replaceState(null, '', '/webui/?tab=conflicts&corpusBatch=batch-a&case=1#/')
+    renderWithProviders(<><BatchWorkbenchSelector client={client} /><CorpusBatchContent><button>Decide case</button></CorpusBatchContent></>)
+    await screen.findByText('Source of imported documents: Batch A')
+    await screen.findByRole('option', { name: 'Batch B' })
+    fireEvent.change(screen.getByLabelText('Current data batch'), { target: { value: 'batch-b' } })
+    expect(screen.queryByText('Decide case')).toBeNull()
+    ready()
+    await screen.findByText('Source of imported documents: Batch B')
+    expect(window.location.search).toBe('?tab=conflicts&corpusBatch=batch-b')
+    expect(screen.getByText('Decide case')).toBeTruthy()
+  } finally { window.history.replaceState(null, '', previousUrl) }
+})
 
 test('a manager-only deployment asks for a batch and never mounts default-workspace business requests', async () => {
   window.__LIGHTRAG_CONFIG__ = { batchOnly: true }

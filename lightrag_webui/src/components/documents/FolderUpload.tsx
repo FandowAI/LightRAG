@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { FolderOpenIcon } from 'lucide-react'
 import Button from '@/components/ui/Button'
 import { uploadDocument } from '@/api/lightrag'
+import { useBatchContext } from '@/stores/batchContext'
 
 type Row = {
   file: File
@@ -53,6 +54,7 @@ export default function FolderUpload({
 
   async function upload(retry = false) {
     if (running) return
+    const workspace = useBatchContext.getState().signal
     const queue = rows.filter((row) => row.state === (retry ? 'failed' : 'ready'))
     if (!queue.length) return
     setRunning(true)
@@ -62,7 +64,7 @@ export default function FolderUpload({
     let accepted = false
     try {
       for (const row of queue) {
-        if (stopped.current) break
+        if (stopped.current || workspace.aborted) break
         const update = (state: Row['state'], error?: string) =>
           setRows((all) =>
             all.map((item) => (item.path === row.path ? { ...item, state, error } : item))
@@ -70,10 +72,12 @@ export default function FolderUpload({
         update('sending')
         try {
           await uploadDocument(row.file, undefined, row.path)
+          if (workspace.aborted) break
           update('submitted')
           if (!accepted) onAccepted?.()
           accepted = true
         } catch (error) {
+          if (workspace.aborted) break
           const failure = error as Error & { status?: number }
           if (
             failure.status === 409 &&
@@ -83,7 +87,7 @@ export default function FolderUpload({
           else update('failed', failure.message || String(error))
         }
       }
-      if (accepted) await onComplete?.()
+      if (accepted && !workspace.aborted) await onComplete?.()
     } catch (error) {
       setBatchError(error instanceof Error ? error.message : String(error))
     } finally {

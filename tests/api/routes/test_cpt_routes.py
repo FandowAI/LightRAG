@@ -22,14 +22,70 @@ BASE = "/knowledge-conflicts/cpt"
 HEADERS = {"X-API-Key": "fixture-key"}
 
 
-def client_for(service):
+def client_for(service, workspace=""):
     app = FastAPI()
     app.include_router(
         create_knowledge_conflict_routes(
-            SimpleNamespace(conflict_governance=service), api_key="fixture-key"
+            SimpleNamespace(conflict_governance=service, workspace=workspace),
+            api_key="fixture-key",
         )
     )
     return TestClient(app)
+
+
+def test_snapshot_identifies_its_source_even_when_local_ids_and_content_match(
+    tmp_path, monkeypatch
+):
+    clients = []
+    for batch, workspace in [
+        (None, "original"),
+        ("batch-a", "ws_a"),
+        ("batch-b", "ws_b"),
+    ]:
+        if batch is None:
+            monkeypatch.delenv("LIGHTRAG_MANAGED_BATCH_ID", raising=False)
+        else:
+            monkeypatch.setenv("LIGHTRAG_MANAGED_BATCH_ID", batch)
+        store = GovernanceStore(tmp_path / f"{workspace}.sqlite3")
+        store.enqueue("same-doc", "minutes.md", {"same-chunk": "A retained paragraph."})
+        assert store.finish(store.take_job(), [])
+        clients.append(
+            (batch, workspace, client_for(SimpleNamespace(store=store), workspace))
+        )
+
+    headers = {
+        **HEADERS,
+        "X-Data-Batch-ID": "batch-forged",
+        "LIGHTRAG-WORKSPACE": "forged",
+    }
+    first = {}
+    for batch, workspace, client in clients:
+        with client:
+            scope = {"data_batch_id": batch, "workspace": workspace}
+            status = client.get(f"{BASE}/status", headers=headers)
+            assert status.status_code == 200
+            assert status.json()["scope"] == scope
+            for layout in ("paragraphs", "documents"):
+                response = client.get(
+                    f"{BASE}/export",
+                    headers=headers,
+                    params={"layout": layout, "data_batch_id": "batch-forged"},
+                )
+                assert response.status_code == 200, response.text
+                data = response.json()
+                assert data["scope"] == data["manifest"]["scope"] == scope
+                assert data["paragraphs"][0]["sources"][0]["doc_id"] == "same-doc"
+                content = {
+                    k: data[k]
+                    for k in (
+                        "paragraphs",
+                        "documents",
+                        "snapshot_id",
+                        "document_snapshot_id",
+                    )
+                    if k in data
+                }
+                assert content == first.setdefault(layout, content)
 
 
 @pytest.mark.parametrize("operation", ["status", "export"])

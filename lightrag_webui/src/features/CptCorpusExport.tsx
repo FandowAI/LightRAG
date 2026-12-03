@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { isAxiosError } from 'axios'
 import { axiosInstance } from '@/api/lightrag'
 import Button from '@/components/ui/Button'
+import { useBatchContext } from '@/stores/batchContext'
 
 type Counts = {
   processed_documents: number
@@ -19,6 +20,7 @@ type Counts = {
 }
 type CorpusStatus = {
   summary: Counts
+  scope?: { data_batch_id: string | null; workspace: string }
   backfill?: 'pending' | 'running' | 'complete' | 'retrying' | 'partial'
   discovery?: 'pending' | 'running' | 'complete' | 'retrying' | 'disabled'
 }
@@ -85,6 +87,7 @@ export default function CptCorpusExport({ refreshVersion = 0 }: { refreshVersion
 
   async function exportCorpus(layout: Layout) {
     if (exportingRequest.current) return
+    const scope = useBatchContext.getState()
     const request = new AbortController()
     exportingRequest.current = request
     setExporting(layout)
@@ -94,7 +97,11 @@ export default function CptCorpusExport({ refreshVersion = 0 }: { refreshVersion
       const { data } = await axiosInstance.get<Snapshot>(route + '/export', {
         params: layout === 'documents' ? { layout } : undefined, signal: request.signal
       })
-      if (request.signal.aborted) return
+      if (request.signal.aborted || scope.signal.aborted) return
+      if (data.scope && (data.scope.data_batch_id !== (scope.batch?.id ?? null) ||
+          (scope.batch && data.scope.workspace !== scope.batch.workspace))) {
+        throw new Error(t('cpt.batchMismatch'))
+      }
       const { paragraphs, documents, ...metadata } = data
       if (!Array.isArray(paragraphs) || !data.snapshot_id || !data.summary ||
           paragraphs.some(row => typeof row?.text !== 'string' || !row.text.trim())) {
@@ -121,7 +128,11 @@ export default function CptCorpusExport({ refreshVersion = 0 }: { refreshVersion
         })
       }
       const manifestFile = new Blob([JSON.stringify(manifest)], { type: 'application/json;charset=utf-8' })
-      const filename = layout === 'documents' ? 'cpt-documents-' + data.document_snapshot_id : 'cpt-' + data.snapshot_id
+      const filename = [
+        layout === 'documents' ? 'cpt-documents' : 'cpt',
+        scope.batch && encodeURIComponent(scope.batch.id),
+        layout === 'documents' ? data.document_snapshot_id : data.snapshot_id
+      ].filter(Boolean).join('-')
       download(new Blob(lines, { type: 'application/x-ndjson;charset=utf-8' }), filename + '.jsonl')
       setReceipt({
         layout, filename, summary: data.summary, backfill: data.backfill, discovery: data.discovery,
