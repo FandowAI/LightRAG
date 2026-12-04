@@ -113,6 +113,32 @@ def results(name="运营中心", scope=None):
 
 
 @pytest.mark.asyncio
+async def test_batched_committed_reads_keep_provisional_order_and_source_edges(manager):
+    graph = manager.rag.chunk_entity_relation_graph
+    graph.nodes.clear()
+    graph.get_nodes_batch = AsyncMock(return_value={})
+    manager.name_vdb.query_many = AsyncMock(return_value=[[], [], []])
+    first = node("物流部", source="a")
+    second = {**node("物流中心", source="b"), "aliases": ["物流部"]}
+    third = {
+        **node("外地仓运", source="c", scope={"brand": "乙品牌"}),
+        "aliases": ["物流部"],
+    }
+    data = [
+        ({"物流部": [first]}, {}),
+        ({"物流中心": [second]}, {("物流中心", "仓库"): [{"source_id": "b"}]}),
+        ({"外地仓运": [third]}, {}),
+    ]
+    rewritten, decisions = await manager.resolve(data)
+    assert [d["target"] for d in decisions] == ["物流部", "物流部", "外地仓运"]
+    assert rewritten[1][1][tuple(sorted(("物流部", "仓库")))] == [
+        {"source_id": "b", "src_id": "物流部", "tgt_id": "仓库"}
+    ]
+    graph.get_nodes_batch.assert_awaited_once()
+    manager.name_vdb.query_many.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_similarity_merges_without_llm_and_preserves_knowledge(manager):
     data = results()
     data[0][0]["运营中心"][0]["knowledge_records"] = [

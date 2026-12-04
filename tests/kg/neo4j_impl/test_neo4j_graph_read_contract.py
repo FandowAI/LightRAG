@@ -77,6 +77,24 @@ def _make_storage(records):
 
 
 @pytest.mark.asyncio
+async def test_duplicate_graph_ids_reuse_scalar_resolution_policy():
+    from unittest.mock import AsyncMock
+
+    storage, calls = _make_storage(
+        [
+            {"entity_id": "x", "n": {"entity_type": "legacy"}},
+            {"entity_id": "x", "n": {"entity_type": "brand"}},
+            {"entity_id": "y", "n": {"entity_type": "product"}},
+        ]
+    )
+    storage.get_node = AsyncMock(return_value={"entity_type": "brand"})
+    nodes = await storage.get_nodes_batch(["x", "y", "x", "absent"])
+    assert calls[0][1]["node_ids"] == ["x", "y", "absent"]
+    assert nodes == {"x": {"entity_type": "brand"}, "y": {"entity_type": "product"}}
+    storage.get_node.assert_awaited_once_with("x")
+
+
+@pytest.mark.asyncio
 async def test_get_node_edges_returns_none_for_missing_node():
     """Zero rows means the anchor MATCH never bound n: no such node."""
     storage, _ = _make_storage([])

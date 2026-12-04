@@ -74,6 +74,55 @@ def _make_storage(embed_func, *, namespace="entities", workspace="test"):
 
 
 @pytest.mark.asyncio
+async def test_query_many_matches_scalar_rankings_and_obeys_embedding_batch_limit():
+    from unittest.mock import AsyncMock
+
+    texts = ["4", "2", "4", "9", "1"]
+    embed = MockEmbeddingFunc()
+    storage = _make_storage(embed)
+    storage.embedding_func = AsyncMock(
+        side_effect=lambda batch, **kwargs: np.array([[int(item)] for item in batch])
+    )
+    storage._max_batch_size = 2
+
+    def search(**kwargs):
+        assert kwargs["filter"] == 'entity_type == "brand"'
+        assert kwargs["limit"] == 2
+        assert "radius" in kwargs["search_params"]["params"]
+        return [
+            [
+                {
+                    "entity": {"name": "candidate"},
+                    "id": int(vector[0]) + i,
+                    "distance": 1 - i / 10,
+                }
+                for i in range(2)
+            ]
+            for vector in kwargs["data"]
+        ]
+
+    storage._client.search.side_effect = search
+    options = {"top_k": 2, "filter_expr": 'entity_type == "brand"'}
+    assert await storage.query_many([], **options) == []
+    expected = [await storage.query(t, **options) for t in texts]
+    scalar_kwargs = storage.embedding_func.await_args.kwargs
+    storage.embedding_func.reset_mock()
+    storage._client.search.reset_mock()
+    assert await storage.query_many(texts, **options) == expected
+    calls = storage.embedding_func.await_args_list
+    assert [call.args[0] for call in calls] == [texts[:2], texts[2:4], texts[4:]]
+    assert all(call.kwargs == scalar_kwargs for call in calls)
+    assert storage._client.search.call_count == 3
+    storage._client.search.return_value = [[]]
+    storage._client.search.side_effect = None
+    with pytest.raises(ValueError, match="wrong number of query results"):
+        await storage.query_many(texts[:2], **options)
+    storage.embedding_func.side_effect = lambda batch, **kwargs: []
+    with pytest.raises(ValueError, match="wrong number of query vectors"):
+        await storage.query_many(texts[:2], **options)
+
+
+@pytest.mark.asyncio
 async def test_query_runs_search_off_the_event_loop_thread():
     main_thread_id = threading.get_ident()
     call_thread_id = {}

@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
-from contextlib import closing
 import hashlib
 import json
+from collections import defaultdict
+from contextlib import closing
 
 from lightrag.constants import GRAPH_FIELD_SEP
 from lightrag.enterprise_identity import (
@@ -33,13 +33,16 @@ class EnterpriseResolver:
 
     def aliases(self, name: str, kind: str) -> list[str]:
         with closing(self.manager._connect()) as db:
-            return [
-                r[0]
-                for r in db.execute(
-                    "SELECT entity_name FROM enterprise_aliases WHERE workspace=? AND alias=? AND entity_type=? LIMIT 32",
-                    (self.manager.workspace, normalize_name(name), kind),
-                )
-            ]
+            return self._alias_targets(db, normalize_name(name), kind)
+
+    def _alias_targets(self, db, alias, kind):
+        return [
+            r[0]
+            for r in db.execute(
+                "SELECT entity_name FROM enterprise_aliases WHERE workspace=? AND alias=? AND entity_type=? LIMIT 32",
+                (self.manager.workspace, alias, kind),
+            )
+        ]
 
     def delete_aliases(self, names) -> None:
         with closing(self.manager._connect()) as db, db:
@@ -55,10 +58,15 @@ class EnterpriseResolver:
                 (self.manager.workspace,),
             )
 
-    async def sync_aliases(self, names) -> None:
+    async def sync_aliases(
+        self, names, *, nodes: dict[str, dict] | None = None
+    ) -> None:
+        if nodes is None:
+            names = list(names)
+            nodes = await self.manager._get_nodes_batch(names)
         records = []
         for name in names:
-            node = await self.rag.chunk_entity_relation_graph.get_node(name)
+            node = nodes.get(name)
             if not node:
                 continue
             kind = self.manager._type(node.get("entity_type"))
@@ -98,6 +106,39 @@ class EnterpriseResolver:
         prefix = name.encode()[: 512 - len(suffix.encode())].decode(errors="ignore")
         return prefix + suffix
 
+    async def _prefetch_committed(self, groups, settings):
+        """Read candidates under the existing merge lock; decisions stay in input order.
+
+        Registered aliases can bypass similarity entirely. Leave their fallback
+        lookup lazy so an authoritative match never depends on a vector search.
+        """
+        if not settings.enabled:
+            return {}, {}, {}
+        requests = {}
+        alias_keys = {}
+        for (name, kind, _scope), rows in groups.items():
+            if not kind or self.registry.index.get(normalize_name(name)):
+                continue
+            requests[name, kind] = None
+            alias_keys[normalize_name(name), kind] = None
+            for row in rows:
+                for alias in row.get("aliases", []):
+                    if isinstance(alias, str):
+                        alias_keys[normalize_name(alias), kind] = None
+        if not requests:
+            return {}, {}, {}
+        with closing(self.manager._connect()) as db:
+            aliases = {key: self._alias_targets(db, *key) for key in alias_keys}
+        names = dict.fromkeys(name for name, _kind in requests)
+        for targets in aliases.values():
+            names.update(dict.fromkeys(targets))
+        nodes = await self.manager._get_nodes_batch(list(names))
+        cached = {name: nodes.get(name) for name in names}
+        hits = await self.manager.candidates_many(
+            list(requests), settings, graph_nodes=cached
+        )
+        return cached, aliases, hits
+
     async def resolve(self, results: list, settings) -> tuple[list, list[dict]]:
         graph = self.rag.chunk_entity_relation_graph
         groups = defaultdict(list)
@@ -111,7 +152,15 @@ class EnterpriseResolver:
                     )
                     groups[key].append(row)
         mapping, provisional, decisions = {}, {}, []
-        graph_cache = {}
+        committed, aliases, vector_hits = await self._prefetch_committed(
+            groups, settings
+        )
+        graph_cache = {
+            name: {**node, "identity_scope": self.registry.normalize_scope(node)}
+            if node
+            else None
+            for name, node in committed.items()
+        }
 
         async def get_node(name):
             if name in provisional:
@@ -179,7 +228,10 @@ class EnterpriseResolver:
                     ),
                 }
                 for label in labels:
-                    for candidate_name in self.aliases(label, kind):
+                    targets = aliases.get((normalize_name(label), kind))
+                    if targets is None:
+                        targets = self.aliases(label, kind)
+                    for candidate_name in targets:
                         candidate = await get_node(candidate_name)
                         if (
                             candidate
@@ -203,7 +255,10 @@ class EnterpriseResolver:
                             "node": candidate,
                             "score": 1.0,
                         }
-                for hit in await self.manager.candidates(name, kind, settings):
+                hits = vector_hits.get((name, kind))
+                if hits is None:
+                    hits = await self.manager.candidates(name, kind, settings)
+                for hit in hits:
                     candidate = await get_node(hit["name"])
                     if candidate:
                         candidates.setdefault(hit["name"], {**hit, "node": candidate})

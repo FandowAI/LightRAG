@@ -25,3 +25,9 @@ One residue remains: a stale name entry may occupy a top-K search slot before th
 Settings are read at the start of each resolution and take effect on future documents without restart. Changing thresholds does not retroactively split or combine graph nodes. The UI preview is read-only and uses the saved settings.
 
 Processed document metadata includes counts for `merged`, `exact_name`, `no_same_type_candidate`, `below_threshold`, `ambiguous_margin`, and `invalid_type`. These counters describe the extracted names in that document; they are not counts of graph nodes or relation rows.
+
+## Merge performance
+
+Name resolution batches Neo4j reads and groups Milvus searches by entity type. Each input name keeps its own top-K ranking. The enterprise resolver applies scope, glossary and provisional same-document decisions in source order. The name index and the enterprise alias index share one read of the graph nodes after the graph write.
+
+For ordinary document ingestion, `metadata.entity_merge.timings_seconds` records `lock_wait`, `lock_held`, `resolve`, `merge_nodes_and_edges` and `sync_candidates`. The last three timings are included in `lock_held`; adding all five would double-count them. Compare `lock_wait` to `lock_held` for documents in the same workspace, then inspect the three stages to locate the cost. A failed merge logs the document ID and available timings. Pre-existing document records can lack these fields.

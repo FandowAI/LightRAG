@@ -77,6 +77,8 @@ READ_RETRY = retry(
 # for, somewhere its author will not see it.
 @dataclass
 class Neo4JStorage(BaseGraphStorage):
+    supports_single_read_edge_merge: ClassVar[bool] = True
+
     # Lucene query-syntax reserved characters. The full-text query parser
     # interprets these (e.g. '-' as NOT) before the analyzer runs, so a raw
     # 'tb-' becomes a NOT clause and silently matches nothing. Replace them
@@ -632,10 +634,14 @@ class Neo4JStorage(BaseGraphStorage):
             MATCH (n:`{workspace_label}` {{entity_id: id}})
             RETURN n.entity_id AS entity_id, n
             """
-            result = await session.run(query, node_ids=node_ids)
+            result = await session.run(query, node_ids=list(dict.fromkeys(node_ids)))
             nodes = {}
+            duplicates = set()
             async for record in result:
                 entity_id = record["entity_id"]
+                if entity_id in nodes:
+                    duplicates.add(entity_id)
+                    continue
                 node = record["n"]
                 node_dict = dict(node)
                 # Remove the workspace label if present in a 'labels' property
@@ -647,7 +653,15 @@ class Neo4JStorage(BaseGraphStorage):
                     ]
                 nodes[entity_id] = node_dict
             await result.consume()  # Make sure to consume the result fully
-            return nodes
+        # Legacy graphs can contain duplicate IDs. UNWIND does not guarantee
+        # the scalar MATCH's row order; consult the scalar policy in that case.
+        for entity_id in duplicates:
+            node = await self.get_node(entity_id)
+            if node is None:
+                nodes.pop(entity_id)
+            else:
+                nodes[entity_id] = node
+        return nodes
 
     @READ_RETRY
     async def node_degree(self, node_id: str) -> int:

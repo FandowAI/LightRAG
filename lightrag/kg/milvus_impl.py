@@ -2811,6 +2811,34 @@ class MilvusVectorDBStorage(BaseVectorStorage):
                 [query], context="query", _priority=DEFAULT_QUERY_PRIORITY
             )  # higher priority for query
 
+        return (await self._search_vectors(embedding, top_k, filter_expr))[0]
+
+    async def query_many(
+        self, queries: list[str], top_k: int, *, filter_expr: str | None = None
+    ) -> list[list[dict[str, Any]]]:
+        """Search committed vectors for several texts with one shared filter.
+
+        Each input has its own top-K ranking. Preserve the query embedding
+        context, collection read gate and result order of scalar searches.
+        """
+        if not queries:
+            return []
+        await self._run_gated(self._ensure_collection_loaded)
+        batch_size = max(1, min(self._max_batch_size, 32))
+        hits = []
+        for start in range(0, len(queries), batch_size):
+            batch = queries[start : start + batch_size]
+            embeddings = await self.embedding_func(
+                batch, context="query", _priority=DEFAULT_QUERY_PRIORITY
+            )
+            if len(embeddings) != len(batch):
+                raise ValueError(
+                    "Embedding provider returned the wrong number of query vectors"
+                )
+            hits.extend(await self._search_vectors(embeddings, top_k, filter_expr))
+        return hits
+
+    async def _search_vectors(self, embedding, top_k, filter_expr):
         # Include all meta_fields (created_at is now always included)
         output_fields = list(self.meta_fields)
 
@@ -2837,14 +2865,19 @@ class MilvusVectorDBStorage(BaseVectorStorage):
             search_params=search_params,
             **search_kwargs,
         )
+        if len(results) != len(embedding):
+            raise ValueError("Milvus returned the wrong number of query results")
         return [
-            {
-                **dp["entity"],
-                "id": dp["id"],
-                "distance": dp["distance"],
-                "created_at": dp.get("created_at"),
-            }
-            for dp in results[0]
+            [
+                {
+                    **dp["entity"],
+                    "id": dp["id"],
+                    "distance": dp["distance"],
+                    "created_at": dp.get("created_at"),
+                }
+                for dp in row
+            ]
+            for row in results
         ]
 
     @staticmethod

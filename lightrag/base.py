@@ -696,6 +696,10 @@ class BaseGraphStorage(StorageNameSpace, ABC):
     # constructor signature and field order of every backend.
     requires_single_writer: ClassVar[bool] = False
 
+    # Enable when get_edge has the same existence predicate as has_edge and
+    # answers with properties or None in a single read, propagating I/O errors.
+    supports_single_read_edge_merge: ClassVar[bool] = False
+
     def discard_uncommitted_mutations(self, reason: str) -> bool:
         """Give up in-memory graph mutations no commit has published.
 

@@ -8,23 +8,27 @@ See ``docs/design/EntityNameMergeContract.md`` for the cross-store residue.
 
 from __future__ import annotations
 
-import sqlite3
 import json
 import math
+import sqlite3
 from collections import defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
+from lightrag.base import BaseGraphStorage
+from lightrag.enterprise_identity import enabled as enterprise_enabled
+from lightrag.enterprise_merge import EnterpriseResolver
 from lightrag.kg.shared_storage import get_storage_keyed_lock
 from lightrag.operate import (
     _normalize_and_validate_entity_type,
     collect_kg_merge_candidates,
 )
 from lightrag.utils import compute_mdhash_id, logger
-from lightrag.enterprise_identity import enabled as enterprise_enabled
-from lightrag.enterprise_merge import EnterpriseResolver
+
+_GRAPH_READ_BATCH_SIZE = 512
 
 
 @dataclass(frozen=True)
@@ -37,6 +41,15 @@ class EntityMergeSettings:
 
 class StaleEntityMergeRevision(ValueError):
     pass
+
+
+@contextmanager
+def _measure_stage(timings: dict[str, float], stage: str):
+    started = perf_counter()
+    try:
+        yield
+    finally:
+        timings[stage] = perf_counter() - started
 
 
 class EntityMergeManager:
@@ -156,41 +169,105 @@ class EntityMergeManager:
             return None
         return _normalize_and_validate_entity_type(value, "entity merge")
 
+    async def _get_nodes_batch(self, names: list[str]) -> dict[str, dict]:
+        if not names:
+            return {}
+        graph = self.rag.chunk_entity_relation_graph
+        get_batch = getattr(graph, "get_nodes_batch", None)
+        if get_batch is None:
+            return await BaseGraphStorage.get_nodes_batch(graph, names)
+        nodes = {}
+        for start in range(0, len(names), _GRAPH_READ_BATCH_SIZE):
+            nodes.update(await get_batch(names[start : start + _GRAPH_READ_BATCH_SIZE]))
+        return nodes
+
+    async def _has_nodes_batch(self, names: list[str]) -> set[str]:
+        if not names:
+            return set()
+        graph = self.rag.chunk_entity_relation_graph
+        has_batch = getattr(graph, "has_nodes_batch", None)
+        if has_batch is None:
+            return await BaseGraphStorage.has_nodes_batch(graph, names)
+        present = set()
+        for start in range(0, len(names), _GRAPH_READ_BATCH_SIZE):
+            present.update(
+                await has_batch(names[start : start + _GRAPH_READ_BATCH_SIZE])
+            )
+        return present
+
     async def candidates(
         self, name: str, entity_type: str, settings: EntityMergeSettings
     ) -> list[dict[str, Any]]:
-        normalized_type = self._type(entity_type)
-        if not normalized_type:
-            return []
-        # The type filter runs inside Milvus before Top K ranking. Filtering
-        # only the returned hits could hide a same-type match behind 20 hits
-        # of other types.
-        hits = await self.name_vdb.query(
-            name,
-            top_k=settings.top_k,
-            filter_expr=f"entity_type == {json.dumps(normalized_type, ensure_ascii=False)}",
-        )
-        candidates = []
-        for hit in hits:
-            candidate_name = hit.get("entity_name")
-            if not candidate_name or candidate_name == name:
-                continue
-            if self._type(hit.get("entity_type")) != normalized_type:
-                continue
-            node = await self.rag.chunk_entity_relation_graph.get_node(candidate_name)
-            if not node or self._type(node.get("entity_type")) != normalized_type:
+        request = (name, entity_type)
+        return (await self.candidates_many([request], settings))[request]
+
+    async def candidates_many(
+        self,
+        requests: list[tuple[str, str]],
+        settings: EntityMergeSettings,
+        *,
+        graph_nodes: dict[str, dict | None] | None = None,
+    ) -> dict[tuple[str, str], list[dict[str, Any]]]:
+        """Rank each name independently, sharing graph reads within one resolution."""
+        candidates: dict[tuple[str, str], list[dict[str, Any]]] = {
+            request: [] for request in requests
+        }
+        groups: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        for request in candidates:
+            kind = self._type(request[1])
+            if kind:
+                groups[kind].append(request)
+        if not groups:
+            return candidates
+
+        hits_to_verify = []
+        graph_names: dict[str, None] = {}
+        query_many = getattr(self.name_vdb, "query_many", None)
+        for kind, group in groups.items():
+            # Each Milvus search must apply the type filter before ranking its top K.
+            names = [name for name, _ in group]
+            filter_expr = f"entity_type == {json.dumps(kind, ensure_ascii=False)}"
+            if query_many is not None:
+                results = await query_many(
+                    names, top_k=settings.top_k, filter_expr=filter_expr
+                )
+            else:
+                results = [
+                    await self.name_vdb.query(
+                        name, top_k=settings.top_k, filter_expr=filter_expr
+                    )
+                    for name in names
+                ]
+            for request, hits in zip(group, results, strict=True):
+                for hit in hits:
+                    candidate_name = hit.get("entity_name")
+                    if not candidate_name or candidate_name == request[0]:
+                        continue
+                    if self._type(hit.get("entity_type")) == kind:
+                        graph_names[candidate_name] = None
+                        hits_to_verify.append((request, kind, candidate_name, hit))
+
+        if graph_nodes is None:
+            graph_nodes = {}
+        missing = [name for name in graph_names if name not in graph_nodes]
+        fetched = await self._get_nodes_batch(missing)
+        graph_nodes.update((name, fetched.get(name)) for name in missing)
+        node_types = {
+            name: self._type(node.get("entity_type"))
+            for name in graph_names
+            if (node := graph_nodes[name])
+        }
+        for request, kind, candidate_name, hit in hits_to_verify:
+            if node_types.get(candidate_name) != kind:
                 continue
             score = float(hit["distance"])
-            if not math.isfinite(score):
-                continue
-            candidates.append(
-                {
-                    "name": candidate_name,
-                    "type": normalized_type,
-                    "score": score,
-                }
-            )
-        return sorted(candidates, key=lambda item: item["score"], reverse=True)
+            if math.isfinite(score):
+                candidates[request].append(
+                    {"name": candidate_name, "type": kind, "score": score}
+                )
+        for ranked in candidates.values():
+            ranked.sort(key=lambda item: item["score"], reverse=True)
+        return candidates
 
     async def preview(self, name: str, entity_type: str) -> dict[str, Any]:
         settings = EntityMergeSettings(**self.snapshot()["settings"])
@@ -235,20 +312,34 @@ class EntityMergeManager:
                 types[name].update(
                     self._type(record.get("entity_type")) for record in records
                 )
+        valid_types = {
+            name: next(iter(record_types))
+            for name, record_types in types.items()
+            if len(record_types) == 1 and None not in record_types
+        }
+        exact_names = await self._has_nodes_batch(list(valid_types))
+        ranked = await self.candidates_many(
+            [
+                (name, kind)
+                for name, kind in valid_types.items()
+                if name not in exact_names
+            ],
+            settings,
+        )
         mapping: dict[str, str] = {}
         decisions = []
-        for name, record_types in types.items():
-            if len(record_types) != 1 or None in record_types:
+        for name in types:
+            if name not in valid_types:
                 decisions.append(
                     {"source": name, "target": None, "reason": "invalid_type"}
                 )
                 continue
-            if await self.rag.chunk_entity_relation_graph.has_node(name):
+            if name in exact_names:
                 decisions.append(
                     {"source": name, "target": name, "reason": "exact_name"}
                 )
                 continue
-            candidates = await self.candidates(name, next(iter(record_types)), settings)
+            candidates = ranked[(name, valid_types[name])]
             target = self._select(candidates, settings)
             if target:
                 reason = "merged"
@@ -299,9 +390,10 @@ class EntityMergeManager:
     async def sync_candidates(self, chunk_results: list) -> None:
         """Publish names after graph writes; absent nodes never enter the index."""
         names, _ = collect_kg_merge_candidates(chunk_results)
+        nodes = await self._get_nodes_batch(list(names))
         records = {}
         for name in names:
-            node = await self.rag.chunk_entity_relation_graph.get_node(name)
+            node = nodes.get(name)
             entity_type = self._type(node.get("entity_type")) if node else None
             if entity_type:
                 records[compute_mdhash_id(name, prefix="ent-name-")] = {
@@ -313,26 +405,53 @@ class EntityMergeManager:
             await self.name_vdb.upsert(records)
             await self.name_vdb.index_done_callback()
         if getattr(self, "enterprise", None):
-            await self.enterprise.sync_aliases(names)
+            await self.enterprise.sync_aliases(names, nodes=nodes)
 
     async def merge(
         self, chunk_results: list, *, already_resolved: bool = False, **kwargs: Any
     ) -> dict[str, Any]:
-        async with self.lock():
-            return await self.merge_unlocked(
-                chunk_results, already_resolved=already_resolved, **kwargs
+        timings: dict[str, float] = {}
+        waiting = perf_counter()
+        completed = False
+        try:
+            async with self.lock():
+                timings["lock_wait"] = perf_counter() - waiting
+                with _measure_stage(timings, "lock_held"):
+                    stats = await self.merge_unlocked(
+                        chunk_results,
+                        already_resolved=already_resolved,
+                        timings_seconds=timings,
+                        **kwargs,
+                    )
+            completed = True
+            return stats
+        finally:
+            if "lock_wait" not in timings:
+                timings["lock_wait"] = perf_counter() - waiting
+            logger.info(
+                "Entity merge timings doc_id=%s completed=%s timings_seconds=%s",
+                kwargs.get("doc_id"),
+                completed,
+                timings,
             )
 
     async def merge_unlocked(
-        self, chunk_results: list, *, already_resolved: bool = False, **kwargs: Any
+        self,
+        chunk_results: list,
+        *,
+        already_resolved: bool = False,
+        timings_seconds: dict[str, float] | None = None,
+        **kwargs: Any,
     ) -> dict[str, Any]:
         """Caller must hold ``lock()`` through its write-ahead journal."""
         from lightrag.operate import merge_nodes_and_edges
 
         resolved = chunk_results
+        timings = {} if timings_seconds is None else timings_seconds
         decisions: list[dict[str, Any]] = []
         if not already_resolved:
-            resolved, decisions = await self.resolve(chunk_results)
+            with _measure_stage(timings, "resolve"):
+                resolved, decisions = await self.resolve(chunk_results)
         status, status_lock = (
             kwargs.get("pipeline_status"),
             kwargs.get("pipeline_status_lock"),
@@ -345,8 +464,10 @@ class EntityMergeManager:
                     raise PipelineCancelledException(
                         "Cancelled before identity results reached the graph"
                     )
-        await merge_nodes_and_edges(chunk_results=resolved, **kwargs)
-        await self.sync_candidates(resolved)
+        with _measure_stage(timings, "merge_nodes_and_edges"):
+            await merge_nodes_and_edges(chunk_results=resolved, **kwargs)
+        with _measure_stage(timings, "sync_candidates"):
+            await self.sync_candidates(resolved)
         stats = {
             reason: sum(item["reason"] == reason for item in decisions)
             for reason in (
@@ -376,7 +497,7 @@ class EntityMergeManager:
                 identity_decisions=decisions,
                 registry=self.enterprise.registry.public_snapshot(),
             )
-        return stats
+        return {**stats, "timings_seconds": timings}
 
     async def delete_names(self, names: set[str] | list[str]) -> None:
         if names:
