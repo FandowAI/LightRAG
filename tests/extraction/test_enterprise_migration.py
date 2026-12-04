@@ -113,6 +113,48 @@ def results(name="运营中心", scope=None):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("with_edge", [False, True])
+@pytest.mark.parametrize("second", ["Other team", "运营部"])
+async def test_conflicting_vector_matches_preserve_distinct_names(
+    manager, second, with_edge, reverse
+):
+    first = "First team"
+    names = [first, second]
+    if reverse:
+        names.reverse()
+    nodes = {name: [node(name)] for name in names}
+    edges = {(first, second): [{"source_id": "original"}]} if with_edge else {}
+    rewritten, decisions = await manager.resolve([(nodes, edges)])
+    assert set(rewritten[0][0]) == set(names)
+    reason = "separate_relation" if with_edge else "separate_coextracted"
+    assert all(d["reason"] == reason for d in decisions if d["source"] != "运营部")
+    if with_edge:
+        assert rewritten[0][1][tuple(sorted(names))] == [
+            {"src_id": first, "tgt_id": second, "source_id": "original"}
+        ]
+
+
+@pytest.mark.asyncio
+async def test_unrelated_names_in_separate_chunks_can_share_a_target(manager):
+    chunks = [({name: [node(name)]}, {}) for name in ("First team", "Second team")]
+    rewritten, decisions = await manager.resolve(chunks)
+    assert all(set(nodes) == {"运营部"} for nodes, _ in rewritten)
+    assert all(d["reason"] == "merged" for d in decisions)
+
+
+@pytest.mark.asyncio
+async def test_relation_in_another_chunk_blocks_both_vector_matches(manager):
+    names = ("First team", "Second team")
+    chunks = [({name: [node(name)]}, {}) for name in names]
+    chunks.append(({}, {names: [{"source_id": "relationship"}]}))
+    rewritten, decisions = await manager.resolve(chunks)
+    assert [d["target"] for d in decisions] == list(names)
+    assert all(d["reason"] == "separate_relation" for d in decisions)
+    assert rewritten[-1][1][names][0]["source_id"] == "relationship"
+
+
+@pytest.mark.asyncio
 async def test_batched_committed_reads_keep_provisional_order_and_source_edges(manager):
     graph = manager.rag.chunk_entity_relation_graph
     graph.nodes.clear()
@@ -334,7 +376,11 @@ async def test_verified_roster_renames_without_model_and_retains_historic_title(
         "source_id": "new",
         "description": "张经理当年提出试行计划",
     }
-    output, decisions = await manager.resolve([({"张经理": [content]}, {})])
+    canonical = {**content, "entity_name": "张测试"}
+    output, decisions = await manager.resolve(
+        [({"张经理": [content], "张测试": [canonical]}, {})]
+    )
+    assert set(output[0][0]) == {"张测试"}
     assert output[0][0]["张测试"][0]["description"] == content["description"]
     assert decisions[0]["reason"] == "verified_registry"
     manager.rag.role_llm_funcs["extract"].assert_not_awaited()

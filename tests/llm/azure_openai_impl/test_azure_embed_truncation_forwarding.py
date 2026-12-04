@@ -45,8 +45,8 @@ class _FakeEmbeddingClient:
         self._captured.append(params)
         return SimpleNamespace(
             data=[
-                SimpleNamespace(embedding=[0.0] * EMBEDDING_DIM)
-                for _ in params["input"]
+                SimpleNamespace(index=index, embedding=[0.0] * EMBEDDING_DIM)
+                for index, _ in enumerate(params["input"])
             ]
         )
 

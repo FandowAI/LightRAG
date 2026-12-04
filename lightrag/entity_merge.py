@@ -361,6 +361,34 @@ class EntityMergeManager:
                 mapping[name] = target
         if not mapping:
             return chunk_results, decisions
+        # Evaluate the complete proposal before removing any mappings, so both
+        # ends of a disputed relation keep their names regardless of input order.
+        coextracted = set()
+        related = set()
+        for nodes, edges in chunk_results:
+            first_name = {}
+            for name in nodes:
+                key = (mapping.get(name, name), valid_types.get(name))
+                first = first_name.setdefault(key, name)
+                if first != name:
+                    coextracted.update((first, name))
+            for left, right in edges:
+                if left != right and mapping.get(left, left) == mapping.get(
+                    right, right
+                ):
+                    related.update((left, right))
+        for decision in decisions:
+            name = decision["source"]
+            if name in mapping and (name in related or name in coextracted):
+                del mapping[name]
+                decision.update(
+                    target=None,
+                    reason="separate_relation"
+                    if name in related
+                    else "separate_coextracted",
+                )
+        if not mapping:
+            return chunk_results, decisions
         rewritten = []
         for nodes, edges in chunk_results:
             new_nodes: dict[str, list] = defaultdict(list)
@@ -476,6 +504,8 @@ class EntityMergeManager:
                 "no_same_type_candidate",
                 "below_threshold",
                 "ambiguous_margin",
+                "separate_relation",
+                "separate_coextracted",
                 "invalid_type",
             )
         }

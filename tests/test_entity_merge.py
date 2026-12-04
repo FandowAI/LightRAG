@@ -93,7 +93,7 @@ async def test_resolution_drops_self_loops_and_coalesces_relation_pairs():
         (
             {"Alias": [{"entity_name": "Alias", "entity_type": "concept"}]},
             {
-                ("Alias", "Canonical"): [{"src_id": "Alias", "tgt_id": "Canonical"}],
+                ("Alias", "Alias"): [{"src_id": "Alias", "tgt_id": "Alias"}],
                 ("Alias", "Other"): [{"src_id": "Alias", "tgt_id": "Other"}],
                 ("Canonical", "Other"): [{"src_id": "Canonical", "tgt_id": "Other"}],
             },

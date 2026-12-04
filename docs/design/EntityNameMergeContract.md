@@ -16,6 +16,18 @@ For each extracted entity name, look only at the committed name collection from 
 
 Mapping happens before the document's `full_entities` / `full_relations` write-ahead anchors, or before the custom-chunk operation journal. Both node keys and relationship endpoints are rewritten. Parallel merge operations use a workspace lock across resolution, anchor creation, graph mutation, and name-index publication. The existing merge code deduplicates relation endpoint pairs.
 
+## Evidence that names refer to separate entities
+
+When two distinct names are extracted as entities of the same type in one
+chunk, the resolver withdraws vector matches that would map them to the same
+node and records `separate_coextracted`. A relationship between distinct
+endpoints also blocks a vector match that would erase that edge and takes
+precedence in reporting (`separate_relation`). Both rules apply when one
+name already identifies the committed node. The enterprise resolver retains
+explicit identity evidence such as verified registry aliases. Names that
+appear in separate chunks can still resolve to the same node in the absence
+of a conflicting relationship. The single-name preview lacks this context.
+
 ## Persistence and recovery
 
 The name collection is flushed after successful graph writes and before the document is marked `PROCESSED`. If this flush fails, ingestion fails loudly; the document remains eligible for retry. The name collection and Neo4j have no cross-store transaction. An interrupted write can leave an indexed name that a later purge removes from the graph; candidate selection always verifies that the graph node still exists and has the indexed type, so such an entry cannot authorize a wrong merge. The document purge and manual entity edit/delete paths remove or refresh name entries. Clearing documents drops the collection but leaves settings intact.
@@ -24,7 +36,7 @@ One residue remains: a stale name entry may occupy a top-K search slot before th
 
 Settings are read at the start of each resolution and take effect on future documents without restart. Changing thresholds does not retroactively split or combine graph nodes. The UI preview is read-only and uses the saved settings.
 
-Processed document metadata includes counts for `merged`, `exact_name`, `no_same_type_candidate`, `below_threshold`, `ambiguous_margin`, and `invalid_type`. These counters describe the extracted names in that document; they are not counts of graph nodes or relation rows.
+Processed document metadata includes counts for `merged`, `exact_name`, `no_same_type_candidate`, `below_threshold`, `ambiguous_margin`, `separate_relation`, `separate_coextracted`, and `invalid_type`. These counters describe the extracted names in that document; they are not counts of graph nodes or relation rows.
 
 ## Merge performance
 

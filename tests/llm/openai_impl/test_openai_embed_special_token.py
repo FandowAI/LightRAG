@@ -53,7 +53,10 @@ class _FakeEmbeddingClient:
     async def _create(self, **params):
         self._captured.append(params)
         return SimpleNamespace(
-            data=[SimpleNamespace(embedding=[0.0, 1.0]) for _ in params["input"]]
+            data=[
+                SimpleNamespace(index=index, embedding=[0.0, 1.0])
+                for index, _ in enumerate(params["input"])
+            ]
         )
 
 

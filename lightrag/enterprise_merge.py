@@ -140,9 +140,10 @@ class EnterpriseResolver:
         return cached, aliases, hits
 
     async def resolve(self, results: list, settings) -> tuple[list, list[dict]]:
-        graph = self.rag.chunk_entity_relation_graph
         groups = defaultdict(list)
+        chunk_keys = []
         for nodes, _ in results:
+            keys = defaultdict(set)
             for name, rows in nodes.items():
                 for row in rows:
                     key = (
@@ -151,7 +152,8 @@ class EnterpriseResolver:
                         json.dumps(identity_scope(row), sort_keys=True),
                     )
                     groups[key].append(row)
-        mapping, provisional, decisions = {}, {}, []
+                    keys[name].add(key)
+            chunk_keys.append(keys)
         committed, aliases, vector_hits = await self._prefetch_committed(
             groups, settings
         )
@@ -161,6 +163,63 @@ class EnterpriseResolver:
             else None
             for name, node in committed.items()
         }
+        blocked = {}
+        while True:
+            mapping, decisions, semantic = await self._resolve_groups(
+                groups, settings, aliases, vector_hits, graph_cache, blocked
+            )
+            conflicts = self._vector_conflicts(results, chunk_keys, mapping, semantic)
+            if not conflicts:
+                break
+            # A changed target can alter later provisional alias decisions.
+            # Replay from the same committed snapshot; each pass blocks new keys.
+            blocked.update(conflicts)
+        return self._rewrite(results, mapping), decisions
+
+    @staticmethod
+    def _vector_conflicts(results, chunk_keys, mapping, semantic):
+        conflicts = {}
+        if not semantic:
+            return conflicts
+        by_name = defaultdict(set)
+        for key in mapping:
+            by_name[key[0]].add(key)
+        for (_, edges), keys in zip(results, chunk_keys, strict=True):
+            buckets = defaultdict(list)
+            for group in keys.values():
+                for key in group:
+                    buckets[mapping[key][0], key[1]].append(key)
+            for group in buckets.values():
+                if len({key[0] for key in group}) > 1:
+                    for key in group:
+                        if key in semantic:
+                            conflicts.setdefault(key, "separate_coextracted")
+            for left, right in edges:
+                if left == right:
+                    continue
+                # Endpoints sometimes appear only in a different chunk. Also
+                # account for the literal fallback used when rewriting edges.
+                left_keys = keys.get(left, by_name.get(left, ()))
+                right_keys = keys.get(right, by_name.get(right, ()))
+                left_targets = {mapping[key][0] for key in left_keys}
+                right_targets = {mapping[key][0] for key in right_keys}
+                if left not in keys:
+                    left_targets.add(left)
+                if right not in keys:
+                    right_targets.add(right)
+                shared = left_targets & right_targets
+                if shared:
+                    for key in (*left_keys, *right_keys):
+                        if key in semantic and mapping[key][0] in shared:
+                            conflicts[key] = "separate_relation"
+        return conflicts
+
+    async def _resolve_groups(
+        self, groups, settings, aliases, vector_hits, graph_cache, blocked
+    ):
+        graph = self.rag.chunk_entity_relation_graph
+        mapping, provisional, decisions = {}, {}, []
+        semantic = set()
 
         async def get_node(name):
             if name in provisional:
@@ -258,6 +317,8 @@ class EnterpriseResolver:
                 hits = vector_hits.get((name, kind))
                 if hits is None:
                     hits = await self.manager.candidates(name, kind, settings)
+                    vector_hits[name, kind] = hits
+                explicit = set(candidates)
                 for hit in hits:
                     candidate = await get_node(hit["name"])
                     if candidate:
@@ -270,6 +331,11 @@ class EnterpriseResolver:
                     target = self.manager._select(ranked, settings)
                     if target:
                         reason = "merged"
+                        if target not in explicit:
+                            if key in blocked:
+                                target, reason = None, blocked[key]
+                            else:
+                                semantic.add(key)
                     elif ranked[0]["score"] < settings.similarity_threshold:
                         reason = "below_threshold"
                     else:
@@ -311,6 +377,9 @@ class EnterpriseResolver:
                 }
             )
 
+        return mapping, decisions, semantic
+
+    def _rewrite(self, results, mapping):
         rewritten = []
         for nodes, edges in results:
             output, relations, endpoints = (
@@ -357,4 +426,4 @@ class EnterpriseResolver:
                         {**r, "src_id": src, "tgt_id": tgt} for r in rows
                     )
             rewritten.append((dict(output), dict(relations)))
-        return rewritten, decisions
+        return rewritten

@@ -1203,15 +1203,28 @@ async def openai_embed(
             response = await openai_async_client.post(
                 endpoint, cast_to=CreateEmbeddingResponse, body=api_params
             )
-            if response.model != api_model or sorted(
-                item.index for item in response.data
-            ) != list(range(len(texts))):
-                raise ValueError(
-                    "Embedding response model or input indices do not match"
-                )
-            response.data.sort(key=lambda item: item.index)
+            if response.model != api_model:
+                raise ValueError("Embedding response model does not match the request")
         else:
             response = await openai_async_client.embeddings.create(**api_params)
+
+        # Each API row identifies its input by index, even if rows arrive out of order.
+        if len(response.data) != len(texts):
+            raise ValueError("Embedding response count does not match the input count")
+        vectors = [None] * len(texts)
+        for item in response.data:
+            index = getattr(item, "index", None)
+            if (
+                type(index) is not int
+                or not 0 <= index < len(texts)
+                or vectors[index] is not None
+            ):
+                raise ValueError("Embedding response has invalid input indices")
+            vectors[index] = (
+                np.array(item.embedding, dtype=np.float32)
+                if isinstance(item.embedding, list)
+                else np.frombuffer(base64.b64decode(item.embedding), dtype=np.float32)
+            )
 
         if token_tracker and hasattr(response, "usage"):
             token_counts = {
@@ -1220,14 +1233,7 @@ async def openai_embed(
             }
             token_tracker.add_usage(token_counts)
 
-        return np.array(
-            [
-                np.array(dp.embedding, dtype=np.float32)
-                if isinstance(dp.embedding, list)
-                else np.frombuffer(base64.b64decode(dp.embedding), dtype=np.float32)
-                for dp in response.data
-            ]
-        )
+        return np.array(vectors)
 
 
 # Azure OpenAI wrapper functions for backward compatibility

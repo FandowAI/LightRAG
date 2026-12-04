@@ -71,7 +71,7 @@ async def test_batch_resolution_preserves_decisions_edges_and_provenance():
     edges = {
         ("Alias", "Person alias"): [{"source_id": "chunk-1", "weight": 2}],
         ("Person alias", "Canonical"): [{"source_id": "chunk-2", "weight": 3}],
-        ("Canonical", "Alias"): [{"source_id": "chunk-3"}],
+        ("Canonical", "Canonical"): [{"source_id": "chunk-3"}],
     }
     chunks = [
         (nodes, edges),
@@ -148,6 +148,53 @@ async def test_batch_resolution_preserves_decisions_edges_and_provenance():
         ]
     }
     assert chunks == original
+
+
+@pytest.mark.asyncio
+async def test_related_names_keep_distinct_endpoints_across_chunks():
+    manager, _ = manager_for(
+        {"X": {"entity_type": "concept"}},
+        {name: [hit("X", 1)] for name in ("A", "B", "C", "D", "E")},
+    )
+
+    def nodes(names):
+        return {
+            name: [{"entity_type": "concept", "description": name}] for name in names
+        }
+
+    edges = {("A", "B"): [{"source_id": "one"}], ("C", "X"): [{"source_id": "two"}]}
+    resolved, decisions = await manager.resolve(
+        [(nodes("ABC"), {}), ({}, edges), (nodes("D"), {}), (nodes("E"), {})]
+    )
+
+    assert {d["source"]: d["reason"] for d in decisions} == {
+        "A": "separate_relation",
+        "B": "separate_relation",
+        "C": "separate_relation",
+        "D": "merged",
+        "E": "merged",
+    }
+    assert set(resolved[0][0]) == {"A", "B", "C"}
+    assert [chunk[0]["X"][0]["description"] for chunk in resolved[2:]] == ["D", "E"]
+    for (left, right), records in edges.items():
+        assert resolved[1][1][left, right] == [
+            {**records[0], "src_id": left, "tgt_id": right}
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("names", [("A", "B"), ("B", "A"), ("A", "X"), ("X", "A")])
+async def test_coextracted_names_without_an_edge_stay_distinct(names):
+    manager, _ = manager_for(
+        {"X": {"entity_type": "concept"}}, {name: [hit("X", 1)] for name in names}
+    )
+    nodes = {name: [{"entity_type": "concept"}] for name in names}
+    resolved, decisions = await manager.resolve([(nodes, {})])
+    assert set(resolved[0][0]) == set(names)
+    assert all(
+        d["reason"] == ("exact_name" if d["source"] == "X" else "separate_coextracted")
+        for d in decisions
+    )
 
 
 @pytest.mark.asyncio
