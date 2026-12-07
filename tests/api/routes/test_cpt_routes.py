@@ -65,7 +65,7 @@ def test_snapshot_identifies_its_source_even_when_local_ids_and_content_match(
             status = client.get(f"{BASE}/status", headers=headers)
             assert status.status_code == 200
             assert status.json()["scope"] == scope
-            for layout in ("paragraphs", "documents"):
+            for layout in ("paragraphs", "documents", "documents_all_sources"):
                 response = client.get(
                     f"{BASE}/export",
                     headers=headers,

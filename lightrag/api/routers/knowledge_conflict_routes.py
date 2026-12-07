@@ -184,7 +184,11 @@ def create_knowledge_conflict_routes(rag, api_key=None):
         return result
 
     @router.get("/cpt/export")
-    async def corpus_export(layout: Literal["paragraphs", "documents"] = "paragraphs"):
+    async def corpus_export(
+        layout: Literal[
+            "paragraphs", "documents", "documents_all_sources"
+        ] = "paragraphs",
+    ):
         """Return one consistent corpus snapshot with its source manifest."""
         return await corpus_view(export_cpt, layout=layout)
 

@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { isAxiosError } from 'axios'
 import { axiosInstance } from '@/api/lightrag'
 import Button from '@/components/ui/Button'
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/Tooltip'
 import { useBatchContext } from '@/stores/batchContext'
 
 type Counts = {
@@ -32,7 +33,10 @@ type Snapshot = CorpusStatus & {
   document_manifest?: unknown
   document_snapshot_id?: string
 }
-type Layout = 'paragraphs' | 'documents'
+type Layout = 'paragraphs' | 'documents' | 'documents_all_sources'
+const filenamePrefix: Record<Layout, string> = {
+  paragraphs: 'cpt', documents: 'cpt-documents', documents_all_sources: 'cpt-documents-all-sources'
+}
 type Receipt = Pick<Snapshot, 'summary' | 'backfill' | 'discovery'> & {
   layout: Layout; filename: string; manifestFile: Blob; count: number
 }
@@ -93,9 +97,10 @@ export default function CptCorpusExport({ refreshVersion = 0 }: { refreshVersion
     setExporting(layout)
     setReceipt(null)
     setExportError('')
+    const documentLayout = layout !== 'paragraphs'
     try {
       const { data } = await axiosInstance.get<Snapshot>(route + '/export', {
-        params: layout === 'documents' ? { layout } : undefined, signal: request.signal
+        params: documentLayout ? { layout } : undefined, signal: request.signal
       })
       if (request.signal.aborted || scope.signal.aborted) return
       if (data.scope && (data.scope.data_batch_id !== (scope.batch?.id ?? null) ||
@@ -107,12 +112,12 @@ export default function CptCorpusExport({ refreshVersion = 0 }: { refreshVersion
           paragraphs.some(row => typeof row?.text !== 'string' || !row.text.trim())) {
         throw new Error(t('cpt.invalid'))
       }
-      if (layout === 'documents' && (!data.document_snapshot_id || !Array.isArray(data.document_manifest) || !Array.isArray(documents) ||
+      if (documentLayout && (!data.document_snapshot_id || !Array.isArray(data.document_manifest) || !Array.isArray(documents) ||
           documents.some(doc => !doc?.id || typeof doc.title !== 'string' || !Array.isArray(doc.paragraph_ids) ||
             typeof doc.text !== 'string' || !doc.text.trim()) || Boolean(documents.length) !== Boolean(paragraphs.length))) {
         throw new Error(t('cpt.invalid'))
       }
-      const records = layout === 'documents' ? documents ?? [] : paragraphs
+      const records = documentLayout ? documents ?? [] : paragraphs
       if (!records.length) {
         setExportError(t('cpt.empty'))
         return
@@ -129,9 +134,9 @@ export default function CptCorpusExport({ refreshVersion = 0 }: { refreshVersion
       }
       const manifestFile = new Blob([JSON.stringify(manifest)], { type: 'application/json;charset=utf-8' })
       const filename = [
-        layout === 'documents' ? 'cpt-documents' : 'cpt',
+        filenamePrefix[layout],
         scope.batch && encodeURIComponent(scope.batch.id),
-        layout === 'documents' ? data.document_snapshot_id : data.snapshot_id
+        documentLayout ? data.document_snapshot_id : data.snapshot_id
       ].filter(Boolean).join('-')
       download(new Blob(lines, { type: 'application/x-ndjson;charset=utf-8' }), filename + '.jsonl')
       setReceipt({
@@ -151,12 +156,32 @@ export default function CptCorpusExport({ refreshVersion = 0 }: { refreshVersion
       <h2 className="font-semibold">{t('cpt.title')}</h2>
       <div className="flex flex-wrap gap-2">
         <Button variant="ghost" size="sm" onClick={() => setRefresh(n => n + 1)}>{t('cpt.refresh')}</Button>
-        <Button size="sm" variant="outline" disabled={!!exporting} onClick={() => void exportCorpus('paragraphs')}>
-          {t(exporting === 'paragraphs' ? 'cpt.exporting' : 'cpt.export')}
-        </Button>
-        <Button size="sm" disabled={!!exporting} onClick={() => void exportCorpus('documents')}>
-          {t(exporting === 'documents' ? 'cpt.exporting' : 'cpt.exportDocuments')}
-        </Button>
+        <TooltipProvider delayDuration={300}>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button size="sm" variant="outline" disabled={!!exporting} onClick={() => void exportCorpus('paragraphs')}>
+                {t(exporting === 'paragraphs' ? 'cpt.exporting' : 'cpt.export')}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="top" sideOffset={8} className="max-w-[min(24rem,calc(100vw-2rem))]">{t('cpt.exportParagraphsTip')}</TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button size="sm" disabled={!!exporting} onClick={() => void exportCorpus('documents')}>
+                {t(exporting === 'documents' ? 'cpt.exporting' : 'cpt.exportDocuments')}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="top" sideOffset={8} className="max-w-[min(24rem,calc(100vw-2rem))]">{t('cpt.exportDocumentsTip')}</TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button size="sm" variant="outline" disabled={!!exporting} onClick={() => void exportCorpus('documents_all_sources')}>
+                {t(exporting === 'documents_all_sources' ? 'cpt.exporting' : 'cpt.exportDocumentsAllSources')}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="top" sideOffset={8} className="max-w-[min(24rem,calc(100vw-2rem))]">{t('cpt.exportDocumentsAllSourcesTip')}</TooltipContent>
+          </Tooltip>
+        </TooltipProvider>
       </div>
     </div>
     <p className="text-sm text-muted-foreground">{t('cpt.layoutHint')}</p>
@@ -182,7 +207,7 @@ export default function CptCorpusExport({ refreshVersion = 0 }: { refreshVersion
     {statusError && <p role="alert" className="text-sm text-destructive">{statusError}</p>}
     {exportError && <p role="alert" className="text-sm text-destructive">{exportError}</p>}
     {receipt && <div className="space-y-1 rounded-md bg-muted p-3 text-sm">
-      <p role="status">{t(receipt.layout === 'documents' ? 'cpt.documentReceipt' : 'cpt.receipt', {
+      <p role="status">{t(receipt.layout === 'paragraphs' ? 'cpt.receipt' : 'cpt.documentReceipt', {
         count: receipt.count, original: receipt.summary.original, residual: receipt.summary.residual,
         rewritten: receipt.summary.rewritten, pending: receipt.summary.pending_documents
       })}</p>

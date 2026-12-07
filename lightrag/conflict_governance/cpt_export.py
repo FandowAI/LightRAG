@@ -498,7 +498,7 @@ def _touches(left, right):
     return left["chunk_id"] == right["chunk_id"] and left["end"] == right["start"]
 
 
-def _assembled_documents(paragraphs, chunk_order, order_basis):
+def _assembled_documents(paragraphs, chunk_order, order_basis, *, all_sources=False):
     """Lay out only released paragraphs; never read back text from withheld gaps."""
     groups = defaultdict(list)
     source_info = {}
@@ -516,6 +516,17 @@ def _assembled_documents(paragraphs, chunk_order, order_basis):
             source_info[source["doc_id"]] = {
                 key: source[key] for key in ("doc_id", "doc_version", "file_path")
             }
+        if all_sources and paragraph["kind"] == "rewrite":
+            # Several claims may cite the same chunk. Insert the publication
+            # once at its first cited span in each distinct source chunk.
+            anchors = {}
+            for source in sources:
+                key = (source["doc_id"], source["chunk_id"])
+                if key not in anchors or position(source) < position(anchors[key]):
+                    anchors[key] = source
+            for (doc_id, _), anchor in anchors.items():
+                groups[("source", doc_id)].append((anchor, paragraph))
+            continue
         if len(docs) == 1:
             group = ("source", sources[0]["doc_id"])
             anchor = min(sources, key=position)
@@ -557,6 +568,8 @@ def _assembled_documents(paragraphs, chunk_order, order_basis):
             ranges.append(
                 {"paragraph_id": paragraph["id"], "start": start, "end": cursor}
             )
+            if all_sources and paragraph["kind"] == "rewrite":
+                ranges[-1]["anchor_source"] = anchor
             contributing_docs.update(s["doc_id"] for s in paragraph["sources"])
             previous_anchor, previous_kind = anchor, paragraph["kind"]
         doc = {
@@ -586,7 +599,7 @@ def _assembled_documents(paragraphs, chunk_order, order_basis):
 
 def export_cpt(store, *, layout="paragraphs"):
     """Return body paragraphs with provenance; all reads use one SQLite snapshot."""
-    if layout not in ("paragraphs", "documents"):
+    if layout not in ("paragraphs", "documents", "documents_all_sources"):
         raise ValueError("Unknown CPT export layout")
     with store._db() as db:
         db.execute("BEGIN")
@@ -655,7 +668,7 @@ def export_cpt(store, *, layout="paragraphs"):
                         blocked_jobs,
                     )
                 )
-                if layout == "documents":
+                if layout != "paragraphs":
                     # _place has assigned legacy ordinals where known and sorted
                     # the members. Unknown order falls back to ledger job order.
                     if all(r["lane"] == "document" for r in members):
@@ -701,6 +714,13 @@ def export_cpt(store, *, layout="paragraphs"):
             },
             "paragraphs": paragraphs,
         }
-    if layout == "documents":
-        snapshot.update(_assembled_documents(paragraphs, chunk_order, order_basis))
+    if layout != "paragraphs":
+        snapshot.update(
+            _assembled_documents(
+                paragraphs,
+                chunk_order,
+                order_basis,
+                all_sources=layout == "documents_all_sources",
+            )
+        )
     return snapshot

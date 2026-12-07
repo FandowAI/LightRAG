@@ -231,6 +231,52 @@ def test_document_layout_splices_local_rewrite_and_keeps_cross_file_history_once
     assert sorted(emitted) == sorted(para_text)
 
 
+def test_all_sources_repeats_rewrite_at_each_cited_chunk(tmp_path):
+    store = GovernanceStore(tmp_path / "all-sources.db")
+    store.enqueue(
+        "A",
+        "a.md",
+        {
+            "z": positioned("A[one two]", 0, 0),
+            "a": positioned("B[three]", 10, 1),
+        },
+    )
+    ids = []
+    for _ in range(2):
+        job = store.take_job()
+        # The first chunk has two citations for one rewrite.
+        quotes = ["two", "one"] if job["chunk_id"] == "z" else ["three"]
+        assert store.finish(
+            job,
+            [
+                {"subject": "meeting", "predicate": q, "value": q, "quote": q}
+                for q in quotes
+            ],
+        )
+        ids.extend(row["id"] for row in store.claims_for_job(job["id"]))
+    store.enqueue("B", "b.md", {"legacy": "C[four]"})
+    ids.extend(finish(store, [("decision", "four")]))
+    publish(store, "Decision", ids, "Final")
+
+    result = export_cpt(store, layout="documents_all_sources")
+    assert result == export_cpt(store, layout="documents_all_sources")
+    assert [d["id"] for d in result["documents"]] == ["source:A", "source:B"]
+    first, second = result["documents"]
+    # The raw closing bracket after the second quote stays separated by the
+    # withheld gap, according to the existing document layout rules.
+    assert first["text"] == "A[Final\n\n]B[Final]"
+    assert second["text"] == "C[Final]"
+    anchors = []
+    for doc, manifest in zip(result["documents"], result["document_manifest"]):
+        for span in manifest["paragraph_ranges"]:
+            if "anchor_source" in span:
+                source = span["anchor_source"]
+                anchors.append((source["doc_id"], source["chunk_id"], source["start"]))
+                assert doc["text"][span["start"] : span["end"]] == "Final"
+    assert anchors == [("A", "z", 2), ("A", "a", 2), ("B", "legacy", 2)]
+    assert result["summary"]["rewrite"] == 1
+
+
 def test_document_layout_joins_contiguous_chunks_and_marks_old_order(tmp_path):
     store = GovernanceStore(tmp_path / "ordering.db")
     store.enqueue(

@@ -17,8 +17,11 @@ afterEach(() => {
 })
 
 test.each([
-  ['paragraphs', null], ['documents', null], ['paragraphs', 'batch-a'], ['documents', 'batch-b']
+  ['paragraphs', null], ['documents', null], ['documents_all_sources', null],
+  ['paragraphs', 'batch-a'], ['documents', 'batch-b'], ['documents_all_sources', 'batch-c']
 ] as const)('downloads text-only %s JSONL and source map for %s from the same snapshot', async (layout, batchId) => {
+  const documentLayout = layout !== 'paragraphs'
+  const allSources = layout === 'documents_all_sources'
   const batch = batchId ? batchSettingsFixture(batchId).batch : null
   useBatchContext.getState().select(batch)
   const path = batch ? '/data-batches/' + batch.id + '/api' + endpoint : endpoint
@@ -39,19 +42,31 @@ test.each([
       { id: 'b', kind: 'residual', text: '混合块的剩余原文。', sources: [{ chunk_id: 'b' }] },
       { id: 'c', kind: 'rewrite', text: '讨论与表决。', revision: 7, sources: [{ chunk_id: 'a' }, { chunk_id: 'c' }] }
     ]
-    const documents = [
+    const documents = allSources ? [
+      { id: 'doc-a', title: '原文一', text: [paragraphs[2].text, paragraphs[0].text, paragraphs[2].text].join('\n\n'), paragraph_ids: ['c', 'a', 'c'] },
+      { id: 'doc-b', title: '原文二', text: [paragraphs[1].text, paragraphs[2].text].join('\n\n'), paragraph_ids: ['b', 'c'] }
+    ] : [
       { id: 'doc-a', title: '原文', text: paragraphs[0].text + '\n\n' + paragraphs[1].text, paragraph_ids: ['a', 'b'] },
       { id: 'topic-7', title: '激励方案讨论整理稿', text: paragraphs[2].text, paragraph_ids: ['c'] }
     ]
-    const documentMetadata = { documents, document_manifest: [{ id: 'doc-a' }, { id: 'topic-7' }], document_snapshot_id: 'doc-v7' }
+    const documentMetadata = {
+      documents,
+      document_manifest: documents.map(doc => ({
+        id: doc.id,
+        paragraph_ranges: doc.paragraph_ids.map((id, ix) => ({
+          paragraph_id: id, ...(allSources && { anchor_source: { chunk_id: doc.id + '-' + ix } })
+        }))
+      })),
+      document_snapshot_id: 'doc-v7'
+    }
     axiosInstance.defaults.adapter = async config => {
       paths.push(config.url!)
-      if (config.url === path + '/export') expect(config.params?.layout).toBe(layout === 'documents' ? layout : undefined)
+      if (config.url === path + '/export') expect(config.params?.layout).toBe(documentLayout ? layout : undefined)
       const data = config.url === path + '/status'
         ? { summary: { ...summary, withheld_documents: 0, limited_recall_issues: 4 }, backfill: 'partial', discovery: 'retrying' }
         : { summary: { ...summary, withheld_documents: 1, limited_recall_issues: 3 }, snapshot_id: 'v7',
           ...(scope && { scope }), manifest: { topics: [7], ...(scope && { scope }) },
-          paragraphs, backfill: 'partial', discovery: 'running', ...(layout === 'documents' && documentMetadata) }
+          paragraphs, backfill: 'partial', discovery: 'running', ...(documentLayout && documentMetadata) }
       return { status: 200, statusText: 'OK', headers: {}, config, data }
     }
     renderWithProviders(<CptCorpusExport />)
@@ -61,15 +76,21 @@ test.each([
     expect(screen.getByText(/have been scanned/).textContent).toContain('awaiting recovery')
     expect(screen.getByText(/failed and will retry/).textContent).toContain('topic indexing')
     expect(paths).toEqual([path + '/status'])
-    fireEvent.click(screen.getByRole('button', { name: `Export ${layout} (.jsonl)` }))
-    await screen.findByText(layout === 'documents' ? /Exported 2 documents/ : /Exported 3 paragraphs/)
+    const buttonName = {
+      paragraphs: 'Export paragraphs (.jsonl)',
+      documents: 'Export each rewrite once (.jsonl)',
+      documents_all_sources: 'Export at every source (.jsonl)'
+    }[layout]
+    fireEvent.click(screen.getByRole('button', { name: buttonName }))
+    await screen.findByText(documentLayout ? /Exported 2 documents/ : /Exported 3 paragraphs/)
     expect(screen.getByText(/were awaiting recovery when this snapshot was exported/).textContent).toContain('historical')
     expect(screen.getByText(/Documents with content withheld in this export/).textContent).toContain('1')
     expect(screen.getByText(/limited for 3 topics in this snapshot/).textContent).toContain('may be missing')
     expect((await blobs[0].text()).trimEnd().split('\n').map(line => JSON.parse(line)))
-      .toEqual((layout === 'documents' ? documents : paragraphs).map(({ text }) => ({ text })))
+      .toEqual((documentLayout ? documents : paragraphs).map(({ text }) => ({ text })))
     fireEvent.click(screen.getByRole('button', { name: /Download sources/ }))
-    const name = [layout === 'documents' ? 'cpt-documents' : 'cpt', batchId, layout === 'documents' ? 'doc-v7' : 'v7'].filter(Boolean).join('-')
+    const prefix = { paragraphs: 'cpt', documents: 'cpt-documents', documents_all_sources: 'cpt-documents-all-sources' }[layout]
+    const name = [prefix, batchId, documentLayout ? 'doc-v7' : 'v7'].filter(Boolean).join('-')
     expect(names).toEqual([name + '.jsonl', name + '.sources.json'])
     const manifest = JSON.parse(await blobs[1].text())
     expect(manifest.snapshot_id).toBe('v7')
@@ -77,7 +98,7 @@ test.each([
       expect(manifest.scope).toEqual(scope)
       expect(manifest.manifest.scope).toEqual(scope)
     }
-    if (layout === 'documents') {
+    if (documentLayout) {
       expect(manifest.documents).toEqual(documents.map(({ id, title, paragraph_ids }) => ({ id, title, paragraph_ids })))
       expect(manifest.document_manifest).toEqual(documentMetadata.document_manifest)
       expect(manifest.document_snapshot_id).toBe('doc-v7')
