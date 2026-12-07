@@ -694,13 +694,20 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
         with self._db() as db:
             return self._debate(db, case_id)[1]
 
-    def request_debate(self, case_id):
+    def request_debate(self, case_id, refresh=False):
         with self._db(write=True) as db:
             case_status, debate = self._debate(db, case_id)
-            if debate["status"] == "completed":
+            if debate["status"] == "completed" and not refresh:
                 return debate
             if case_status != "open":
                 raise ValueError("Only open cases can start a debate")
+            if debate["status"] == "completed":
+                db.execute(
+                    "UPDATE case_debates SET state='queued',requested=1,error=NULL,result=NULL,token=NULL,deadline=0 WHERE case_id=?",
+                    (case_id,),
+                )
+                db.execute("DELETE FROM debate_attempts WHERE case_id=?", (case_id,))
+                return self._debate(db, case_id)[1]
             if debate["phase"] == "failed":
                 db.execute("DELETE FROM debate_attempts WHERE case_id=?", (case_id,))
             db.execute(

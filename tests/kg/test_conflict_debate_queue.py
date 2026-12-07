@@ -38,6 +38,29 @@ def pair(tmp_path, auto=True):
     return store, store.cases()[0]["id"]
 
 
+def test_case_topic_creation_is_idempotent_and_keeps_case_open(tmp_path):
+    store, case_id = pair(tmp_path)
+    first = store.topic_from_case(case_id)
+    second = store.topic_from_case(case_id)
+    assert first["id"] == second["id"]
+    assert first["generation_status"] == "queued"
+    assert len(first["members"]) == 2
+    assert store.get_case(case_id)["status"] == "open"
+
+
+def test_completed_deferred_debate_can_be_reopened_without_erasing_human_decision(
+    tmp_path,
+):
+    store, case_id = pair(tmp_path, auto=False)
+    store.request_debate(case_id)
+    _, token = store.take_debate()
+    store.settle_debate(case_id, token, "completed", {"rationale": "original"})
+    store.resolve(case_id, "defer", "Need evidence", "operator")
+    result = store.request_debate(case_id, refresh=True)
+    assert result["phase"] == "queued"
+    assert store.get_case(case_id)["history"][-1]["actor"] == "operator"
+
+
 def test_open_adjudication_progress_is_a_complete_partition(tmp_path, monkeypatch):
     store = ledger.GovernanceStore(tmp_path / "evidence.db")
     phases = {

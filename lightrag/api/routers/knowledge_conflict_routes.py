@@ -81,6 +81,7 @@ def create_knowledge_conflict_routes(rag, api_key=None):
         is_case_operation = method_name in {
             "get_case",
             "topics_for_case",
+            "topic_from_case",
             "resolve",
             "confirm_survivor",
         }
@@ -205,6 +206,12 @@ def create_knowledge_conflict_routes(rag, api_key=None):
     async def related_topics(case_id: int):
         return await call_store("related topic lookup", "topics_for_case", case_id)
 
+    @router.post("/cases/{case_id}/topic-from-case")
+    async def topic_from_case(case_id: int):
+        topic = await call_store("case topic creation", "topic_from_case", case_id)
+        rag.conflict_governance.topic_history.wake.set()
+        return topic
+
     @router.post("/cases/{case_id}/decision")
     async def decide_case(case_id: str, request: KnowledgeConflictDecisionRequest):
         return await call_store(
@@ -236,9 +243,17 @@ def create_knowledge_conflict_routes(rag, api_key=None):
         return await case_debate("get_debate", case_id)
 
     @router.post("/cases/{case_id}/debate")
-    async def request_case_debate(case_id: int):
+    async def request_case_debate(case_id: int, refresh: bool = False):
         """Enqueue a review without changing the human decision."""
-        return await case_debate("request_debate", case_id)
+        if not refresh:
+            return await case_debate("request_debate", case_id)
+        get_store()
+        try:
+            return await rag.conflict_governance.request_debate(case_id, refresh=True)
+        except KeyError as exc:
+            raise HTTPException(404, "Knowledge conflict case not found.") from exc
+        except ValueError as exc:
+            raise HTTPException(409, "This case is no longer open for debate.") from exc
 
     @router.get("/effective-claims")
     async def effective_claims(

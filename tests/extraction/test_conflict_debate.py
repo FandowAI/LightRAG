@@ -140,3 +140,73 @@ async def test_missing_source_quote_short_circuits_before_model_call(case):
     with pytest.raises(ValueError, match="quote"):
         await run_debate(case, complete)
     complete.assert_not_awaited()
+
+
+async def test_debate_receives_verified_source_context(case):
+    case["left"]["source_context"] = {
+        "heading": "洗护组工作汇报",
+        "excerpt": "洗护组请假3人。",
+        "file_path": "制度甲.md",
+    }
+    complete = AsyncMock(side_effect=[opening()] * 4 + [verdict()])
+    result = await run_debate(case, complete)
+    assert all("洗护组工作汇报" in call.args[0] for call in complete.await_args_list)
+    assert result["source_context"]["left"]["heading"] == "洗护组工作汇报"
+
+
+async def test_context_finds_preceding_heading_across_chunk_boundary():
+    from lightrag.conflict_governance.debate import source_context
+
+    document = "# 10月月会\n## 护肤组\n请假5人。\n## 洗护组\n第一段。\n请假3人。"
+    claim = {"quote": "请假3人。", "file_path": "会议.md"}
+    context = source_context(claim, document)
+    assert context["heading"] == "洗护组"
+    assert "请假3人。" in context["excerpt"]
+    assert context["file_path"] == "会议.md"
+
+
+async def test_context_refuses_ambiguous_quote():
+    from lightrag.conflict_governance.debate import source_context
+
+    assert (
+        source_context(
+            {"quote": "请假3人。", "file_path": "会议.md"},
+            "# A\n请假3人。\n# B\n请假3人。",
+        )
+        is None
+    )
+
+
+async def test_context_based_keep_both_requires_both_heading_evidence(case):
+    case["left"]["source_context"] = {
+        "heading": "洗护组",
+        "excerpt": "洗护组请假3人。",
+        "file_path": "制度甲.md",
+    }
+    case["right"]["source_context"] = {
+        "heading": "护肤组",
+        "excerpt": "护肤组请假5人。",
+        "file_path": "制度乙.md",
+    }
+    complete = AsyncMock(
+        side_effect=[opening()] * 4
+        + [
+            verdict(
+                recommendation="keep_both",
+                missing_evidence="",
+                rationale="两条可以并存。",
+            )
+        ]
+    )
+    result = await run_debate(case, complete)
+    assert result["recommendation"] == "defer"
+
+
+async def test_missing_source_context_cannot_be_auto_accepted(case):
+    case["_context_checked"] = True
+    complete = AsyncMock(
+        side_effect=[opening()] * 4
+        + [verdict(recommendation="keep_both", missing_evidence="", rationale="并存。")]
+    )
+    result = await run_debate(case, complete)
+    assert result["recommendation"] == "defer"

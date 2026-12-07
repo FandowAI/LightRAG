@@ -34,6 +34,7 @@ function mount(debate: (method: string, url: string) => unknown, rows = cases, s
     if (method !== 'get') writes.push(url)
     if (url.endsWith('/status')) data = status
     else if (url.endsWith('/cases')) data = rows
+    else if (method === 'post' && url.endsWith('/topic-from-case')) data = { id: 9, generation_status: 'queued' }
     else if (url.endsWith('/topics')) data = url.includes('/105/') ? [{
       id: 7, title: '激励方式', focus_question: '由谁决定激励周期？', focus_kind: '观点分歧',
       summary_text: '会上有代表支持员工自选，另一方提出按岗位确定。'
@@ -60,6 +61,15 @@ test('starting a debate displays the recommendation and cited arguments without 
   expect((screen.getByLabelText('处理方式') as HTMLSelectElement).value).toBe('')
   expect((screen.getByRole('button', { name: '提交人工裁决' }) as HTMLButtonElement).disabled).toBe(true)
   expect(writes).toEqual(['/knowledge-conflicts/cases/105/debate'])
+})
+
+test('creates a rewrite directly from the two claims with a clear explanation', async () => {
+  const writes = mount(() => completed('交通费'))
+  fireEvent.click(await screen.findByRole('button', { name: /#106/ }))
+  const button = await screen.findByRole('button', { name: '根据两条原文生成议题整理稿' })
+  fireEvent.click(button)
+  await waitFor(() => expect(writes).toContain('/knowledge-conflicts/cases/106/topic-from-case'))
+  expect(await screen.findByRole('link', { name: '查看议题整理稿' })).toBeTruthy()
 })
 
 test('separates the outstanding case queue from extraction and displays exhausted retries without implying active work', async () => {

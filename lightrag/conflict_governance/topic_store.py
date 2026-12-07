@@ -400,6 +400,38 @@ def _publish_saved_report(db, topic_id, actor, approve_current, origin):
 
 
 class TopicStoreMixin:
+    def topic_from_case(self, case_id):
+        """Atomically reuse an associated topic or enqueue a new case-based topic."""
+        with self._db(write=True) as db:
+            case = db.execute(
+                "SELECT lhs,rhs FROM cases WHERE id=?", (case_id,)
+            ).fetchone()
+            if case is None:
+                raise KeyError(case_id)
+            existing = db.execute(
+                """SELECT t.id FROM history_topics t
+                   JOIN history_members l ON l.topic_id=t.id AND l.claim_id=? AND l.selected=1
+                   JOIN history_members r ON r.topic_id=t.id AND r.claim_id=? AND r.selected=1
+                   WHERE NOT EXISTS (SELECT 1 FROM history_topic_corrections c
+                     WHERE c.action='merge' AND c.source_topic_id=t.id)
+                   ORDER BY t.id DESC LIMIT 1""",
+                tuple(case),
+            ).fetchone()
+            if existing:
+                return _topic(db, existing[0])
+            claim = self._claim(db, case["lhs"])
+            title = f"{claim['subject']} · {claim['predicate']}（案件 #{case_id}）"[
+                :300
+            ]
+            db.execute(
+                "INSERT OR IGNORE INTO history_topics(title) VALUES(?)", (title,)
+            )
+            topic_id = db.execute(
+                "SELECT id FROM history_topics WHERE title=?", (title,)
+            ).fetchone()[0]
+            self._offer(db, topic_id, list(case), anchor=True)
+            return _topic(db, topic_id)
+
     def create_topic(self, title, case_id=None):
         title = title.strip()
         if not 1 <= len(title) <= 300:

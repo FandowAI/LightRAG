@@ -97,8 +97,8 @@ class ConflictGovernance:
     async def get_debate(self, case_id):
         return await asyncio.to_thread(self.store.get_debate, case_id)
 
-    async def request_debate(self, case_id):
-        debate = await write_ledger(self.store.request_debate, case_id)
+    async def request_debate(self, case_id, refresh=False):
+        debate = await write_ledger(self.store.request_debate, case_id, refresh=refresh)
         self._debate_wake.set()
         return debate
 
@@ -161,9 +161,28 @@ class ConflictGovernance:
                 pass
 
     async def _process_debate(self, case, token):
-        from .debate import run_debate
+        from .debate import run_debate, source_context
 
         case_id = case["id"]
+        # Full documents retain section headings that can sit in an adjacent chunk.
+        # An ambiguous quote or unavailable document is never used as evidence.
+        case = {**case, "_context_checked": True}
+        for side in ("left", "right"):
+            if not isinstance(case.get(side), dict):
+                continue
+            claim = dict(case[side])
+            try:
+                document = await self.rag.full_docs.get_by_id(claim["doc_id"])
+                context = (
+                    source_context(claim, document.get("content", ""))
+                    if document
+                    else None
+                )
+                if context:
+                    claim["source_context"] = context
+            except Exception:  # noqa: BLE001 - source failure must remain visible as unavailable
+                logger.warning("Case %s %s source context unavailable", case_id, side)
+            case[side] = claim
 
         model = self.topic_history.governance_model
         complete = model.complete if model.debate else self.topic_history.complete

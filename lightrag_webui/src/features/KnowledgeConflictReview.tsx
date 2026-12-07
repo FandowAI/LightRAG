@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { axiosInstance } from '@/api/lightrag'
 import Button from '@/components/ui/Button'
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/Tooltip'
 import { useSettingsStore } from '@/stores/settings'
 import { corpusDetailUrl } from '@/lib/corpusLink'
 
@@ -40,6 +41,7 @@ type Debate = {
   result: null | {
     rounds: { role: string; argument: string; evidence_ids: number[] }[]
     recommendation: string; rationale: string; missing_evidence: string
+    source_context?: Record<string, { heading: string; excerpt: string; file_path: string } | null>
   }
 }
 
@@ -80,6 +82,9 @@ function RewriteLinks({ caseId }: { caseId: number }) {
   type RelatedTopic = { id: number; title: string; summary_text?: string | null; focus_question?: string | null; focus_kind?: string | null }
   const [topics, setTopics] = useState<RelatedTopic[]>([])
   const [error, setError] = useState(false)
+  const [creating, setCreating] = useState(false)
+  const [creationError, setCreationError] = useState('')
+  const [createdId, setCreatedId] = useState<number | null>(null)
   useEffect(() => {
     const abort = new AbortController()
     axiosInstance.get<RelatedTopic[]>(`${base}/cases/${caseId}/topics`, { signal: abort.signal }).then(({ data }) => {
@@ -99,10 +104,23 @@ function RewriteLinks({ caseId }: { caseId: number }) {
       {topic.summary_text && <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">{topic.summary_text}</p>}
       <a href={topicUrl(topic.id).href} className="inline-block text-sm font-semibold text-primary underline underline-offset-4">查看改写 · {topic.title}</a>
     </section>)}
-    <Button size="sm" variant={topics.length ? 'ghost' : 'outline'} onClick={() => {
+    {createdId && <a href={topicUrl(createdId).href} className="inline-block text-sm font-semibold text-primary underline">查看议题整理稿</a>}
+    {!topics.length && !createdId && <TooltipProvider delayDuration={300}><Tooltip>
+      <TooltipTrigger asChild><Button size="sm" variant="outline" disabled={creating} onClick={async () => {
+        setCreating(true); setCreationError('')
+        try {
+          const { data } = await axiosInstance.post<{ id: number }>(`${base}/cases/${caseId}/topic-from-case`)
+          setCreatedId(data.id)
+        } catch (cause) { setCreationError(failure(cause)) }
+        finally { setCreating(false) }
+      }}>{creating ? '正在创建并提交整理…' : '根据两条原文生成议题整理稿'}</Button></TooltipTrigger>
+      <TooltipContent className="max-w-[min(24rem,calc(100vw-2rem))]">自动创建或复用议题，带入双方原文并提交 AI 整理；不会自动裁决或关闭案件。</TooltipContent>
+    </Tooltip></TooltipProvider>}
+    {topics.length > 0 && <Button size="sm" variant="ghost" onClick={() => {
       window.history.replaceState(window.history.state, '', topicUrl())
       useSettingsStore.getState().setCurrentTab('topics')
-    }}>{topics.length ? '另建改写议题' : '从这两条说法开始改写'}</Button>
+    }}>另建改写议题</Button>}
+    {creationError && <p role="alert" className="text-sm text-destructive">创建议题失败：{creationError}</p>}
     {error && <span className="text-xs text-muted-foreground">已有改写暂时无法读取。</span>}
   </div>
 }
@@ -138,7 +156,7 @@ function DebatePanel({ item, hasQueue }: { item: Case; hasQueue: boolean }) {
     setStarting(true)
     setError('')
     try {
-      const { data } = await axiosInstance.post<Debate>(url)
+      const { data } = await axiosInstance.post<Debate>(url, null, { params: debate?.status === 'completed' ? { refresh: true } : undefined })
       setDebate(data)
       setRefresh(n => n + 1)
     } catch (cause) { setError(failure(cause)) }
@@ -149,8 +167,8 @@ function DebatePanel({ item, hasQueue }: { item: Case; hasQueue: boolean }) {
   return <section className="space-y-3 rounded-lg border p-4">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h3 className="font-semibold">AI 核对意见</h3>
-      {item.status === 'open' && (debate?.status === 'none' || debate?.status === 'failed') &&
-        <Button size="sm" variant="outline" onClick={start} disabled={starting}>{starting ? '正在启动…' : debate.status === 'failed' ? '重新辩论' : '发起辩论'}</Button>}
+      {item.status === 'open' && (debate?.status === 'none' || debate?.status === 'failed' || debate?.status === 'completed') &&
+        <Button size="sm" variant="outline" onClick={start} disabled={starting}>{starting ? '正在启动…' : debate.status === 'none' ? '发起辩论' : '重新辩论'}</Button>}
     </div>
     {error && <div role="alert" className="text-sm text-destructive">{error} <Button variant="link" size="sm" onClick={() => setRefresh(n => n + 1)}>重新读取</Button></div>}
     {!debate && !error && <p className="text-sm text-muted-foreground">正在读取辩论记录…</p>}
@@ -174,6 +192,16 @@ function DebatePanel({ item, hasQueue }: { item: Case; hasQueue: boolean }) {
           <p className="mt-1 text-xs text-muted-foreground">引用 {round.evidence_ids.map(id => id === item.left.id ? `左侧 #${id}` : id === item.right.id ? `右侧 #${id}` : `#${id}`).join('、')}</p>
         </li>)}</ol>
       </details>
+      {result.source_context && <details>
+        <summary className="cursor-pointer text-sm font-medium">查看辩论使用的原文上下文</summary>
+        {(['left', 'right'] as const).map(side => {
+          const source = result.source_context?.[side]
+          return <div key={side} className="mt-2 rounded border p-3 text-sm">
+            <p className="font-medium">{side === 'left' ? '说法一' : '说法二'} · {source?.file_path || '原文'}</p>
+            {source ? <><p>所属标题：{source.heading || '未找到'}</p><p className="whitespace-pre-wrap">{source.excerpt}</p></> : <p>未能可靠定位补充上下文。</p>}
+          </div>
+        })}
+      </details>}
     </>}
   </section>
 }
