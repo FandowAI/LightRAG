@@ -9,11 +9,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from . import scoped_claims, source_inventory
 from .case_adjudication import CASE_HISTORY_SCHEMA, CaseAdjudicationMixin
 from .detection import compare_claims, match_key
+from .issue_index import issue_terms
 from .lifecycle import EvidenceNotReady
 from .topic_store import TOPIC_SCHEMA, TopicStoreMixin, _invalidate
-from . import source_inventory
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs(
@@ -300,7 +301,9 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
                 (now, self.max_attempts),
             )
             row = db.execute(
-                """SELECT id,doc_id,chunk_id,file_path,text FROM jobs
+                """SELECT j.id,doc_id,chunk_id,file_path,text,a.aliases,g.payload FROM jobs j
+                LEFT JOIN cpt_subject_aliases a ON a.job_id=j.id
+                LEFT JOIN cpt_claim_graph g ON g.job_id=j.id
                 WHERE state IN ('queued','running') AND deadline<=? ORDER BY id LIMIT 1""",
                 (now,),
             ).fetchone()
@@ -312,7 +315,12 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
                 WHERE id=?""",
                 (token, now + self.lease_seconds, row["id"]),
             )
-            return {**row, "token": token}
+            job = dict(row)
+            job["subject_aliases"] = json.loads(job.pop("aliases") or "{}")
+            payload = job.pop("payload")
+            job["claim_graph"] = json.loads(payload) if payload else None
+            job["token"] = token
+            return job
 
     def renew(self, job):
         with self._db(write=True) as db:
@@ -406,6 +414,7 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
             ).fetchone()
             if source is None:
                 return False
+            comparable = []
             for claim in claims:
                 topic = match_key(claim)
                 quote = claim["quote"]
@@ -430,18 +439,33 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
                 # Structured fields can cheaply seed the old case workbench.
                 # General discussion and cross-scope evidence go to semantic
                 # issue discovery, where evidence is grouped before judgment.
-                if discover_issues and not _scalar_field(claim):
-                    continue
-                # A write reservation covers peer discovery and case creation;
-                # simultaneous completions observe each other in commit order.
-                for peer in db.execute(
-                    """SELECT * FROM claims WHERE topic=? AND scope=? AND id<?
-                       ORDER BY id DESC LIMIT 8""",
-                    (topic, claim.get("scope", ""), claim_id),
-                ):
+                if not discover_issues or _scalar_field(claim):
+                    comparable.append((claim_id, topic, claim))
+            scoped = discover_issues and job.get("_local_issue_recall")
+            if scoped:
+                # Publish scalar anchors in this transaction: a later source
+                # can finish before the background issue worker sees this job.
+                scoped_claims.index_sources(db, [c[0] for c in comparable], issue_terms)
+            for claim_id, topic, claim in comparable:
+                scope = claim.get("scope", "")
+                if scoped:
+                    peers = scoped_claims.scalar_peers(db, claim_id, scope)
+                else:
+                    peers = db.execute(
+                        """SELECT * FROM claims WHERE topic=? AND scope=? AND id<?
+                           ORDER BY id DESC LIMIT 8""",
+                        (topic, scope, claim_id),
+                    )
+                for peer in peers:
                     if discover_issues and not _scalar_field(peer):
                         continue
-                    reason = compare_claims(dict(peer), claim)
+                    left, right = dict(peer), claim
+                    if scoped:
+                        # compare_claims checks the subject itself. Keep both
+                        # original quotations and source spellings in storage.
+                        left["subject"] = peer["canonical_subject"]
+                        right = {**claim, "subject": peer["canonical_subject"]}
+                    reason = compare_claims(left, right)
                     if reason:
                         new_case = db.execute(
                             "INSERT INTO cases(topic,lhs,rhs,reason) VALUES(?,?,?,?)",

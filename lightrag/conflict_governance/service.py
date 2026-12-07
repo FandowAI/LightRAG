@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 from uuid import uuid4
 
 from lightrag.base import CURSOR_END, CURSOR_START, DocStatus
@@ -17,7 +18,9 @@ from lightrag.utils_pipeline import strip_lightrag_doc_prefix
 
 from .detection import extract_claims
 from .graph_recall import source_neighbors
+from .issue_index import valid_cosine
 from .lifecycle import EvidenceNotReady, write_ledger
+from .source_inventory import attach_subject_aliases
 from .store import GovernanceStore
 from .topic_service import TopicHistoryService
 
@@ -210,6 +213,12 @@ class ConflictGovernance:
             self.store.effective_for_chunks, chunk_ids, limit
         )
 
+    async def stage_resolved(
+        self, doc_id, file_path, chunks, original, resolved, decisions
+    ):
+        attach_subject_aliases(chunks, original, resolved, decisions)
+        await self.stage(doc_id, file_path, chunks)
+
     async def stage(self, doc_id: str, file_path: str, chunks: dict):
         """Capture source evidence at the merge boundary; staged jobs cannot be claimed."""
         try:
@@ -257,11 +266,11 @@ class ConflictGovernance:
                     "Retrying invalid joint claims for source job %s", job["id"]
                 )
             else:
-                if not claims:
+                if not claims or await self._use_local_discovery(job, claims):
                     return claims
                 try:
                     hits = await self._joint_claim_neighbors(job)
-                    job["nearby_chunks"] = [row["id"] for row in hits if row.get("id")]
+                    self._record_vector_hits(job, hits)
                 except Exception:
                     logger.warning(
                         "Vector recall unavailable for job %s", job["id"], exc_info=True
@@ -275,9 +284,10 @@ class ConflictGovernance:
             neighbours = await self.rag.chunks_vdb.query(
                 job["text"], top_k=12, query_embedding=vectors.get(job["chunk_id"])
             )
-            ids = [row["id"] for row in neighbours if row.get("id")]
-            job["nearby_chunks"] = ids
-            topics = await asyncio.to_thread(self.store.known_topics, ids)
+            self._record_vector_hits(job, neighbours)
+            topics = await asyncio.to_thread(
+                self.store.known_topics, job["nearby_chunks"]
+            )
             if topics:
                 prompt = (
                     "Candidate subject / property names from similar passages follow as JSON. "
@@ -290,7 +300,61 @@ class ConflictGovernance:
             model = self.rag._role_llm_states["extract"].wrapped
             return await model(prompt, _priority=DEFAULT_PROCESSING_PRIORITY + 1)
 
-        return await extract_claims(job["text"], complete)
+        claims = await extract_claims(job["text"], complete)
+        if claims:
+            await self._use_local_discovery(job, claims)
+        return claims
+
+    async def _use_local_discovery(self, job, claims):
+        if not self.topic_history.auto_discover or not job.get("claim_graph"):
+            return False
+        # Old workspaces may still have unindexed sources. Until that history
+        # is covered, keep chunk and graph recall available.
+        try:
+            job["_local_issue_recall"] = await asyncio.to_thread(
+                lambda: self.topic_history.issues.can_scope_subjects(job["id"], claims)
+            )
+        except sqlite3.DatabaseError as exc:
+            logger.warning(
+                "Scoped issue lookup unavailable for job %s (%s)",
+                job["id"],
+                type(exc).__name__,
+            )
+            return False
+        return job["_local_issue_recall"]
+
+    def _record_vector_hits(self, job, hits):
+        storage = self.rag.chunks_vdb
+        metric = getattr(getattr(storage, "index_config", None), "metric_type", None)
+        # Only use a backend's distance when its units are known. Existing
+        # Qdrant collections, for example, may use a different metric.
+        cosine_distance_field = metric == "COSINE" or (
+            metric is None
+            and type(storage).__name__
+            in {
+                "FaissVectorDBStorage",
+                "NanoVectorDBStorage",
+            }
+        )
+        cosines = {}
+        for hit in hits:
+            chunk_id = hit.get("id")
+            if not chunk_id or chunk_id == job["chunk_id"]:
+                continue
+            score = hit.get("cosine_similarity")
+            if score is None and cosine_distance_field:
+                score = hit.get("distance")
+            score = valid_cosine(score)
+            if chunk_id in cosines:
+                previous = cosines[chunk_id]
+                score = (
+                    max(previous, score)
+                    if previous is not None and score is not None
+                    else None
+                )
+            cosines[chunk_id] = score
+        job["nearby_chunks"] = list(cosines)
+        job["nearby_cosines"] = cosines
 
     async def _joint_claim_neighbors(self, job):
         chunks = self.rag.chunks_vdb
@@ -361,19 +425,24 @@ class ConflictGovernance:
             )
             if committed and self.topic_history.auto_discover:
                 nearby = list(job.get("nearby_chunks") or [])
-                try:
-                    graph_sources = await source_neighbors(
-                        getattr(self.rag, "chunk_entity_relation_graph", None),
-                        claims,
-                        job["chunk_id"],
-                    )
-                    nearby.extend(graph_sources)
-                except Exception as exc:
-                    logger.warning(
-                        "Using text and vector issue recall for job %s (%s)",
-                        job["id"],
-                        type(exc).__name__,
-                    )
+                if claims and not job.get("_local_issue_recall"):
+                    try:
+                        graph_sources = await source_neighbors(
+                            getattr(self.rag, "chunk_entity_relation_graph", None),
+                            claims,
+                            job["chunk_id"],
+                            subject_aliases=job.get("subject_aliases"),
+                        )
+                        nearby.extend(graph_sources)
+                        job["graph_neighbors"] = graph_sources
+                    except Exception as exc:
+                        # A partial retrieval should still receive the usual review.
+                        job.pop("nearby_cosines", None)
+                        logger.warning(
+                            "Using text and vector issue recall for job %s (%s)",
+                            job["id"],
+                            type(exc).__name__,
+                        )
                 await self.topic_history.observe_job(
                     job, claims, list(dict.fromkeys(nearby))
                 )

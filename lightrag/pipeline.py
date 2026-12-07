@@ -5865,11 +5865,18 @@ class _PipelineMixin:
                     # nodes/edges to merge — but we still need to flush the
                     # chunks_vdb / text_chunks writes (already done above)
                     # and reach PROCESSED.
-                    if getattr(self, "conflict_governance", None) is not None:
-                        await self.conflict_governance.stage(doc_id, file_path, chunks)
+                    governance = getattr(self, "conflict_governance", None)
+                    merge_manager = getattr(self, "entity_merge", None)
+                    identity_hook = {}
+                    if governance is not None:
+                        if merge_manager and not doc_process_opts.skip_kg:
+                            identity_hook["on_identity_resolved"] = partial(
+                                governance.stage_resolved, doc_id, file_path, chunks
+                            )
+                        else:
+                            await governance.stage(doc_id, file_path, chunks)
                     merge_stats = None
                     if not doc_process_opts.skip_kg:
-                        merge_manager = getattr(self, "entity_merge", None)
                         merge_func = (
                             merge_manager.merge
                             if merge_manager
@@ -5877,6 +5884,7 @@ class _PipelineMixin:
                         )
                         merge_stats = await merge_func(
                             chunk_results=chunk_results,
+                            **identity_hook,
                             knowledge_graph_inst=self.chunk_entity_relation_graph,
                             entity_vdb=self.entities_vdb,
                             relationships_vdb=self.relationships_vdb,

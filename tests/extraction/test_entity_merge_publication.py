@@ -98,6 +98,12 @@ async def test_merge_reports_lock_and_stage_times_on_success_or_error(
     manager = EntityMergeManager.__new__(EntityMergeManager)
     now = 0
     held = False
+    stage_evidence = AsyncMock()
+    original = [({"Team alias": []}, {})]
+    resolved = [({"Official team": []}, {})]
+    decisions = [
+        {"reason": "merged", "source": "Team alias", "target": "Official team"}
+    ]
     monkeypatch.setattr(entity_merge, "perf_counter", lambda: now)
 
     @asynccontextmanager
@@ -113,12 +119,15 @@ async def test_merge_reports_lock_and_stage_times_on_success_or_error(
     async def resolve(results):
         nonlocal now
         assert held
+        assert results is original
         now += 3
-        return results, [{"reason": "exact_name"}]
+        return resolved, decisions
 
     async def merge_graph(**kwargs):
         nonlocal now
         assert held
+        stage_evidence.assert_awaited_once_with(original, resolved, decisions)
+        assert kwargs["chunk_results"] is resolved
         now += 5
         if fail:
             raise RuntimeError("graph write")
@@ -133,16 +142,17 @@ async def test_merge_reports_lock_and_stage_times_on_success_or_error(
     manager.sync_candidates = publish
     monkeypatch.setattr(operate, "merge_nodes_and_edges", merge_graph)
     expected = {"lock_wait": 2, "resolve": 3, "merge_nodes_and_edges": 5}
+    kwargs = {"doc_id": "doc-42", "on_identity_resolved": stage_evidence}
     with patch.object(entity_merge.logger, "info") as log:
         if fail:
             with pytest.raises(RuntimeError, match="graph write"):
-                await manager.merge([], doc_id="doc-42")
+                await manager.merge(original, **kwargs)
             expected["lock_held"] = 8
         else:
-            stats = await manager.merge([], doc_id="doc-42")
+            stats = await manager.merge(original, **kwargs)
             expected.update(sync_candidates=7, lock_held=15)
             assert stats["timings_seconds"] == expected
-            assert stats["exact_name"] == 1
+            assert stats["merged"] == 1
 
     assert not held
     assert log.call_args.args[1:] == ("doc-42", not fail, expected)

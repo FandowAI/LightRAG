@@ -347,6 +347,54 @@ async def test_graph_supplements_issue_recall_without_expanding_company_hubs():
     graph.get_nodes_edges_batch.assert_awaited_once_with(["午餐券"])
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["basic", "enterprise", "ambiguous", "legacy"])
+async def test_staged_graph_aliases_are_reused_for_only_their_source_chunk(
+    tmp_path, mode
+):
+    from types import SimpleNamespace
+
+    from lightrag.conflict_governance.graph_recall import source_neighbors
+    from lightrag.conflict_governance.service import ConflictGovernance
+    from lightrag.conflict_governance.store import GovernanceStore
+
+    path = tmp_path / "ledger.sqlite3"
+    gov = ConflictGovernance(SimpleNamespace(), GovernanceStore(path))
+    chunks = {"a": {"content": "华东试点本月启动。"}, "b": {"content": "另有说明。"}}
+    alias, target = "华东试点", "华东门店试点"
+    original = [({alias: [{"source_id": "a"}]}, {})]
+    fragment = {"_resolution_aliases": [{"name": alias, "source_id": "a"}]}
+    if mode == "basic":
+        decisions = [{"source": alias, "target": target, "reason": "merged"}]
+        await gov.stage_resolved("doc", "doc.md", chunks, original, [], decisions)
+    elif mode != "legacy":
+        nodes = {target: [fragment]}
+        if mode == "ambiguous":
+            nodes["华东仓储试点"] = [fragment]
+        await gov.stage_resolved("doc", "doc.md", chunks, original, [(nodes, {})], [])
+    assert gov.store.take_job() is None
+    # Recovery can register the committed source with no in-memory KG results.
+    await gov.record(
+        "doc", "doc.md", {cid: row["content"] for cid, row in chunks.items()}
+    )
+    reopened = GovernanceStore(path)
+    by_chunk = {
+        job["chunk_id"]: job["subject_aliases"]
+        for job in (reopened.take_job(), reopened.take_job())
+    }
+    assert by_chunk["b"] == {}
+    claim = {"subject": alias, "quote": chunks["a"]["content"]}
+    graph = SimpleNamespace(get_nodes_batch=AsyncMock(return_value={}))
+    await source_neighbors(graph, [claim], "a", subject_aliases=by_chunk["a"])
+    if mode == "ambiguous":
+        graph.get_nodes_batch.assert_not_awaited()
+    else:
+        graph.get_nodes_batch.assert_awaited_once_with(
+            [alias if mode == "legacy" else target]
+        )
+    assert claim["subject"] == alias
+
+
 @pytest.mark.parametrize("cid", ["a-old", "a-new"])
 async def test_recovery_reconciles_complete_revised_document_after_failed_record(
     tmp_path, monkeypatch, cid

@@ -3,8 +3,11 @@
 from lightrag.constants import GRAPH_FIELD_SEP
 
 
-async def source_neighbors(graph, claims, origin):
-    subjects = list(dict.fromkeys(c["subject"] for c in claims if c.get("subject")))[:8]
+async def source_neighbors(graph, claims, origin, *, subject_aliases=None):
+    names = (c["subject"] for c in claims if c.get("subject"))
+    aliases = subject_aliases or {}
+    resolved = (aliases.get(name, name) for name in names)
+    subjects = list(dict.fromkeys(name for name in resolved if name))[:8]
     if graph is None or not subjects:
         return []
     nodes = await graph.get_nodes_batch(subjects)

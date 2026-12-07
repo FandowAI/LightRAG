@@ -2924,9 +2924,21 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     merge_manager = getattr(self, "entity_merge", None)
                     async with merge_manager.lock() if merge_manager else nullcontext():
                         if merge_manager and chunk_results:
-                            chunk_results, _ = await merge_manager.resolve(
-                                chunk_results
+                            original_results = chunk_results
+                            chunk_results, decisions = await merge_manager.resolve(
+                                original_results
                             )
+                            if getattr(self, "conflict_governance", None) is not None:
+                                from lightrag.conflict_governance.source_inventory import (
+                                    attach_subject_aliases,
+                                )
+
+                                attach_subject_aliases(
+                                    inserting_chunks,
+                                    original_results,
+                                    chunk_results,
+                                    decisions,
+                                )
                         candidate_entities, candidate_relations = (
                             collect_kg_merge_candidates(chunk_results or [])
                         )

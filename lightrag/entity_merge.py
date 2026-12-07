@@ -469,6 +469,7 @@ class EntityMergeManager:
         *,
         already_resolved: bool = False,
         timings_seconds: dict[str, float] | None = None,
+        on_identity_resolved=None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Caller must hold ``lock()`` through its write-ahead journal."""
@@ -480,6 +481,8 @@ class EntityMergeManager:
         if not already_resolved:
             with _measure_stage(timings, "resolve"):
                 resolved, decisions = await self.resolve(chunk_results)
+        if on_identity_resolved is not None:
+            await on_identity_resolved(chunk_results, resolved, decisions)
         status, status_lock = (
             kwargs.get("pipeline_status"),
             kwargs.get("pipeline_status_lock"),

@@ -24,8 +24,10 @@ import time
 import unicodedata
 from collections import defaultdict
 from itertools import zip_longest
+from numbers import Real
 from uuid import uuid4
 
+from . import scoped_claims
 from .cpt_export import CPT_DISCOVERY_RECEIPTS_SCHEMA
 from .detection import match_key
 from .issue_neighbors import BALLOT_MARKER
@@ -42,6 +44,8 @@ MAX_POSTING = 400
 MAX_TERMS_PER_CLAIM = 64
 MAX_TERMS_PER_QUERY = 96
 MAX_EXAMPLES = 2
+MAX_EXAMPLE_QUOTE = 400
+MAX_EXAMPLE_FIELD = 80
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS issue_candidates(
@@ -105,6 +109,10 @@ CREATE TABLE IF NOT EXISTS issue_jobs(
     error TEXT, created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS issue_jobs_due ON issue_jobs(state,deadline,job_id);
+CREATE TABLE IF NOT EXISTS issue_job_recall_signals(
+    job_id INTEGER PRIMARY KEY REFERENCES issue_jobs ON DELETE CASCADE,
+    signals TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS topic_supplements(
     topic_id INTEGER NOT NULL, revision INTEGER NOT NULL,
     state TEXT NOT NULL DEFAULT 'running', attempts INTEGER NOT NULL DEFAULT 0,
@@ -204,6 +212,13 @@ def _ballot_subject(db, issue_id, quote):
     return None
 
 
+def valid_cosine(value):
+    """Only finite cosine scores in their native [-1, 1] range are comparable."""
+    if isinstance(value, Real) and not isinstance(value, bool) and -1 <= value <= 1:
+        return float(value)
+    return None
+
+
 def claim_meta(claims, rows):
     """Map verified claim ids to the role/reason the extraction attached to its quote."""
     buckets = defaultdict(list)
@@ -228,7 +243,11 @@ class IssueIndex(IssueReviewMixin):
         self.store = store
         with store._db() as db:
             db.executescript(
-                SCHEMA + REVIEW_SCHEMA + NEIGHBOR_SCHEMA + CPT_DISCOVERY_RECEIPTS_SCHEMA
+                SCHEMA
+                + REVIEW_SCHEMA
+                + NEIGHBOR_SCHEMA
+                + CPT_DISCOVERY_RECEIPTS_SCHEMA
+                + scoped_claims.SCHEMA
             )
 
     # --- section: deterministic indexing
@@ -242,6 +261,7 @@ class IssueIndex(IssueReviewMixin):
     def _index_rows(self, db, rows, meta):
         touched = set()
         now = time.time()
+        rows = list(rows)
         for row in rows:
             row = dict(row)
             claim_id = row["id"]
@@ -280,7 +300,20 @@ class IssueIndex(IssueReviewMixin):
             )
             db.execute("INSERT INTO issue_indexed_claims VALUES(?,?)", (claim_id, now))
             touched.add(issue_id)
+        scoped_claims.index_sources(db, [r["id"] for r in rows], issue_terms)
         return touched
+
+    def can_scope_subjects(self, job_id, claims):
+        with self.store._db() as db:
+            return scoped_claims.can_scope(db, job_id, claims)
+
+    def scope_groups(self, rows):
+        with self.store._db() as db:
+            return scoped_claims.group_sources(db, rows)
+
+    def backfill_scopes(self, limit=500):
+        with self.store._db(write=True) as db:
+            return scoped_claims.backfill(db, limit, self._index_rows)
 
     def pending_claims(self, limit=500):
         """Committed claims the index has not seen yet, oldest first (backfill)."""
@@ -298,7 +331,9 @@ class IssueIndex(IssueReviewMixin):
                 )
             ]
 
-    def observe_job(self, job_id, doc_id, chunk_id, rows, meta, nearby, neighbours):
+    def observe_job(
+        self, job_id, doc_id, chunk_id, rows, meta, nearby, neighbours, *, signals=None
+    ):
         """Persist extraction metadata and enqueue one durable discovery job."""
         now = time.time()
         meta = {**{row["id"]: ("assertion", "") for row in rows}, **meta}
@@ -326,6 +361,11 @@ class IssueIndex(IssueReviewMixin):
                     now,
                 ),
             )
+            if signals:
+                db.execute(
+                    "INSERT OR IGNORE INTO issue_job_recall_signals(job_id,signals) VALUES(?,?)",
+                    (job_id, json.dumps(signals, allow_nan=False)),
+                )
 
     def queue_unobserved_jobs(self, limit=200):
         """Done jobs that have no discovery row yet; the restart/backfill path."""
@@ -340,9 +380,13 @@ class IssueIndex(IssueReviewMixin):
             ).rowcount
 
     # --- section: bounded recall
-    def recall(self, rows, nearby_chunks=(), limit=8):
-        """Return ``own`` candidates plus at most ``limit`` related others."""
+    def recall(
+        self, rows, nearby_chunks=(), limit=8, *, discovery_evidence=False, scoped=False
+    ):
+        """Recall a shared shortlist, plus up to three field matches per discovery claim."""
         with self.store._db() as db:
+            if scoped:
+                return self._scoped_recall(db, rows, limit)
             own_ids = []
             for row in rows:
                 found = db.execute(
@@ -367,7 +411,18 @@ class IssueIndex(IssueReviewMixin):
             terms = _interleave_unique(claim_terms)
             limited = len(terms) > MAX_TERMS_PER_QUERY
             scores = defaultdict(float)
-            for term in terms[:MAX_TERMS_PER_QUERY]:
+            field_terms = (
+                [issue_terms(row["predicate"], limit=16) for row in rows]
+                if discovery_evidence
+                else []
+            )
+            query_terms = list(
+                dict.fromkeys(
+                    terms[:MAX_TERMS_PER_QUERY] + _interleave_unique(field_terms)
+                )
+            )
+            postings_by_term = {}
+            for term in query_terms:
                 postings = db.execute(
                     "SELECT DISTINCT issue_id FROM issue_terms WHERE term=? LIMIT ?",
                     (term, MAX_POSTING + 1),
@@ -376,16 +431,48 @@ class IssueIndex(IssueReviewMixin):
                     limited = True
                     continue
                 weight = min(len(term), 12) / max(len(postings), 1)
-                for (issue_id,) in postings:
-                    if issue_id not in own_ids:
-                        scores[issue_id] += weight
+                postings_by_term[term] = [
+                    (i, weight) for (i,) in postings if i not in own_ids
+                ]
+                for i, weight in postings_by_term[term]:
+                    scores[i] += weight
             ranked = sorted(scores, key=lambda i: (-scores[i], i))[: limit + 1]
+            # A short but specific question in a mixed chunk can have no
+            # prospect of winning a slot in the aggregate lexical ranking.
+            by_field = []
+            for field in field_terms:
+                field_scores = defaultdict(float)
+                for term in field:
+                    for i, weight in postings_by_term.get(term, ()):
+                        field_scores[i] += weight
+                by_field.append(
+                    sorted(
+                        field_scores, key=lambda i: (-field_scores[i], -scores[i], i)
+                    )[:3]
+                )
+            # A precise business field may live in an older paragraph of an
+            # established issue. Bring that actual paragraph into the local pool.
+            exact = defaultdict(list)
+            if discovery_evidence:
+                for key in dict.fromkeys(match_key(dict(row)) for row in rows):
+                    for issue_id, cid in db.execute(
+                        """SELECT m.issue_id,c.id FROM claims c JOIN issue_members m
+                           ON m.claim_id=c.id WHERE c.topic=? ORDER BY c.id DESC LIMIT 32""",
+                        (key,),
+                    ):
+                        if issue_id not in own_ids and len(exact[issue_id]) < 4:
+                            exact[issue_id].append(cid)
             # A SQL IN over all neighbour IDs loses their retrieval rank. Take
             # an indexed, bounded issue list per source chunk, then share slots
             # so one dense passage cannot consume the whole semantic budget.
+            # Existing jobs and callers supply only chunk IDs. Missing scores
+            # stay unknown, including lexical candidates without a vector hit.
+            by_chunk = nearby_chunks if isinstance(nearby_chunks, dict) else {}
             neighbors = list(dict.fromkeys(nearby_chunks))
             own_json = json.dumps(own_ids)
             per_chunk = []
+            issue_cosines = defaultdict(list)
+            graph_issues = set()
             for chunk_id in neighbors[:100]:
                 hits = db.execute(
                     """SELECT DISTINCT m.issue_id FROM jobs j
@@ -396,16 +483,94 @@ class IssueIndex(IssueReviewMixin):
                     ORDER BY c.id,m.issue_id LIMIT ?""",
                     (chunk_id, own_json, limit + 1),
                 )
-                per_chunk.append([row[0] for row in hits])
+                issue_ids = [row[0] for row in hits]
+                per_chunk.append(issue_ids)
+                source = by_chunk.get(chunk_id) or {}
+                cosine = valid_cosine(source.get("cosine"))
+                for issue_id in issue_ids:
+                    issue_cosines[issue_id].append(cosine)
+                    if source.get("graph"):
+                        graph_issues.add(issue_id)
             nearby_ids = _interleave_unique(per_chunk)
-            others = _interleave_unique((ranked, nearby_ids))
+            others = _interleave_unique((exact, ranked, nearby_ids))
             limited = limited or len(neighbors) > 100 or len(others) > limit
             others = others[:limit]
+            if discovery_evidence:
+                others = list(dict.fromkeys([*others, *_interleave_unique(by_field)]))
+            signals = {}
+            for issue_id in others:
+                values = issue_cosines[issue_id]
+                signals[issue_id] = {
+                    "cosine": max(values) if values and None not in values else None,
+                    "graph": issue_id in graph_issues,
+                    "lexical": issue_id in scores,
+                }
             return {
-                "own": [self._summary(db, issue_id) for issue_id in own_ids],
-                "other": [self._summary(db, issue_id) for issue_id in others],
+                "own": [
+                    self._summary(
+                        db, issue_id, [] if discovery_evidence else None, terms
+                    )
+                    for issue_id in own_ids
+                ],
+                "other": [
+                    self._summary(
+                        db,
+                        issue_id,
+                        exact[issue_id] if discovery_evidence else None,
+                        terms,
+                    )
+                    for issue_id in others
+                ],
+                "signals": signals,
                 "truncated": limited,
             }
+
+    def _scoped_recall(self, db, rows, limit):
+        hits, pairs = scoped_claims.find_sources(db, rows, limit, issue_terms)
+        current = {r["id"]: r["_canonical_subject"] for r in rows}
+        ids = set(current).union(*(h.keys() for h in hits.values()))
+        membership = dict(
+            db.execute(
+                """SELECT claim_id,issue_id FROM issue_members
+               WHERE claim_id IN (SELECT value FROM json_each(?))""",
+                (json.dumps(sorted(ids)),),
+            )
+        )
+        own = list(
+            dict.fromkeys(membership[cid] for cid in current if cid in membership)
+        )
+        sources = defaultdict(set)
+        for cid in current:
+            if cid in membership:
+                sources[membership[cid]].add(cid)
+        by_claim = defaultdict(dict)
+        signals = defaultdict(lambda: {"scoped_pairs": {}})
+        for new, matches in hits.items():
+            for old, why in matches.items():
+                issue = membership.get(old)
+                if issue is None:
+                    continue
+                by_claim[new].setdefault(issue, None)
+                sources[issue].add(old)
+                signals[issue]["scoped_pairs"].setdefault(new, {})[old] = why
+        # Give each new question access to its nearest local candidate before
+        # spending slots on alternative issues for the same question.
+        other = [i for i in _interleave_unique(by_claim.values()) if i not in own]
+        cap = max(limit, 2 * len(current))
+        selected = own + other[:cap]
+        summaries = {
+            i: self._summary(db, i, [], scoped_sources=sources[i]) for i in selected
+        }
+        return {
+            "own": [summaries[i] for i in own],
+            "other": [summaries[i] for i in other[:cap]],
+            "signals": {i: signals[i] for i in selected},
+            "truncated": len(other) > cap,
+            "local_pairs": pairs,
+            "matched_source_ids": {
+                cid for i in selected for cid in sources[i] if cid not in current
+            },
+        }
 
     def note_recall_limit(self, issue_ids):
         with self.store._db(write=True) as db:
@@ -415,7 +580,7 @@ class IssueIndex(IssueReviewMixin):
             )
 
     @staticmethod
-    def _summary(db, issue_id):
+    def _summary(db, issue_id, exact=None, terms=(), *, scoped_sources=None):
         row = db.execute(
             "SELECT id,title,kind,status,promoted_topic FROM issue_candidates WHERE id=?",
             (issue_id,),
@@ -429,27 +594,71 @@ class IssueIndex(IssueReviewMixin):
             (issue_id,),
         ).fetchone()
         examples, seen_docs = [], set()
-        for example in db.execute(
-            """SELECT c.id,c.subject,c.predicate,c.scope,c.quote,j.doc_id,j.file_path
+        source_sql = """SELECT c.id,c.subject,c.predicate,c.value,c.scope,c.quote,j.doc_id,j.file_path
             FROM issue_members m JOIN claims c ON c.id=m.claim_id
-            JOIN jobs j ON j.id=c.job_id WHERE m.issue_id=?
-            ORDER BY m.claim_id DESC LIMIT 8""",
-            (issue_id,),
-        ):
-            if example["doc_id"] in seen_docs:
+               JOIN jobs j ON j.id=c.job_id WHERE m.issue_id=?"""
+        if scoped_sources is not None:
+            sources = db.execute(
+                """SELECT c.id,c.subject,c.predicate,c.value,c.scope,c.quote,j.doc_id,j.file_path,
+                          CASE WHEN o.confirmed=1 THEN o.object_id END AS canonical_subject
+                   FROM json_each(?) ids JOIN claims c ON c.id=ids.value
+                   JOIN issue_members m ON m.claim_id=c.id AND m.issue_id=?
+                   JOIN jobs j ON j.id=c.job_id
+                   JOIN issue_claim_objects o ON o.claim_id=c.id ORDER BY c.id DESC""",
+                (json.dumps(list(scoped_sources)), issue_id),
+            ).fetchall()
+        else:
+            sources = db.execute(
+                source_sql + " ORDER BY m.claim_id DESC LIMIT 8", (issue_id,)
+            ).fetchall()
+        if scoped_sources is None and exact is not None and members > 8:
+            # Preserve the original proposal as well as later decisions. Also
+            # look up the actual matching member, even in a long-lived issue.
+            matches = db.execute(
+                """SELECT claim_id FROM issue_terms WHERE issue_id=?
+                   AND term IN (SELECT value FROM json_each(?)) GROUP BY claim_id
+                   ORDER BY sum(min(length(term),12)) DESC,claim_id LIMIT 8""",
+                (issue_id, json.dumps(terms[:MAX_TERMS_PER_QUERY])),
+            )
+            exact = list(dict.fromkeys([*exact, *(r[0] for r in matches)]))
+            sources.extend(
+                db.execute(source_sql + " ORDER BY m.claim_id LIMIT 8", (issue_id,))
+            )
+        if exact:
+            sources[:0] = db.execute(
+                source_sql
+                + " AND c.id IN (SELECT value FROM json_each(?)) ORDER BY c.id DESC",
+                (issue_id, json.dumps(exact)),
+            ).fetchall()
+        seen_claims = set()
+        for example in sources:
+            if example["id"] in seen_claims or (
+                exact is None and example["doc_id"] in seen_docs
+            ):
                 continue
+            seen_claims.add(example["id"])
             seen_docs.add(example["doc_id"])
             examples.append(
                 {
                     "claim_id": example["id"],
-                    "quote": _clip(example["quote"], 400),
-                    "subject": _clip(example["subject"], 80),
-                    "predicate": _clip(example["predicate"], 80),
+                    "quote": _clip(example["quote"], MAX_EXAMPLE_QUOTE),
+                    "subject": _clip(example["subject"], MAX_EXAMPLE_FIELD),
+                    "predicate": _clip(example["predicate"], MAX_EXAMPLE_FIELD),
                     "scope": _clip(example["scope"], 140),
                     "file": _clip(example["file_path"], 140),
+                    **(
+                        {"_canonical_subject": example["canonical_subject"]}
+                        if scoped_sources is not None and example["canonical_subject"]
+                        else {}
+                    ),
+                    **(
+                        {"value": _clip(example["value"], 160)}
+                        if exact is not None
+                        else {}
+                    ),
                 }
             )
-            if len(examples) == MAX_EXAMPLES:
+            if exact is None and len(examples) == MAX_EXAMPLES:
                 break
         return {
             "id": row["id"],
@@ -545,7 +754,9 @@ class IssueIndex(IssueReviewMixin):
                 (now, self.max_attempts),
             )
             row = db.execute(
-                """SELECT * FROM issue_jobs WHERE ((state='queued'
+                """SELECT q.*,s.signals AS recall_signals,
+                (SELECT j.text FROM jobs j WHERE j.id=q.job_id) AS source_text FROM issue_jobs q
+                LEFT JOIN issue_job_recall_signals s USING(job_id) WHERE ((state='queued'
                 AND attempts<:cap) OR state='running') AND deadline<=:now
                 ORDER BY job_id LIMIT 1""",
                 {"cap": self.max_attempts, "now": now},
@@ -939,6 +1150,46 @@ class IssueIndex(IssueReviewMixin):
             ),
         }
 
+    @staticmethod
+    def _eligible_supplements(db, topic_id, claim_ids):
+        if not claim_ids:
+            return []
+        # Semantic similarity cannot override a separate or unresolved identity
+        # decision, an explicit exclusion, or the topic's organizational scope.
+        eligible = db.execute(
+            """SELECT c.id,c.scope FROM json_each(?) cid JOIN claims c ON c.id=cid.value
+               WHERE NOT EXISTS (SELECT 1 FROM history_members m WHERE m.topic_id=?
+                   AND m.claim_id=c.id AND m.selected IN (0,1))
+               AND NOT EXISTS (SELECT 1 FROM issue_membership_reviews r
+               WHERE r.claim_id=c.id AND (r.status!='joined' OR NOT EXISTS (
+                   SELECT 1 FROM issue_candidates i WHERE i.id=r.chosen AND i.promoted_topic=?)))
+               AND NOT EXISTS (SELECT 1 FROM issue_members m JOIN issue_candidates i ON i.id=m.issue_id
+                   WHERE m.claim_id=c.id AND i.status='promoted' AND i.promoted_topic!=?)
+               ORDER BY cid.key""",
+            (json.dumps(claim_ids), topic_id, topic_id, topic_id),
+        ).fetchall()
+        if not eligible:
+            return []
+        scopes = [
+            r[0]
+            for r in db.execute(
+                """SELECT DISTINCT c.scope FROM history_members m JOIN claims c ON c.id=m.claim_id
+                WHERE m.topic_id=? AND m.selected=1 AND c.scope!=''""",
+                (topic_id,),
+            )
+        ]
+        return [
+            cid for cid, scope in eligible
+            if not any(distinct_organizational_scope(scope, s) for s in scopes)
+        ]
+
+    def supplement_sources(self, topic_id, claim_ids):
+        """Read only matched original quotes that this topic can still accept."""
+        with self.store._db() as db:
+            ids = self._eligible_supplements(db, topic_id, claim_ids)
+        sources = {r["id"]: r for r in self.verified_claims(ids)}
+        return [sources[cid] for cid in ids if cid in sources]
+
     def topic_supplement_needed(self, topic_id, revision):
         with self.store._db() as db:
             return not db.execute(
@@ -956,33 +1207,8 @@ class IssueIndex(IssueReviewMixin):
                 (topic_id, revision, token, time.time()),
             ).fetchone():
                 return False
-            # A semantic hit cannot bypass an unresolved or explicit human
-            # identity decision by entering through the writer's supplement.
-            eligible = db.execute(
-                """SELECT c.id,c.scope FROM json_each(?) cid JOIN claims c ON c.id=cid.value
-                   WHERE NOT EXISTS (SELECT 1 FROM issue_membership_reviews r
-                   WHERE r.claim_id=cid.value AND (r.status!='joined' OR NOT EXISTS(
-                       SELECT 1 FROM issue_candidates i WHERE i.id=r.chosen AND i.promoted_topic=?)))
-                   AND NOT EXISTS (SELECT 1 FROM issue_members m JOIN issue_candidates i ON i.id=m.issue_id
-                       WHERE m.claim_id=cid.value AND i.status='promoted' AND i.promoted_topic!=?)""",
-                (json.dumps(claim_ids), topic_id, topic_id),
-            ).fetchall()
-            scopes = [
-                r[0]
-                for r in db.execute(
-                    """SELECT DISTINCT c.scope FROM history_members m JOIN claims c ON c.id=m.claim_id
-                   WHERE m.topic_id=? AND m.selected=1 AND c.scope!=''""",
-                    (topic_id,),
-                )
-            ]
             self.store._offer(
-                db,
-                topic_id,
-                [
-                    cid
-                    for cid, scope in eligible
-                    if not any(distinct_organizational_scope(scope, s) for s in scopes)
-                ],
+                db, topic_id, self._eligible_supplements(db, topic_id, claim_ids)
             )
             current = db.execute(
                 "SELECT revision FROM history_topics WHERE id=?", (topic_id,)
