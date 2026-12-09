@@ -6,7 +6,6 @@ from weakref import WeakValueDictionary
 
 from lightrag.utils import get_env_value
 
-
 _LIMITERS = WeakValueDictionary()
 
 
@@ -47,7 +46,7 @@ class GovernanceCompletion:
             raise ValueError(f"{name} is required when the governance model is enabled")
         return value
 
-    async def complete(self, prompt):
+    async def complete(self, prompt, *, max_tokens=None):
         # Each API worker runs one event loop. Workspaces using the same
         # endpoint on that worker share slots; idle loops are not retained.
         key = (asyncio.get_running_loop(), self.base_url.rstrip("/"), self.concurrency)
@@ -62,4 +61,5 @@ class GovernanceCompletion:
                 api_key=self._api_key,
                 timeout=self.timeout,
                 stream=False,
+                **({"max_tokens": max_tokens} if max_tokens is not None else {}),
             )

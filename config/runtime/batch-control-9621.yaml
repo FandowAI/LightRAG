@@ -2,6 +2,21 @@ version: 1
 config_root: /root/MasterRAG/runtime/source-batch-control/9621/config
 runtime_root: /root/MasterRAG/runtime/source-batch-control/9621/runtime
 workspace_profile_file: /root/MasterRAG/LightRAG/config/runtime/workspace-profile-9621.yaml
+provider_limits:
+  embedding_resources:
+    workspace-embedding-8b:
+      max_concurrent: 20
+      endpoints: [http://127.0.0.1:9622/v1]
+    workspace-embedding-small:
+      max_concurrent: 20
+      endpoints: [http://127.0.0.1:9623/v1]
+    windows-embedding-small:
+      max_concurrent: 2
+      endpoints: [http://10.17.84.16:18081/v1/embedding]
+    windows-embedding-fp8:
+      max_concurrent: 1
+      endpoints:
+        - http://10.17.84.16:18082/v1/embedding
 ui_directory: /root/MasterRAG/LightRAG/lightrag/api/webui
 recipe_file: /root/MasterRAG/runtime/source-batch-control/9621/recipe.yaml
 rag: {}

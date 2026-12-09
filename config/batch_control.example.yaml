@@ -28,6 +28,11 @@ provider_limits:
     default_output_tokens: 8192
     queue_timeout_seconds: 900
   endpoints: {}
+  # List all routes that reach the same embedding instance/GPU in one group.
+  # embedding_resources:
+  #   embedding-gpu:
+  #     max_concurrent: 1
+  #     endpoints: [https://gpu.example/v1, https://gpu-alias.example/v1/embedding]
   # endpoints:
   #   https://provider.example/v1:
   #     max_concurrent: 20

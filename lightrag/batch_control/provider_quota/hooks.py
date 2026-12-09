@@ -1,14 +1,14 @@
 """Admit each provider attempt and retain its slot until the response is closed."""
 
 import asyncio
-from contextvars import ContextVar
 import json
 import time
+from contextvars import ContextVar
 
 if __package__:
-    from .core import QuotaError, QuotaStore, endpoint
+    from .core import QuotaError, QuotaStore, embedding_backend, endpoint, is_embedding
 else:
-    from core import QuotaError, QuotaStore, endpoint
+    from core import QuotaError, QuotaStore, embedding_backend, endpoint, is_embedding
 
 TASK = ContextVar("provider_admission_task", default=None)
 
@@ -76,9 +76,20 @@ class Admission:
         self.store = QuotaStore(spec["registry"])
         self.store.ready()
         self.endpoints = {endpoint(value) for value in spec["endpoints"]}
+        self.embedding_backends = {embedding_backend(url) for url in self.endpoints}
+        self.embedding_only = spec.get("embedding_only", False)
+
+    def owns(self, url):
+        if is_embedding(url):
+            return embedding_backend(url) in self.embedding_backends
+        if self.embedding_only:
+            return False
+        return endpoint(url) in self.endpoints
 
     def prepare(self, url, headers, content):
-        known = endpoint(url) in self.endpoints
+        known = self.owns(url)
+        if self.embedding_only and not known:
+            return None
         try:
             payload = json.loads(content)
         except (ValueError, UnicodeError, TypeError):
@@ -103,7 +114,7 @@ class Admission:
         if not isinstance(payload, dict):
             raise QuotaError("Model request must be an object")
         policy = self.store.limits(url)
-        embedding = str(url).split("?", 1)[0].rstrip("/").endswith("/embeddings")
+        embedding = is_embedding(url)
         output = 0
         changed = False
         if not embedding:
@@ -202,6 +213,9 @@ def install_httpx(spec):
             raise QuotaError("A process cannot change its provider admission owner")
         return spec
     admission = Admission(spec)
+    # httpx marks Response.is_closed before it awaits the stream close. Keep
+    # repairs alive even if that response is discarded or closed a second time.
+    repairs = set()
 
     class Stream(httpx.AsyncByteStream):
         def __init__(self, inner, identity, headers):
@@ -209,33 +223,68 @@ def install_httpx(spec):
             self.usage = Usage(
                 headers.get("content-type", "").startswith("text/event-stream")
             )
+            self.transport_closed = False
+            self.ledger_finished = False
             self.closed = False
+            self.close_lock = asyncio.Lock()
+            self.repairing = False
 
         async def __aiter__(self):
             async for chunk in self.inner:
                 self.usage.feed(chunk)
                 yield chunk
 
-        async def aclose(self):
-            if self.closed:
-                return
-            pending = asyncio.create_task(self.inner.aclose())
-            cancelled = False
-            while not pending.done():
+        async def _finish(self):
+            async with self.close_lock:
+                if self.ledger_finished:
+                    return
+                if not self.transport_closed:
+                    await self.inner.aclose()
+                    self.transport_closed = True
+                await asyncio.to_thread(
+                    admission.store.finish, self.identity, tokens=self.usage.finish()
+                )
+                self.ledger_finished = self.closed = True
+
+        async def _repair(self):
+            delay = 0.25
+            while not self.closed:
+                await asyncio.sleep(delay)
                 try:
-                    await asyncio.shield(pending)
-                except asyncio.CancelledError:
-                    cancelled = True
-            pending.result()
-            admission.store.finish(self.identity, tokens=self.usage.finish())
-            self.closed = True
+                    await self._finish()
+                except Exception:  # noqa: BLE001 - httpx transports can raise custom close errors
+                    # Retain the slot until the transport and the ledger
+                    # acknowledge completion. Never replay the provider call.
+                    delay = min(30, delay * 2)
+
+        async def aclose(self):
+            if self.ledger_finished:
+                return
+            cancelled = False
+            pending = asyncio.create_task(self._finish())
+            try:
+                while not pending.done():
+                    try:
+                        await asyncio.shield(pending)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                pending.result()
+            except (Exception, asyncio.CancelledError):
+                if not self.repairing:
+                    self.repairing = True
+                    repair = asyncio.create_task(self._repair())
+                    repairs.add(repair)
+                    repair.add_done_callback(repairs.discard)
+                raise
             if cancelled:
                 raise asyncio.CancelledError
 
     async def send(client, request):
         if request.method != "POST":
             return await previous(client, request)
-        known = endpoint(str(request.url)) in admission.endpoints
+        known = admission.owns(str(request.url))
+        if admission.embedding_only and not known:
+            return await previous(client, request)
         if not known and "application/json" not in request.headers.get(
             "content-type", ""
         ):
@@ -301,7 +350,7 @@ def install_requests(spec):
     def send(session, request, **kwargs):
         if request.method != "POST":
             return previous(session, request, **kwargs)
-        known = endpoint(request.url) in admission.endpoints
+        known = admission.owns(request.url)
         if not known and "application/json" not in request.headers.get(
             "content-type", ""
         ):

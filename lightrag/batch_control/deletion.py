@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import sqlite3
+import time
 
 from .paths import milvus_workspace_name
 
@@ -55,7 +56,7 @@ def _delete_vectors(workspace: str) -> int:
         connections.disconnect("batch-delete")
 
 
-def _delete_registry(paths, batch_id: str) -> None:
+def _delete_registry(paths, batch_id: str, *, now: float | None = None) -> None:
     registry = paths.registry
     with sqlite3.connect(registry) as db:
         db.execute("BEGIN IMMEDIATE")
@@ -73,12 +74,31 @@ def _delete_registry(paths, batch_id: str) -> None:
 
     quota = paths.runtime_root / "batch-control" / "provider-quota.sqlite3"
     if quota.is_file():
+        from .provider_quota.core import ROLLING_WINDOW_SECONDS
+
+        cutoff = (time.time() if now is None else now) - ROLLING_WINDOW_SECONDS
         with sqlite3.connect(quota) as db:
-            if db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_requests'"
-            ).fetchone():
-                db.execute("DELETE FROM provider_requests WHERE batch=?", (batch_id,))
-                db.commit()
+            db.execute("BEGIN IMMEDIATE")
+            tables = {
+                row[0]
+                for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            if "provider_requests" in tables:
+                # Keep requests that may still be billed: active calls and any
+                # terminal detail inside the rolling RPM/TPM window. They settle
+                # through their own finish, then the periodic reclamation archives
+                # and removes them under the normal retention policy.
+                db.execute(
+                    "DELETE FROM provider_requests WHERE batch=? AND state IN "
+                    "('finished','cancelled','rejected','orphaned') "
+                    "AND COALESCE(finished,created)<? AND (granted IS NULL OR granted<?)",
+                    (batch_id, cutoff, cutoff),
+                )
+            if "provider_history" in tables:
+                db.execute("DELETE FROM provider_history WHERE batch=?", (batch_id,))
+            db.commit()
 
 
 def _delete_files(paths, owner: dict) -> None:
@@ -106,12 +126,12 @@ def _delete_files(paths, owner: dict) -> None:
             path.unlink()
 
 
-def delete_batch_resources(control, owner: dict) -> dict:
+def delete_batch_resources(control, owner: dict, *, now: float | None = None) -> dict:
     """Delete external stores, registry rows, and files for one stopped batch."""
 
     graph_nodes = _delete_graph(owner["workspace"])
     vector_collections = _delete_vectors(milvus_workspace_name(owner["workspace"]))
-    _delete_registry(control.paths, owner["id"])
+    _delete_registry(control.paths, owner["id"], now=now)
     _delete_files(control.paths, owner)
     return {
         "batch": owner["id"],

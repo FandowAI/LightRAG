@@ -5,8 +5,18 @@ import re
 import time
 from uuid import uuid4
 
+from .generation_store import (
+    FROZEN_MEMBERS,
+    GenerationStoreMixin,
+    generation_lease,
+    validated_page,
+)
+from .generation_store import (
+    SCHEMA as GENERATION_SCHEMA,
+)
 from .publication_search import published_paragraph, search_publications
-from .topic_corrections import SCHEMA as CORRECTION_SCHEMA, corrections_for
+from .topic_corrections import SCHEMA as CORRECTION_SCHEMA
+from .topic_corrections import corrections_for
 
 TOPIC_SCHEMA = (
     """
@@ -124,6 +134,15 @@ JOIN history_members l ON l.claim_id=c.lhs JOIN history_members r ON r.claim_id=
 AND r.topic_id=l.topic_id WHERE l.selected=1 AND r.selected=1);
 DROP TABLE legacy_reopen;
 INSERT OR IGNORE INTO history_migrations(name) VALUES('verification_v1');
+CREATE TABLE IF NOT EXISTS history_generation_rebuild(
+    topic_id INTEGER PRIMARY KEY REFERENCES history_topics ON DELETE CASCADE
+);
+-- On upgrades from before the publication member ledger, the backfill below
+-- can infer coverage from today's selections. Rebuild that first edition from
+-- original evidence before using it as an incremental base.
+INSERT OR IGNORE INTO history_generation_rebuild SELECT DISTINCT topic_id
+FROM history_publications WHERE valid=1 AND NOT EXISTS (
+    SELECT 1 FROM history_migrations WHERE name='publication_members');
 INSERT OR IGNORE INTO history_publication_members(topic_id,revision,claim_id)
 SELECT p.topic_id,p.revision,m.claim_id FROM history_publications p
 JOIN history_members m ON m.topic_id=p.topic_id AND m.selected=1
@@ -156,6 +175,7 @@ INSERT OR IGNORE INTO history_migrations(name) VALUES('rewrite_links');
 COMMIT;
 """
     + CORRECTION_SCHEMA
+    + GENERATION_SCHEMA
 )
 
 # Source context helps distinguish a retrospective date from a meeting date.
@@ -275,6 +295,20 @@ def _human_findings(db, topic_id):
     )
 
 
+def _apply_findings(checked, findings):
+    for finding in findings:
+        lhs, rhs, conclusion = finding
+        checked.setdefault("operator_findings", []).append(dict(finding))
+        if not any(line["text"] == conclusion for line in checked["sentences"]):
+            checked["sentences"].append(
+                {"text": conclusion, "evidence_ids": [lhs, rhs]}
+            )
+        if "unverified_pairs" in checked:
+            checked["unverified_pairs"] = [
+                p for p in checked["unverified_pairs"] if p != [lhs, rhs]
+            ]
+
+
 def _cover_topic_chunks(db, topic_id):
     # Preserve the raw ID even if the claim or job is later deleted. A stale
     # vector/graph hit then remains masked while sources are being rebuilt.
@@ -289,6 +323,22 @@ def _cover_topic_chunks(db, topic_id):
         """INSERT OR IGNORE INTO history_rewrite_links(chunk_id,topic_id,claim_id)
         SELECT chunk_id,topic_id,claim_id FROM history_matching_neighbors WHERE topic_id=?""",
         (topic_id,),
+    )
+
+
+def _cover_added_chunks(db, topic_id, ids_sql, params):
+    db.execute(
+        f"""INSERT OR IGNORE INTO history_rewrite_links(chunk_id,topic_id,claim_id)
+        SELECT j.chunk_id,m.topic_id,m.claim_id FROM history_members m
+        JOIN claims c ON c.id=m.claim_id JOIN jobs j ON j.id=c.job_id
+        WHERE m.topic_id=? AND m.selected=1 AND m.claim_id IN ({ids_sql})""",
+        (topic_id, *params),
+    )
+    db.execute(
+        f"""INSERT OR IGNORE INTO history_rewrite_links(chunk_id,topic_id,claim_id)
+        SELECT chunk_id,topic_id,claim_id FROM history_matching_neighbors WHERE topic_id=?
+        AND claim_id IN ({ids_sql})""",
+        (topic_id, *params),
     )
 
 
@@ -316,12 +366,39 @@ def _reopen_verifications(db, topic_id, retaining=()):
             )
 
 
-def _invalidate(db, topic_id, *, revoke=True):
+def _invalidate(db, topic_id, *, revoke=True, appended=None):
     """Fence stale writers. Withdrawals/exclusions also revoke the active edition."""
     if db.execute(
         "SELECT 1 FROM history_rewrite_chunks WHERE topic_id=? LIMIT 1", (topic_id,)
     ).fetchone():
-        _cover_topic_chunks(db, topic_id)
+        if appended is None:
+            _cover_topic_chunks(db, topic_id)
+        else:
+            _cover_added_chunks(
+                db,
+                topic_id,
+                "SELECT value FROM json_each(?)",
+                (json.dumps(list(appended)),),
+            )
+    if (
+        appended is not None
+        and db.execute(
+            "SELECT 1 FROM history_generation WHERE topic_id=?", (topic_id,)
+        ).fetchone()
+    ):
+        # Advance the editable topic revision and keep the in-flight edition's
+        # independent lease. Finalization will queue exactly one successor.
+        db.execute(
+            """UPDATE history_topics SET revision=revision+1,dirty=1,draft=NULL,
+            state=CASE WHEN state='running' THEN state ELSE 'queued' END,error=NULL WHERE id=?""",
+            (topic_id,),
+        )
+        return
+    db.execute("DELETE FROM history_generation WHERE topic_id=?", (topic_id,))
+    if appended is None:
+        db.execute(
+            "INSERT OR IGNORE INTO history_generation_rebuild VALUES(?)", (topic_id,)
+        )
     db.execute(
         """UPDATE history_topics SET revision=revision+1, dirty=1, draft=NULL,
         state=CASE WHEN EXISTS(SELECT 1 FROM history_members WHERE topic_id=? AND selected=1)
@@ -343,23 +420,33 @@ def _check_revision(topic, revision):
         raise ValueError("Topic changed; reload its sources and revision")
 
 
-def _publish_saved_report(db, topic_id, actor, approve_current, origin):
+def _publish_saved_report(
+    db, topic_id, actor, approve_current, origin, *, frozen=False
+):
     # Ingesting additional evidence leaves the old narrative searchable until
     # a replacement commits. A human policy approval only carries across the
     # identical source set.
     current_revision = None
+    publication_members = (
+        FROZEN_MEMBERS
+        if frozen
+        else ("SELECT claim_id FROM history_members WHERE topic_id=:tid AND selected=1")
+    )
     if origin != "human":
         previous = db.execute(
-            """SELECT CASE WHEN p.approve_current THEN p.revision ELSE a.current_revision END
+            f"""WITH members AS ({publication_members})
+            SELECT CASE WHEN p.approve_current THEN p.revision ELSE a.current_revision END
             FROM history_publications p LEFT JOIN history_auto_saves a USING(topic_id,revision)
-            WHERE p.topic_id=? AND p.valid=1 AND NOT EXISTS (
-                SELECT claim_id FROM history_members WHERE topic_id=p.topic_id AND selected=1
+            WHERE p.topic_id=:tid AND p.valid=1
+            AND NOT EXISTS (SELECT 1 FROM history_generation_rebuild WHERE topic_id=:tid)
+            AND NOT EXISTS (
+                SELECT claim_id FROM members
                 EXCEPT SELECT claim_id FROM history_publication_members
                        WHERE topic_id=p.topic_id AND revision=p.revision)
             AND NOT EXISTS (
                 SELECT claim_id FROM history_publication_members WHERE topic_id=p.topic_id AND revision=p.revision
-                EXCEPT SELECT claim_id FROM history_members WHERE topic_id=p.topic_id AND selected=1)""",
-            (topic_id,),
+                EXCEPT SELECT claim_id FROM members)""",
+            {"tid": topic_id},
         ).fetchone()
         if previous:
             current_revision = previous[0]
@@ -386,11 +473,12 @@ def _publish_saved_report(db, topic_id, actor, approve_current, origin):
         },
     )
     db.execute(
-        """INSERT INTO history_publication_members(topic_id,revision,claim_id)
-        SELECT t.id,t.revision,m.claim_id FROM history_topics t JOIN history_members m
-        ON m.topic_id=t.id WHERE t.id=? AND m.selected=1""",
-        (topic_id,),
+        f"""WITH members AS ({publication_members})
+        INSERT INTO history_publication_members(topic_id,revision,claim_id)
+        SELECT t.id,t.revision,m.claim_id FROM history_topics t CROSS JOIN members m WHERE t.id=:tid""",
+        {"tid": topic_id},
     )
+    db.execute("DELETE FROM history_generation_rebuild WHERE topic_id=?", (topic_id,))
     if origin != "human":
         db.execute(
             """INSERT INTO history_auto_saves(topic_id,revision,origin,current_revision)
@@ -399,7 +487,7 @@ def _publish_saved_report(db, topic_id, actor, approve_current, origin):
         )
 
 
-class TopicStoreMixin:
+class TopicStoreMixin(GenerationStoreMixin):
     def topic_from_case(self, case_id):
         """Atomically reuse an associated topic or enqueue a new case-based topic."""
         with self._db(write=True) as db:
@@ -516,7 +604,9 @@ class TopicStoreMixin:
         with self._db(write=True) as db:
             topic = _topic(db, topic_id)
             _check_revision(topic, topic["revision"] if revision is None else revision)
-            if {m["id"] for m in topic["members"]} != set(ids):
+            old_ids = {m["id"] for m in topic["members"]}
+            new_ids = set(ids)
+            if old_ids != new_ids:
                 for claim_id in ids:
                     if not db.execute(
                         "SELECT 1 FROM claims WHERE id=?", (claim_id,)
@@ -535,7 +625,8 @@ class TopicStoreMixin:
                 _invalidate(
                     db,
                     topic_id,
-                    revoke=bool({m["id"] for m in topic["members"]} - set(ids)),
+                    revoke=not old_ids.issubset(new_ids),
+                    appended=new_ids - old_ids if old_ids.issubset(new_ids) else None,
                 )
             return _topic(db, topic_id)
 
@@ -546,13 +637,14 @@ class TopicStoreMixin:
             (topic_id,),
         ).fetchone():
             return
+        claim_ids = list(claim_ids)
         added = db.executemany(
             """INSERT OR IGNORE INTO history_members
                SELECT ?,id,1,? FROM claims WHERE id=?""",
             ((topic_id, int(anchor), cid) for cid in claim_ids),
         ).rowcount
         if added:
-            _invalidate(db, topic_id, revoke=False)
+            _invalidate(db, topic_id, revoke=False, appended=claim_ids)
 
     def offer_topic_claims(self, topic_id, claim_ids):
         with self._db(write=True) as db:
@@ -681,30 +773,38 @@ class TopicStoreMixin:
             )
             return _topic(db, topic_id)
 
+    def _take_generation_lease(self, db, max_concurrent):
+        now = time.time()
+        if (
+            db.execute(
+                "SELECT count(*) FROM history_topics WHERE state='running' AND deadline>?",
+                (now,),
+            ).fetchone()[0]
+            >= max_concurrent
+        ):
+            return None
+        row = db.execute(
+            """SELECT id FROM history_topics WHERE state='queued'
+                OR (state='running' AND deadline<=?) ORDER BY id LIMIT 1""",
+            (now,),
+        ).fetchone()
+        if row is None:
+            return None
+        token = uuid4().hex
+        db.execute(
+            "UPDATE history_topics SET state='running',token=?,deadline=? WHERE id=?",
+            (token, now + self.lease_seconds, row[0]),
+        )
+        return row[0], token
+
     def take_topic_generation(self, max_concurrent=1):
         with self._db(write=True) as db:
-            now = time.time()
-            if (
-                db.execute(
-                    "SELECT count(*) FROM history_topics WHERE state='running' AND deadline>?",
-                    (now,),
-                ).fetchone()[0]
-                >= max_concurrent
-            ):
+            lease = self._take_generation_lease(db, max_concurrent)
+            if lease is None:
                 return None
-            row = db.execute(
-                """SELECT id FROM history_topics WHERE state='queued'
-                OR (state='running' AND deadline<=?) ORDER BY id LIMIT 1""",
-                (now,),
-            ).fetchone()
-            if row is None:
-                return None
-            token = uuid4().hex
-            db.execute(
-                "UPDATE history_topics SET state='running',token=?,deadline=? WHERE id=?",
-                (token, now + self.lease_seconds, row[0]),
-            )
-            return _topic(db, row[0]), token
+            topic_id, token = lease
+            db.execute("DELETE FROM history_generation WHERE topic_id=?", (topic_id,))
+            return _topic(db, topic_id), token
 
     def renew_topic_generation(self, topic_id, token):
         now = time.time()
@@ -719,15 +819,42 @@ class TopicStoreMixin:
 
     def finish_topic_generation(self, topic_id, revision, token, report):
         with self._db(write=True) as db:
-            if not db.execute(
-                """SELECT 1 FROM history_topics WHERE id=? AND revision=?
-                    AND token=? AND deadline>?""",
-                (topic_id, revision, token, time.time()),
-            ).fetchone():
+            if not generation_lease(db, topic_id, revision, token):
                 return False
-            self._save_draft(db, topic_id, report)
-            _publish_saved_report(db, topic_id, "AI 自动改写", False, "ai")
-            self._close_publication_cases(db, topic_id, "AI 自动改写")
+            snapshot = db.execute(
+                """SELECT g.*,t.revision!=g.revision followup FROM history_generation g
+                JOIN history_topics t ON t.id=g.topic_id WHERE g.topic_id=?""",
+                (topic_id,),
+            ).fetchone()
+            if snapshot and snapshot["has_more"]:
+                raise ValueError(
+                    "Cannot publish a generation with unread evidence pages"
+                )
+            unchanged = (
+                snapshot
+                and snapshot["base_revision"] is not None
+                and snapshot["page_job"] == 0
+            )
+            if unchanged:
+                db.execute(
+                    """UPDATE history_topics SET draft=(SELECT report FROM history_publications
+                    WHERE topic_id=? AND valid=1),dirty=0,state='ready',token=NULL,deadline=0,error=NULL
+                    WHERE id=?""",
+                    (topic_id, topic_id),
+                )
+            else:
+                self._save_draft(db, topic_id, report, snapshot=snapshot)
+                _publish_saved_report(
+                    db, topic_id, "AI 自动改写", False, "ai", frozen=bool(snapshot)
+                )
+                self._close_publication_cases(db, topic_id, "AI 自动改写")
+            db.execute("DELETE FROM history_generation WHERE topic_id=?", (topic_id,))
+            if snapshot and snapshot["followup"]:
+                db.execute(
+                    """UPDATE history_topics SET revision=revision+1,dirty=1,draft=NULL,state='queued'
+                       WHERE id=?""",
+                    (topic_id,),
+                )
             return True
 
     def _close_publication_cases(self, db, topic_id, actor):
@@ -811,6 +938,13 @@ class TopicStoreMixin:
         db.execute(
             "INSERT OR IGNORE INTO history_manual_cases VALUES(?)", (case["id"],)
         )
+        rows = db.execute(
+            """SELECT l.topic_id FROM history_members l JOIN history_members r USING(topic_id)
+               WHERE l.claim_id=? AND r.claim_id=? AND l.selected=1 AND r.selected=1""",
+            (case["lhs"], case["rhs"]),
+        ).fetchall()
+        for row in rows:
+            _invalidate(db, row["topic_id"], revoke=False)
         if action not in ("choose_left", "choose_right", "merge"):
             return
         if action == "merge":
@@ -825,11 +959,6 @@ class TopicStoreMixin:
             "INSERT OR REPLACE INTO history_human_findings VALUES(?,?)",
             (case["id"], conclusion),
         )
-        rows = db.execute(
-            """SELECT l.topic_id FROM history_members l JOIN history_members r USING(topic_id)
-               WHERE l.claim_id=? AND r.claim_id=? AND l.selected=1 AND r.selected=1""",
-            (case["lhs"], case["rhs"]),
-        ).fetchall()
         if not rows:
             pair = (case["lhs"], case["rhs"])
             # A manual verdict on this specific pair warrants a paragraph even
@@ -854,11 +983,6 @@ class TopicStoreMixin:
                     "INSERT INTO history_topics(title) VALUES(?)", (title,)
                 ).lastrowid
                 self._offer(db, tid, pair)
-            return
-        for row in rows:
-            # Edits may be in flight with a different evidence set. Never bless
-            # the stale draft by resaving it against a new revision.
-            _invalidate(db, row["topic_id"], revoke=False)
 
     def reconcile_topic_decisions(self):
         """Drain durable publication receipts without scanning the whole corpus."""
@@ -875,31 +999,35 @@ class TopicStoreMixin:
 
     def fail_topic_generation(self, topic_id, revision, token, error):
         with self._db(write=True) as db:
+            if not generation_lease(db, topic_id, revision, token):
+                return False
             return bool(
                 db.execute(
                     """UPDATE history_topics SET state='failed',error=?,token=NULL,deadline=0
-                WHERE id=? AND revision=? AND token=? AND deadline>?""",
-                    (str(error)[:500], topic_id, revision, token, time.time()),
+                WHERE id=?""",
+                    (str(error)[:500], topic_id),
                 ).rowcount
             )
 
-    def _save_draft(self, db, topic_id, report):
+    def _save_draft(self, db, topic_id, report, *, snapshot=None):
         from .topic_writer import validate_topic_report
 
-        members = [dict(r) for r in db.execute(_MEMBERS, (topic_id,))]
-        checked = validate_topic_report(report, members)
-        for finding in _human_findings(db, topic_id):
-            lhs, rhs, conclusion = finding
-            checked.setdefault("operator_findings", []).append(dict(finding))
-            if not any(line["text"] == conclusion for line in checked["sentences"]):
-                checked["sentences"].append(
-                    {"text": conclusion, "evidence_ids": [lhs, rhs]}
-                )
-            if "unverified_pairs" in checked:
-                checked["unverified_pairs"] = [
-                    p for p in checked["unverified_pairs"] if p != [lhs, rhs]
-                ]
-        _cover_topic_chunks(db, topic_id)
+        if snapshot:
+            checked = validated_page(
+                db, topic_id, report, (snapshot["page_job"], snapshot["page_claim"])
+            )
+            _cover_added_chunks(
+                db,
+                topic_id,
+                "SELECT claim_id FROM history_generation_rows WHERE topic_id=?",
+                (topic_id,),
+            )
+        else:
+            db.execute("DELETE FROM history_generation WHERE topic_id=?", (topic_id,))
+            members = [dict(r) for r in db.execute(_MEMBERS, (topic_id,))]
+            checked = validate_topic_report(report, members)
+            _apply_findings(checked, _human_findings(db, topic_id))
+            _cover_topic_chunks(db, topic_id)
         db.execute(
             """UPDATE history_topics SET draft=?,revision=revision+1,dirty=0,
             state='ready',error=NULL,token=NULL,deadline=0 WHERE id=?""",

@@ -1199,26 +1199,33 @@ class IssueIndex(IssueReviewMixin):
             ).fetchone()
 
     def complete_supplement(self, topic_id, revision, token, claim_ids):
-        """Apply only to the original leased edition; a new revision gets a fresh writer."""
+        """Record selection for this lease without starving a multi-page edition."""
+        from .generation_store import generation_lease, restart_supplemented_generation
+
         with self.store._db(write=True) as db:
-            if not db.execute(
-                """SELECT 1 FROM history_topics WHERE id=? AND revision=?
-                AND state='running' AND token=? AND deadline>?""",
-                (topic_id, revision, token, time.time()),
-            ).fetchone():
+            if not generation_lease(db, topic_id, revision, token):
                 return False
+            before = db.execute(
+                "SELECT revision FROM history_topics WHERE id=?", (topic_id,)
+            ).fetchone()[0]
             self.store._offer(
                 db, topic_id, self._eligible_supplements(db, topic_id, claim_ids)
             )
             current = db.execute(
                 "SELECT revision FROM history_topics WHERE id=?", (topic_id,)
             ).fetchone()[0]
-            db.execute(
+            added = current != before
+            completed = [revision]
+            if added and before == revision:
+                completed.append(current)
+            db.executemany(
                 """INSERT OR REPLACE INTO topic_supplements(topic_id,revision,state,attempts,updated_at)
-                    VALUES(?,?,'done',1,?)""",
-                (topic_id, current, time.time()),
+                VALUES(?,?,'done',1,?)""",
+                ((topic_id, rev, time.time()) for rev in completed),
             )
-            return revision == current
+            if added and restart_supplemented_generation(db, topic_id):
+                return False
+            return bool(generation_lease(db, topic_id, revision, token))
 
     def promote(self, issue_id, min_docs, job=None):
         """Publish a complete source-membership handoff in one SQLite transaction."""

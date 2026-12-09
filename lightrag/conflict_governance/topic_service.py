@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 from collections import defaultdict, deque
+from functools import partial
 
 from lightrag.constants import DEFAULT_PROCESSING_PRIORITY
 from lightrag.utils import (
@@ -328,6 +329,15 @@ class TopicHistoryService:
         self.generation_concurrency = max(
             1, min(writer_limit, get_env_value("KNOWLEDGE_TOPIC_WORKERS", 2, int))
         )
+        self.rewrite_blocks = get_env_value("KNOWLEDGE_REWRITE_MAX_BLOCKS", 24, int)
+        context = get_env_value("KNOWLEDGE_REWRITE_CONTEXT_TOKENS", 16384, int)
+        reserve = get_env_value("KNOWLEDGE_REWRITE_OUTPUT_RESERVE", 4096, int)
+        if self.rewrite_blocks < 1 or not 0 < reserve < context:
+            raise ValueError(
+                "Rewrite requires a positive block limit and 0 < output reserve < context"
+            )
+        self.rewrite_input_tokens = context - reserve
+        self.rewrite_output_tokens = reserve
         self._issues = None
         self._question_similarity = ScopedQuestionSimilarity(rag, store)
         self.discovery_wake = asyncio.Event()
@@ -346,9 +356,9 @@ class TopicHistoryService:
         )
         self.backfill_state = "pending"
 
-    async def complete(self, prompt):
+    async def complete(self, prompt, **kwargs):
         model = self.rag._role_llm_states["extract"].wrapped
-        return await model(prompt, _priority=DEFAULT_PROCESSING_PRIORITY + 2)
+        return await model(prompt, _priority=DEFAULT_PROCESSING_PRIORITY + 2, **kwargs)
 
     async def retrieve_published(self, question, limit, view):
         hits = await self.rag.chunks_vdb.query(question, top_k=min(limit * 3, 100))
@@ -484,31 +494,111 @@ class TopicHistoryService:
             enriched.append(row)
         return enriched
 
+    async def _tokenizer(self):
+        tokenizer = getattr(self.rag, "tokenizer", None)
+        if tokenizer is not None:
+            return tokenizer
+        if self._fallback_tokenizer is None:
+            self._fallback_tokenizer = await asyncio.to_thread(TiktokenTokenizer)
+        return self._fallback_tokenizer
+
     async def _generate(self, topic, token):
+        from .incremental_writer import (
+            PromptBudgetExceeded,
+            budgeted_complete,
+            fits_topic_report,
+            update_topic_report,
+        )
         from .topic_writer import generate_topic_report
 
         key, rev = topic["id"], topic["revision"]
+        limits = {
+            "tokenizer": await self._tokenizer(),
+            "input_tokens": self.rewrite_input_tokens,
+        }
+        model = (
+            self.governance_model.complete
+            if self.governance_model.rewrite
+            else self.complete
+        )
+
+        complete = budgeted_complete(
+            partial(model, max_tokens=self.rewrite_output_tokens), **limits
+        )
         search = self._generation_search(topic)
         if self.auto_supplement and not await self._supplement_topic(
             topic, token, search
         ):
             self.wake.set()
             return
-        members = topic["members"]
-        if not members:
-            raise ValueError("Select source evidence before generating")
-        members = [{**r, "source_context": r.get("context", "")} for r in members]
-        members = await self._add_document_context(members)
 
-        report = await generate_topic_report(
-            topic["title"],
-            members,
-            self.governance_model.complete
-            if self.governance_model.rewrite
-            else self.complete,
-            search=search,
-        )
-        await write_ledger(self.store.finish_topic_generation, key, rev, token, report)
+        async def enrich(rows):
+            return await self._add_document_context(
+                [{**row, "source_context": row.get("context", "")} for row in rows]
+            )
+
+        async def read_old(ids):
+            rows = await asyncio.to_thread(
+                self.store.generation_old_sources, key, rev, token, ids, 4
+            )
+            return await enrich(rows)
+
+        while topic is not None:
+            members = await enrich(topic["members"])
+            if not topic.get("incremental"):
+                # Older callers may already hold a legacy all-members lease.
+                windowed = "incremental" in topic
+                if not windowed or fits_topic_report(topic["title"], members, **limits):
+                    try:
+                        report = await generate_topic_report(
+                            topic["title"], members, complete, search=search
+                        )
+                    except PromptBudgetExceeded:
+                        if not windowed:
+                            raise
+                    else:
+                        await write_ledger(
+                            self.store.finish_topic_generation, key, rev, token, report
+                        )
+                        return
+                topic = await write_ledger(
+                    self.store.incremental_topic_generation,
+                    key,
+                    rev,
+                    token,
+                    self.rewrite_blocks,
+                )
+                continue
+
+            report = topic["base_report"]
+            if members:
+                report = await update_topic_report(
+                    topic["title"],
+                    report,
+                    members,
+                    complete,
+                    read_old=read_old,
+                    max_blocks=self.rewrite_blocks,
+                    max_old=4,
+                    search=self._generation_search(topic),
+                    **limits,
+                )
+            if not report:
+                raise ValueError("Select source evidence before generating")
+            if not topic["has_more"]:
+                await write_ledger(
+                    self.store.finish_topic_generation, key, rev, token, report
+                )
+                return
+            topic = await write_ledger(
+                self.store.checkpoint_topic_generation,
+                key,
+                rev,
+                token,
+                topic["next_cursor"],
+                report,
+                self.rewrite_blocks,
+            )
 
     async def discover(self, topic):
         candidates = await self.candidates(topic["id"], topic=topic)
@@ -710,11 +800,7 @@ class TopicHistoryService:
         )
         if not groups:
             return own
-        tokenizer = getattr(self.rag, "tokenizer", None)
-        if tokenizer is None:
-            if self._fallback_tokenizer is None:
-                self._fallback_tokenizer = await asyncio.to_thread(TiktokenTokenizer)
-            tokenizer = self._fallback_tokenizer
+        tokenizer = await self._tokenizer()
         replies = []
         compared = defaultdict(set)
         other_ids = {c["id"] for c in other}
@@ -892,6 +978,8 @@ class TopicHistoryService:
 
     async def _supplement_topic(self, topic, token, search=None):
         """Supplement this leased source snapshot, then let additions start a new edition."""
+        from .incremental_writer import PromptBudgetExceeded, budgeted_complete
+
         tid, revision = topic["id"], topic["revision"]
         if not await asyncio.to_thread(
             self.issues.topic_supplement_needed, tid, revision
@@ -900,15 +988,29 @@ class TopicHistoryService:
         candidates = await (search or self._generation_search(topic))()
         existing = {m["id"] for m in topic["members"]}
         fresh = _diverse_claims([r for r in candidates if r["id"] not in existing], 36)
-        ids = (
-            await _select_related(
-                topic["title"], topic["members"], fresh, self.complete
+        ids = []
+        if fresh:
+            complete = budgeted_complete(
+                partial(self.complete, max_tokens=self.rewrite_output_tokens),
+                tokenizer=await self._tokenizer(),
+                input_tokens=self.rewrite_input_tokens,
             )
-            if fresh
-            else []
-        )
+            pages = [fresh]
+            while pages and len(ids) < 12:
+                page = pages.pop()
+                try:
+                    ids.extend(
+                        await _select_related(
+                            topic["title"], topic["members"], page, complete
+                        )
+                    )
+                except PromptBudgetExceeded:
+                    if len(page) == 1:
+                        raise
+                    mid = len(page) // 2
+                    pages.extend([page[mid:], page[:mid]])
         return await write_ledger(
-            self.issues.complete_supplement, tid, revision, token, ids
+            self.issues.complete_supplement, tid, revision, token, ids[:12]
         )
 
     async def run(self):
@@ -916,7 +1018,9 @@ class TopicHistoryService:
             self.wake.clear()
             try:
                 job = await asyncio.to_thread(
-                    self.store.take_topic_generation, self.generation_concurrency
+                    self.store.take_topic_generation_window,
+                    self.generation_concurrency,
+                    self.rewrite_blocks,
                 )
                 if job:
                     topic, token = job
@@ -942,7 +1046,7 @@ class TopicHistoryService:
                             key,
                             rev,
                             token,
-                            type(exc).__name__,
+                            self._generation_error(exc),
                         )
                     finally:
                         task.cancel()
@@ -954,3 +1058,11 @@ class TopicHistoryService:
                 await asyncio.wait_for(self.wake.wait(), timeout=4)
             except asyncio.TimeoutError:
                 pass
+
+    @staticmethod
+    def _generation_error(error):
+        # Writer validation errors have actionable reasons. Provider exceptions
+        # may include request data, so only persist their class.
+        if isinstance(error, ValueError):
+            return f"{type(error).__name__}: {error}"[:500]
+        return type(error).__name__
