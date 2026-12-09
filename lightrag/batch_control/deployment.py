@@ -73,6 +73,8 @@ class BatchDeployment:
             control, policy, backend=self.dispatcher.backend
         )
         self.rebuild_background = None
+        self.provider_background = None
+        self.provider_stop = asyncio.Event()
         self.ui_directory = None
         self.legacy_sources = {}
         self.export_background = {}
@@ -129,10 +131,24 @@ class BatchDeployment:
     async def start(self):
         if self.background is None:
             from .provider_quota.core import QuotaStore
-            from .provider_quota.wiring import registry_path
+            from .provider_quota.wiring import maintain_providers, registry_path
 
-            QuotaStore(registry_path(self.control.paths)).configure(
-                self.control.provider_limits
+            store = QuotaStore(registry_path(self.control.paths))
+            store.configure(self.control.provider_limits)
+            self.provider_stop.clear()
+            # Reclaim before serving; the periodic coordinator repeats the same
+            # bounded pass so a large backlog never blocks admission.
+            try:
+                await asyncio.to_thread(store.maintain)
+            except Exception:  # noqa: BLE001 - startup must reach serving
+                from lightrag.utils import logger
+
+                logger.exception(
+                    "Provider admission maintenance failed at startup; "
+                    "terminal detail remains durable"
+                )
+            self.provider_background = asyncio.create_task(
+                maintain_providers(store, self.provider_stop)
             )
             self.background = asyncio.create_task(self.dispatcher.run())
             self.application_background = asyncio.create_task(
@@ -148,6 +164,10 @@ class BatchDeployment:
         await self.dispatcher.close()
         self.application_coordinator.stop_event.set()
         self.rebuild_coordinator.stop_event.set()
+        self.provider_stop.set()
+        if self.provider_background is not None:
+            await self.provider_background
+            self.provider_background = None
         if self.background is not None:
             await self.background
             self.background = None

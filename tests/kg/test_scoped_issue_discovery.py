@@ -276,13 +276,21 @@ async def test_background_worker_finds_the_historical_original_quote(tmp_path):
     service, calls = make_service(store, assign_first_candidate)
     await service.observe_job(new_job, [new_claim], [])
 
+    def discovery_finished():
+        with store._db() as db:
+            return db.execute(
+                "SELECT 1 FROM issue_jobs WHERE job_id=? AND state='done'",
+                (new_job["id"],),
+            ).fetchone()
+
     worker = asyncio.create_task(service.run_discovery())
     try:
-        await until(lambda: issue_of(store, new_row["id"]) == old_issue)
+        await until(discovery_finished)
     finally:
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
 
+    assert issue_of(store, new_row["id"]) == old_issue
     packets = [packet_of(call) for call in calls]
     (packet,) = [
         item

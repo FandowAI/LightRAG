@@ -18,6 +18,21 @@ no credential values; different actual keys get separate accounting pools.
 Aliases of the same canonical base URL share a policy. Different base URLs are
 separate pools even when operated by one company.
 
+`provider_limits.embedding_resources` assigns a physical embedding service a
+name, a list of base URLs or embedding routes, and a shared `max_concurrent`
+limit. Put aliases that reach the same device in the same list. Both
+`/embedding` and `/embeddings` requests reserve only input tokens. A single
+ledger grant checks the device capacity and the credential's existing limits.
+Each waiting batch takes one turn at a time and its own requests stay in FIFO
+order. A batch whose credential is rate-limited yields to another eligible batch.
+Different declared devices can serve requests concurrently.
+
+The supplied 9621 deployment limits the FP8 embedding service to one in-flight
+request across ordinary workspace requests, managed workers and model-enabled
+workflow children using the deployment registry. Restart the manager and
+workers on the updated checkout so each process enforces the shared policy.
+Existing granted requests and recent token charges survive the registry upgrade.
+
 Configuration validates before startup. The manager applies its declared
 policies on startup without deleting counters or interrupting active requests.
 Workers read the shared authority on admission; lowering a limit blocks new
@@ -67,6 +82,32 @@ Queue deadlines reject waiting calls. Cancelling an async wait removes it before
 send; terminating an owned workflow child is reconciled from process identity.
 Owner checks are deduplicated and throttled per pool, and queue/rate lookups use
 indexed records rather than repeatedly checking every historical process.
+
+## Reclamation and retention
+
+The manager runs one bounded reclamation pass at startup and repeats it on a
+fixed interval. A lease row elects a single coordinator across processes, and
+each category is limited to a page of rows; a durable cursor plus a frozen
+sequence upper bound stops continuous arrivals from hiding a previously live
+owner. Reclamation never selects `queued`/`granted` rows for deletion, so
+elapsed time alone cannot free an active slot or replay a request.
+
+A queued request past its pool's `queue_timeout_seconds` is rejected without
+being sent. A confirmed-dead owner is released exactly as described above. Only
+terminal detail (`finished`, `cancelled`, `rejected`, `orphaned`) older than the
+history retention is compressed into `provider_history` (per pool, endpoint,
+batch, task and state, with request and token totals) and then deleted in small
+batches. A historical `rejected` row that never received a `finished` stamp is
+reclaimed from `created`. Retention is floored at the 60-second rolling window,
+and deletion additionally requires the grant to be outside that window, so
+request-rate and token charges stay intact while detail is removed.
+
+A stream tracks transport cleanup and the ledger post separately. A confirmed
+transport close is never repeated on retry; a failed ledger post never reports
+the stream closed and is repaired with backoff. Batch deletion removes only
+terminal requests outside the rolling window and keeps active calls, preserving
+requests that may still be billed until they settle and reclamation archives
+them.
 
 ## Integration and progress
 

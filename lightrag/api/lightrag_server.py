@@ -1662,7 +1662,14 @@ def create_app(args):
             if args.workers == 1
             else nullcontext()
         )
-        with claim:
+        admission = nullcontext()
+        if batch_deployment is not None:
+            from lightrag.batch_control.provider_quota.wiring import (
+                workspace_embedding_admission,
+            )
+
+            admission = workspace_embedding_admission(batch_deployment, args.workspace)
+        with claim, admission:
             app.state.workspace_claim = claim if args.workers == 1 else None
             try:
                 # Initialize database connections

@@ -153,9 +153,12 @@ def _focus(value, allowed):
     return {"kind": value["kind"], "question": question, "positions": positions}
 
 
-def validate_topic_report(report, members):
+def validate_topic_report(
+    report, members, *, trusted_verifications=None, source_count=None
+):
     """Normalize a report and reject missing or out-of-snapshot citations."""
     allowed = _member_ids(members)
+    count = len(allowed) if source_count is None else source_count
     if not isinstance(report, dict):
         raise ValueError("Expected a topic report object")
     output = {}
@@ -163,7 +166,7 @@ def validate_topic_report(report, members):
         rows = report.get(field)
         if (
             not isinstance(rows, list)
-            or len(rows) > max(128, 4 * len(allowed))
+            or len(rows) > max(128, 4 * count)
             or (field == "sentences" and not rows)
         ):
             raise ValueError(f"Invalid topic report field: {field}")
@@ -176,13 +179,38 @@ def validate_topic_report(report, members):
                 {"text": sentence, "evidence_ids": _citations(row, allowed)}
             )
     for field in ("gaps", "critique"):
-        output[field] = _strings(
-            report.get(field), field, limit=max(64, len(allowed) * 4)
-        )
+        output[field] = _strings(report.get(field), field, limit=max(64, count * 4))
     if "focus" in report:
         output["focus"] = _focus(report["focus"], allowed)
     if "verifications" in report:
-        output["verifications"] = _verified_accounts(report["verifications"], members)
+        entries = report["verifications"]
+        if trusted_verifications and isinstance(entries, list):
+            keys = [json.dumps(entry, sort_keys=True) for entry in entries]
+            fresh = iter(
+                _verified_accounts(
+                    [
+                        entry
+                        for key, entry in zip(keys, entries)
+                        if key not in trusted_verifications
+                    ],
+                    members,
+                )
+            )
+            checked = [
+                trusted_verifications[key]
+                if key in trusted_verifications
+                else next(fresh)
+                for key in keys
+            ]
+            if len(
+                {tuple(sorted(a["id"] for a in item["accounts"])) for item in checked}
+            ) != len(checked):
+                raise ValueError(
+                    "Multiple independent authorities for one pair require a single checked outcome"
+                )
+            output["verifications"] = checked
+        else:
+            output["verifications"] = _verified_accounts(entries, members)
         cited = {i for row in output["sentences"] for i in row["evidence_ids"]}
         for item in output["verifications"]:
             required = {item["authority_id"], *(a["id"] for a in item["accounts"])}
@@ -376,11 +404,13 @@ def _verified_accounts(entries, members, *, insufficient=None):
         )
         if entry["kind"] == "ballot":
             authority_ok = bool(
-                re.search(r"表决|全票|投票|票赞成|票反对|ballot|votes?", quote, re.I)
+                re.search(
+                    r"表决|全票|投票|票赞成|票反对|ballot|votes?", quote, re.IGNORECASE
+                )
                 and re.search(
                     r"通过|否决|采纳|决(?:定|议)|弃权|全票|赞成|反对|approved|rejected",
                     quote,
-                    re.I,
+                    re.IGNORECASE,
                 )
             )
         else:
@@ -388,7 +418,7 @@ def _verified_accounts(entries, members, *, insufficient=None):
                 re.search(
                     r"正式(?:签发|决议)|签署|印发|签发|signed|issued",
                     decisive_context,
-                    re.I,
+                    re.IGNORECASE,
                 )
             )
         if re.search(
@@ -476,24 +506,74 @@ def _sources(members):
     return rows
 
 
+def _prompt(instruction, data):
+    members = data.get("members")
+    if members:
+        owners = {}
+        rows = []
+        shared_meeting = False
+        split_flanks = False
+        for row in members:
+            context = row.get("source_document_context")
+            if context and context in owners:
+                row = dict(row)
+                del row["source_document_context"]
+                row["source_document_context_from"] = owners[context]
+                shared_meeting = True
+            elif context:
+                owners[context] = row["id"]
+            full = row.get("source_context", "")
+            quote = row.get("quote")
+            if quote and len(quote) >= 160 and quote in full:
+                row = dict(row)
+                before, _, after = full.partition(quote)
+                del row["source_context"]
+                row["before_quote"], row["after_quote"] = before, after
+                split_flanks = True
+            rows.append(row)
+        if shared_meeting or split_flanks:
+            data = {**data, "members": rows}
+        if shared_meeting:
+            instruction += (
+                "\nsource_document_context_from 引用同组另一编号中相同的会议基本信息。"
+            )
+        if split_flanks:
+            instruction += (
+                "\nbefore_quote 和 after_quote 分别是同一编号 quote 紧邻的前、后原文。"
+            )
+    return f"{_RULES}\n{instruction}\n" + json.dumps(data, ensure_ascii=False)
+
+
 async def _ask(complete, instruction, data):
-    prompt = f"{_RULES}\n{instruction}\n" + json.dumps(data, ensure_ascii=False)
-    response = await complete(prompt)
+    try:
+        return _parse_response(await complete(_prompt(instruction, data)))
+    except _ModelResponseError as exc:
+        if getattr(complete, "repair_incomplete", False) is not True:
+            raise
+        repair = instruction + f"\n返修要求：{exc}。请简洁输出完整 JSON。"
+        return _parse_response(await complete(_prompt(repair, data)))
+
+
+def _parse_response(response):
     if (
         not isinstance(response, str)
         or len(response) > 65536
         or is_truncated_response(response)
     ):
-        raise ValueError("Incomplete or oversized topic response")
+        raise _ModelResponseError("Incomplete or oversized topic response")
     raw = remove_think_tags(response).strip()
     fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, re.DOTALL | re.IGNORECASE)
     try:
         result = json.loads(fenced.group(1) if fenced else raw)
     except ValueError as exc:
-        raise ValueError("Topic model returned invalid JSON") from exc
+        raise _ModelResponseError("Topic model returned invalid JSON") from exc
     if not isinstance(result, dict):
-        raise ValueError("Topic model must return a JSON object")
+        raise _ModelResponseError("Topic model must return a JSON object")
     return result
+
+
+class _ModelResponseError(ValueError):
+    """The endpoint responded, but did not return a complete JSON object."""
 
 
 def _current_basis(entries, sources):
@@ -509,6 +589,11 @@ def _current_basis(entries, sources):
         source = by_id[key]
         if quote not in source.get("source_context", source["quote"]):
             raise ValueError("Current policy evidence must quote the original source")
+        if re.search(
+            r"拟议|(?:拟|建议|提议|待|申请|争取)(?:试行|批准|执行|实施|生效)|尚待批准",
+            quote,
+        ) and not (_ORIGINAL_APPROVAL.search(_PENDING_APPROVAL.sub("", quote))):
+            raise ValueError("A proposed decision is not authority for current policy")
         verified.append({"id": key, "quote": quote})
     return verified
 
@@ -627,6 +712,7 @@ def _final_report(final, sources, critique, basis):
     if not narration:
         raise _ReadabilityError("正文需要写出带引文的主张或决定。")
     report["sentences"] = narration
+    _check_asserted_outcomes(report, sources)
     if any(
         re.search(
             r"未[见有]最终决[定议]|未形成(?:明确|最终)决[定议]|尚未说明最终如何决定"
@@ -648,6 +734,36 @@ def _final_report(final, sources, critique, basis):
             f"整理遗漏了本组材料 {sorted(missing)}。重复证据可在同一句合并引用。"
         )
     return report
+
+
+_POSITIVE_DECISION = re.compile(
+    r"(?:正式|已经?|一致|全票)(?:获批|批准|生效|表决通过)|表决(?:一致|全票)?通过"
+)
+_ORIGINAL_APPROVAL = re.compile(
+    r"获批|获准|批准|生效|同意实施|同意执行|准予|签发|表决(?:一致|全票)?通过|一致通过|全票通过"
+)
+_PENDING_APPROVAL = re.compile(
+    r"(?:未|尚未|还未|待|尚待|有待|拟|建议|提议|是否|若|需|申请|争取|未获|不予|没有)"
+    r".{0,5}?(?:获批|获准|批准|生效|签发|表决通过|通过)"
+)
+
+
+def _check_asserted_outcomes(report, sources):
+    """An editorial inference cannot turn a proposal into an approved decision."""
+    by_id = {row["id"]: row for row in sources}
+    for line in [*report["sentences"], *report["current"]]:
+        if not _POSITIVE_DECISION.search(_PENDING_APPROVAL.sub("", line["text"])):
+            continue
+        quotes = (
+            by_id[key].get("source_context") or by_id[key]["quote"]
+            for key in line["evidence_ids"]
+        )
+        if not any(
+            _ORIGINAL_APPROVAL.search(_PENDING_APPROVAL.sub("", q)) for q in quotes
+        ):
+            raise _ReadabilityError(
+                "正文写出了获批或生效，但所引原文未确认该结果。请保留原文的提案状态。"
+            )
 
 
 def _validate_chronology(lines, sources):
@@ -710,32 +826,36 @@ async def _write_packet(title, sources, complete, search, *, always_review):
         instruction = _DIRECT
         for attempt in range(2):
             initial = await _ask(complete, instruction, packet)
-            if type(initial.get("review_needed")) is not bool:
-                raise ValueError("Missing explicit topic evidence review decision")
-            proposed_pairs = _unverified_pairs(
-                initial.get("unverified_pairs"), member_ids
-            )
-            unresolved = _unverified_pairs(unresolved + proposed_pairs, member_ids)
-            if (
-                initial["review_needed"]
-                or initial.get("current")
-                or initial.get("verifications")
-            ):
-                # Reuse this pass as the draft. Only the evidence reviewer may
-                # nominate a current policy or reconcile competing accounts.
-                break
             try:
+                if type(initial.get("review_needed")) is not bool:
+                    raise ValueError("Missing explicit topic evidence review decision")
+                proposed_pairs = _unverified_pairs(
+                    initial.get("unverified_pairs"), member_ids
+                )
+                unresolved = _unverified_pairs(unresolved + proposed_pairs, member_ids)
+                if (
+                    initial["review_needed"]
+                    or initial.get("current")
+                    or initial.get("verifications")
+                ):
+                    # Only an original-evidence reviewer may nominate a decision.
+                    break
                 return _final_report(
                     {**initial, "verifications": [], "unverified_pairs": unresolved},
                     sources,
                     [],
                     [],
                 )
-            except _ReadabilityError as exc:
+            except ValueError as exc:
+                if not isinstance(exc, _ReadabilityError) and (
+                    getattr(complete, "repair_incomplete", False) is not True
+                ):
+                    raise
                 if attempt:
                     raise
                 instruction = _DIRECT + "\n返修要求：" + str(exc)
-                packet["previous_version"] = initial
+                if getattr(complete, "repair_incomplete", False) is not True:
+                    packet["previous_version"] = initial
         packet.pop("previous_version", None)
     draft = validate_topic_report(
         {
@@ -746,15 +866,26 @@ async def _write_packet(title, sources, complete, search, *, always_review):
         },
         sources,
     )
-    review = await _ask(complete, _CRITIC, {**packet, "draft": draft})
-    critique = _strings(review.get("critique"), "critique")
-    if not critique:
-        raise ValueError("Missing evidence review")
-    basis = _current_basis(review.get("current_basis"), sources)
-    pending = _unverified_pairs(review.get("unverified_pairs", []), member_ids)
-    verifications = _verified_accounts(
-        review.get("verifications", []), sources, insufficient=pending
-    )
+    instruction = _CRITIC
+    for attempt in range(2):
+        review = await _ask(complete, instruction, {**packet, "draft": draft})
+        try:
+            critique = _strings(review.get("critique"), "critique")
+            if not critique:
+                raise ValueError("Missing evidence review")
+            basis = _current_basis(review.get("current_basis"), sources)
+            pending = _unverified_pairs(review.get("unverified_pairs", []), member_ids)
+            verifications = _verified_accounts(
+                review.get("verifications", []), sources, insufficient=pending
+            )
+            queries = _strings(review.get("search_queries"), "search_queries", limit=2)
+            if any(len(query) > 256 for query in queries):
+                raise ValueError("Topic search term is too long")
+            break
+        except ValueError as exc:
+            if attempt or getattr(complete, "repair_incomplete", False) is not True:
+                raise
+            instruction = _CRITIC + "\n返修要求：" + str(exc)
     if unresolved:
         resolved = {
             tuple(sorted(a["id"] for a in v["accounts"])) for v in verifications
@@ -763,12 +894,9 @@ async def _write_packet(title, sources, complete, search, *, always_review):
             [p for p in unresolved if tuple(p) not in resolved] + pending,
             member_ids,
         )
-    queries = _strings(review.get("search_queries"), "search_queries", limit=2)
     followups = []
     found_ids = set()
     for query in queries:
-        if len(query) > 256:
-            raise ValueError("Topic search term is too long")
         if search is None:
             followups.append(f"待补查：{query}")
             continue
@@ -805,11 +933,16 @@ async def _write_packet(title, sources, complete, search, *, always_review):
                 basis,
             )
             break
-        except _ReadabilityError as exc:
+        except ValueError as exc:
+            if not isinstance(exc, _ReadabilityError) and (
+                getattr(complete, "repair_incomplete", False) is not True
+            ):
+                raise
             if attempt:
                 raise
             instruction = _FINAL + "\n返修要求：" + str(exc)
-            editorial_packet["previous_version"] = final
+            if getattr(complete, "repair_incomplete", False) is not True:
+                editorial_packet["previous_version"] = final
     report["gaps"] = _strings(report["gaps"] + followups, "gaps")
     return report
 

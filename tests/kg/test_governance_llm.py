@@ -64,6 +64,8 @@ async def test_writing_and_debate_select_models_independently(
         "writer": "dedicated" if rewrite else "extract",
         "debate": "dedicated" if debates else "extract",
     }
+    writer = dedicated if rewrite else extract
+    assert writer.await_args_list[0].kwargs["max_tokens"] == topic.rewrite_output_tokens
     assert await topic.complete("discover") == "extract"
 
 
@@ -139,7 +141,7 @@ async def test_sixty_slots_shared_by_writers_and_debates(monkeypatch):
         return "ok"
 
     monkeypatch.setattr(llm, "_provider_request", lambda retries: respond)
-    service = ConflictGovernance(Mock(), Mock())
+    service = ConflictGovernance(SimpleNamespace(embedding_batch_num=16), Mock())
     assert service.topic_history.generation_concurrency == 60
     models = [service.topic_history.governance_model, GovernanceCompletion()]
     tasks = [asyncio.create_task(models[i % 2].complete("test")) for i in range(72)]
