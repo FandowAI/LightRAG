@@ -1240,6 +1240,10 @@
     }
   },
   "batchWorkbench": {
+    "loadingModels": "Loading model options…",
+    "dimensions": "{{count}} dimensions",
+    "defaultModel": "Default model",
+    "noEmbedding": "No Embedding options are available.",
     "trainingExport": "Training export",
     "trainingHelp": "Exports final QA with separate provenance. Revised answers have not been re-evaluated; machine status is preserved.",
     "trainingFormat": "Training format",

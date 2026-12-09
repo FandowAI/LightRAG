@@ -165,8 +165,9 @@
       const embeddingLocations = {
         "workspace-embedding-v1": "H200",
         "windows-embedding-v1": "5060",
+        "windows-embedding-fp8-v2": "5060_v2",
       };
-      const rerankerLocations = { "": "H200", "windows-reranker-v1": "5060" };
+      const rerankerLocations = { "": "H200", "windows-reranker-v1": "5060", "windows-reranker-cpu-v2": "5060 · CPU" };
       $("embedding-choice").replaceChildren(...options.embedding.map((option) =>
         new Option([option.model, `${option.dimensions} 维`, embeddingLocations[option.id]].filter(Boolean).join(" · "),
           option.id, option.default, option.default)));

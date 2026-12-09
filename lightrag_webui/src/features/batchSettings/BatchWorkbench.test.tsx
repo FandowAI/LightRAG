@@ -228,6 +228,7 @@ test('the upper-left selector creates and opens a batch without exposing setting
   renderWithProviders(<BatchWorkbenchSelector client={client} />)
   await screen.findByRole('option', { name: 'Batch A' })
   fireEvent.click(screen.getByRole('button', { name: 'Create batch' }))
+  await screen.findByRole('combobox', { name: 'Embedding' })
   fireEvent.change(screen.getByLabelText('New batch name'), { target: { value: 'Customer files' } })
   fireEvent.submit(screen.getByLabelText('New batch name').closest('form')!)
   await waitFor(() => expect(useBatchContext.getState().batch?.name).toBe('Customer files'))
@@ -245,4 +246,25 @@ test('remembered batch lookup is scoped to the available batch list', () => {
   expect(findRememberedBatch(available, 'batch-b')?.name).toBe('Batch B')
   expect(findRememberedBatch(available, 'batch-missing')).toBeUndefined()
   expect(lastBatchStorageKeyForGuest).toContain(':guest')
+})
+
+test('new batch chooses FP8 Embedding and CPU Reranker independently', async () => {
+  const { client } = batchClientFixture()
+  renderWithProviders(<BatchWorkbenchSelector client={client} />)
+  fireEvent.click(await screen.findByRole('button', { name: /create batch/i }))
+  const embedding = await screen.findByRole<HTMLSelectElement>('combobox', { name: 'Embedding' })
+  const reranker = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Reranker' })
+  expect(embedding.value).toBe('workspace-embedding-v1')
+  fireEvent.change(reranker, { target: { value: 'windows-reranker-cpu-v2' } })
+  expect(embedding.value).toBe('workspace-embedding-v1')
+  fireEvent.change(embedding, { target: { value: 'windows-embedding-fp8-v2' } })
+  expect(reranker.value).toBe('windows-reranker-cpu-v2')
+  const dialog = screen.getByRole('dialog')
+  fireEvent.change(dialog.querySelector('input')!, { target: { value: 'FP8 test' } })
+  fireEvent.submit(dialog.querySelector('form')!)
+  await waitFor(() => expect(client.create.mock.calls.length).toBe(1))
+  expect(client.create.mock.calls[0]).toEqual(['FP8 test', expect.any(String), undefined, {
+    embedding_profile: 'windows-embedding-fp8-v2',
+    reranker_profile: 'windows-reranker-cpu-v2'
+  }])
 })

@@ -1,6 +1,7 @@
 """Model attempts across batches share slots and retain uncertain token charges."""
 
 import asyncio
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import subprocess
@@ -45,6 +46,23 @@ def enqueue(store, batch="batch-a", tokens=30):
         "task-" + batch,
         tokens,
     )
+
+
+def test_unlimited_token_policy_does_not_scan_token_history(quota, monkeypatch):
+    store, _ = quota
+    statements = []
+    original = store.database
+
+    @contextmanager
+    def traced_database(**kwargs):
+        with original(**kwargs) as db:
+            db.set_trace_callback(statements.append)
+            yield db
+
+    monkeypatch.setattr(store, "database", traced_database)
+    request = enqueue(store)
+    assert store.poll(request)["state"] == "granted"
+    assert not any("SELECT SUM(tokens)" in statement for statement in statements)
 
 
 def test_fifo_shared_credentials_and_no_elapsed_time_slot_release(quota):

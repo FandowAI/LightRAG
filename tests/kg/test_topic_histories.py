@@ -1,10 +1,36 @@
 """Version and source isolation for the history that downstream QA can consume."""
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
 
 from lightrag.conflict_governance.store import GovernanceStore
 
 pytestmark = pytest.mark.offline
+
+
+@pytest.mark.asyncio
+async def test_writer_loads_verified_meeting_metadata_once_per_source():
+    from lightrag.conflict_governance.topic_service import TopicHistoryService
+
+    getter = AsyncMock(
+        return_value={
+            "content": "{{LRdoc}}# 第193次管理研讨会\n\n## 会议基本信息\n2020年召开。\n\n## 正文\n内容。"
+        }
+    )
+    service = TopicHistoryService(
+        SimpleNamespace(full_docs=SimpleNamespace(get_by_id=getter)), None
+    )
+    members = [
+        {"id": 1, "doc_id": "doc-a", "quote": "内容。"},
+        {"id": 2, "doc_id": "doc-a", "quote": "不存在的引文"},
+    ]
+    enriched = await service._add_document_context(members)
+    assert "2020年召开" in enriched[0]["source_document_context"]
+    assert "source_document_context" not in enriched[1]
+    assert "source_document_context" not in members[0]
+    getter.assert_awaited_once_with("doc-a")
 
 
 def source(store, name, value, subject="住宿费", field="金额"):

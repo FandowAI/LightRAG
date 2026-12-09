@@ -74,6 +74,55 @@ def as_json(*args):
 
 
 @pytest.mark.asyncio
+async def test_writer_receives_document_meeting_identity_and_time(monkeypatch):
+    monkeypatch.delenv("KNOWLEDGE_REWRITE_REVIEW")
+    member = {
+        "id": 5,
+        "quote": "会议讨论人员培养。",
+        "file_path": "0058_193次管理研讨会精彩言论（PPT-187次）.md",
+        "source_document_context": (
+            "# 193次管理研讨会精彩言论（PPT-187次）\n"
+            "## 会议基本信息\n2020年召开第193次管理研讨会，会议材料为第187次PPT。"
+        ),
+    }
+    result = brief(
+        review_needed=False,
+        unverified_pairs=[],
+        sentences=[
+            {"text": "2020年第193次管理研讨会讨论人员培养。", "evidence_ids": [5]}
+        ],
+        focus={
+            "question": "会议如何讨论人员培养？",
+            "kind": "互补说明",
+            "positions": [
+                {"label": "第193次会议", "text": "讨论人员培养。", "evidence_ids": [5]}
+            ],
+        },
+    )
+    complete = AsyncMock(return_value=as_json(result)[0])
+    await generate_topic_report("人员培养", [member], complete)
+    prompt = complete.await_args.args[0]
+    assert "2020年召开第193次管理研讨会" in prompt
+    assert "会议材料" in prompt
+    assert "优先" in prompt and "会议名称" in prompt
+
+
+def test_document_intro_keeps_meeting_identity_without_inventing_time():
+    from lightrag.conflict_governance.topic_writer import document_intro
+
+    content = (
+        "{{LRdoc}}# 193次管理研讨会（PPT-187次）\n\n"
+        "## 会议基本信息\n本次会议为2020年第193次研讨会，材料为第187次PPT。\n\n"
+        "## 讨论\n人员培养。"
+    )
+    intro = document_intro(content)
+    assert "2020年第193次研讨会" in intro
+    assert "第187次PPT" in intro
+    assert "## 讨论" not in intro
+    assert document_intro("{{LRdoc}}# 培训资料\n\n## 正文\n内容。") == "# 培训资料"
+
+
+@pytest.mark.asyncio
 async def test_default_single_pass_keeps_both_accounts_pending(monkeypatch, members):
     monkeypatch.delenv("KNOWLEDGE_REWRITE_REVIEW")
     text = brief(review_needed=False, unverified_pairs=[[5, 7]])

@@ -332,13 +332,15 @@ class QuotaStore:
                     "SELECT COUNT(*) FROM provider_requests WHERE pool=? AND granted>=?",
                     (row["pool"], now - 60),
                 ).fetchone()[0]
-                tokens = (
-                    db.execute(
-                        "SELECT SUM(tokens) FROM provider_requests WHERE pool=? AND granted IS NOT NULL AND (state='granted' OR finished>=?)",
-                        (row["pool"], now - 60),
-                    ).fetchone()[0]
-                    or 0
-                )
+                tokens = 0
+                if policy.tokens_per_minute is not None:
+                    tokens = (
+                        db.execute(
+                            "SELECT SUM(tokens) FROM provider_requests WHERE pool=? AND granted IS NOT NULL AND (state='granted' OR finished>=?)",
+                            (row["pool"], now - 60),
+                        ).fetchone()[0]
+                        or 0
+                    )
                 if (
                     first
                     and first[0] == identity

@@ -449,6 +449,41 @@ class TopicHistoryService:
 
         return search
 
+    async def _add_document_context(self, members):
+        """Enrich selected claims with verified document titles and meeting metadata."""
+        from .topic_writer import document_intro
+
+        documents = {}
+        enriched = []
+        for member in members:
+            row = dict(member)
+            doc_id = row.get("doc_id")
+            if not doc_id:
+                enriched.append(row)
+                continue
+            if doc_id not in documents:
+                try:
+                    documents[doc_id] = await self.rag.full_docs.get_by_id(doc_id)
+                except Exception:  # noqa: BLE001 - unavailable metadata must not invent sources
+                    logger.warning(
+                        "Issue source document metadata unavailable for %s", doc_id
+                    )
+                    documents[doc_id] = None
+            document = documents[doc_id]
+            content = document.get("content", "") if isinstance(document, dict) else ""
+            quote = row.get("quote", "")
+            if (
+                isinstance(content, str)
+                and isinstance(quote, str)
+                and quote
+                and quote in content
+            ):
+                intro = document_intro(content)
+                if intro:
+                    row["source_document_context"] = intro
+            enriched.append(row)
+        return enriched
+
     async def _generate(self, topic, token):
         from .topic_writer import generate_topic_report
 
@@ -463,6 +498,7 @@ class TopicHistoryService:
         if not members:
             raise ValueError("Select source evidence before generating")
         members = [{**r, "source_context": r.get("context", "")} for r in members]
+        members = await self._add_document_context(members)
 
         report = await generate_topic_report(
             topic["title"],

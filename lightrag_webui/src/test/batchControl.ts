@@ -1,6 +1,6 @@
 import { mock } from 'bun:test'
 import { recipeSettingsFixture } from './dataWorkflow'
-import { recipeValuesOf, type Application, type BatchConfiguration, type BatchSettings, type BatchTask, type BatchTaskCommand, type Copies, type DraftRequest, type Preview, type TrainingExport, type TrainingFormat, type TrainingSelection, type TrainingFile, type IndexRebuild } from '@/api/batchControl'
+import { recipeValuesOf, type Application, type BatchModelSelection, type BatchConfiguration, type BatchSettings, type BatchTask, type BatchTaskCommand, type Copies, type DraftRequest, type Preview, type TrainingExport, type TrainingFormat, type TrainingSelection, type TrainingFile, type IndexRebuild } from '@/api/batchControl'
 
 export function indexRebuildFixture(id = 'batch-a', state = 'building'): IndexRebuild {
   return { operation_id: 'index-' + id, data_batch_id: id, config_revision_id: 'rev-index', previous_revision: 'rev-a', state, version: 1, terminal: ['applied', 'rolled_back'].includes(state), cancel_requested: false, error: null, rollback_error: null, waiting_reason: null, progress: { state: 'building', total: 4, written: 2, verified: 1 }, provider_admission: { items: [] }, target: { embedding_profile: 'embed-v1', embedding_model: 'Test embed', dimensions: 8, vector_workspace: 'idx-example', collections: {} }, binding_state: 'declared', can_cancel: !state.startsWith('rollback_') && state !== 'applied', can_recover: state === 'rollback_failed', urls: {} }
@@ -58,7 +58,12 @@ export function batchClientFixture() {
     cancelTask: mock(async (id: string, taskId: string): Promise<BatchTask> => { const task = tasks[id].find((item) => item.task_id === taskId)!; Object.assign(task, { state: 'cancelled', terminal: true, cancel_requested: true }); return structuredClone(task) }),
     retryTask: mock(async (id: string, taskId: string, revision: string, request: string): Promise<BatchTask> => { void request; const original = tasks[id].find((item) => item.task_id === taskId)!; const task = { ...original, task_id: taskId + '-retry', config_revision_id: revision, state: 'queued', terminal: false }; tasks[id].push(task); return structuredClone(task) }),
     list: mock(async () => ({ items: Object.values(state).map(item => ({ ...item.batch })) })),
-    create: mock(async (name: string, _request: string, _copies?: Copies) => { void _request; void _copies; return { ...state['batch-b'].batch, id: 'batch-new', name } }),
+    modelOptions: mock(async () => ({
+      embedding: [{ id: 'workspace-embedding-v1', model: 'Qwen3-VL-Embedding-8B', dimensions: 4096, default: true },
+        { id: 'windows-embedding-fp8-v2', model: 'qwen3-vl-embedding-8b-fp8', dimensions: 4096, default: false }],
+      reranker: [{ id: '', model: 'bce-reranker-base_v1' }, { id: 'windows-reranker-cpu-v2', model: 'bce-reranker-base_v1' }]
+    })),
+    create: mock(async (name: string, _request: string, _copies?: Copies, _models?: BatchModelSelection) => { void _request; void _copies; void _models; return { ...state['batch-b'].batch, id: 'batch-new', name } }),
     settings: mock(async (id: string, signal?: AbortSignal) => { void signal; return structuredClone(state[id]) }),
     indexRebuilds: mock(async (id: string, signal?: AbortSignal): Promise<{ items: IndexRebuild[] }> => { void signal; return { items: structuredClone(rebuilds[id] ?? []) } }),
     startIndexRebuild: mock(async (id: string, revision: string, profile: string, request: string, signal?: AbortSignal): Promise<IndexRebuild> => { void request; void signal; const item = indexRebuildFixture(id, 'draining'); item.previous_revision = revision; item.target.embedding_profile = profile; rebuilds[id] = [item]; state[id].index_rebuild = item; state[id].batch.pending = item.operation_id; state[id].batch.desired = item.config_revision_id; return structuredClone(item) }),

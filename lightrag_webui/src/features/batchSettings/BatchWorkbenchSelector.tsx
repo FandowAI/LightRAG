@@ -4,12 +4,23 @@ import Button from '@/components/ui/Button'
 import Input from '@/components/ui/Input'
 import { backendBaseUrl } from '@/lib/constants'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/Dialog'
-import { requestId, type BatchClient, type BatchRecord } from '@/api/batchControl'
+import { requestId, type BatchClient, type BatchModelOptions, type BatchRecord } from '@/api/batchControl'
 import { useBatchContext } from '@/stores/batchContext'
 import { useAuthStore } from '@/stores/state'
 import { isBatchOnlyDeployment } from '@/lib/runtimeConfig'
 import { bindCorpusLink, linkedCorpusBatch } from '@/lib/corpusLink'
 import { findRememberedBatch, lastBatchStorageKey } from './batchSelection'
+
+const embeddingLocations: Record<string, string> = {
+  'workspace-embedding-v1': 'H200',
+  'windows-embedding-v1': '5060',
+  'windows-embedding-fp8-v2': '5060_v2'
+}
+const rerankerLocations: Record<string, string> = {
+  '': 'H200',
+  'windows-reranker-v1': '5060',
+  'windows-reranker-cpu-v2': '5060 CPU'
+}
 
 export default function BatchWorkbenchSelector({ client }: { client: BatchClient }) {
   const { t } = useTranslation()
@@ -21,8 +32,12 @@ export default function BatchWorkbenchSelector({ client }: { client: BatchClient
   const [creating, setCreating] = useState(false)
   const [dialog, setDialog] = useState(false)
   const [name, setName] = useState('')
+  const [models, setModels] = useState<BatchModelOptions | null>(null)
+  const [modelError, setModelError] = useState('')
+  const [embedding, setEmbedding] = useState('')
+  const [reranker, setReranker] = useState('')
   const entry = useRef<AbortController | null>(null)
-  const attempt = useRef<{ name: string; id: string } | null>(null)
+  const attempt = useRef<{ fingerprint: string; id: string } | null>(null)
   const restoredStorageKey = useRef<string | null>(null)
 
   const storageKey = lastBatchStorageKey(username)
@@ -93,16 +108,37 @@ export default function BatchWorkbenchSelector({ client }: { client: BatchClient
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void open(remembered)
   }, [batches, open, selected, storageKey])
+  function showCreate() {
+    setDialog(true)
+    setModels(null)
+    setModelError('')
+    setEmbedding('')
+    setReranker('')
+    const controller = new AbortController()
+    entry.current?.abort()
+    entry.current = controller
+    void client.modelOptions(controller.signal).then((options) => {
+      if (controller.signal.aborted) return
+      setModels(options)
+      setEmbedding((options.embedding.find(option => option.default) ?? options.embedding[0])?.id ?? '')
+      setReranker(options.reranker[0]?.id ?? '')
+    }).catch((failure) => {
+      if (!controller.signal.aborted) setModelError(String(failure))
+    })
+  }
+
   async function create() {
     const value = name.trim()
-    if (!value || creating) return
-    if (attempt.current?.name !== value) attempt.current = { name: value, id: requestId() }
+    if (!value || !embedding || creating) return
+    const selection = { embedding_profile: embedding, ...(reranker ? { reranker_profile: reranker } : {}) }
+    const fingerprint = JSON.stringify([value, embedding, reranker])
+    if (attempt.current?.fingerprint !== fingerprint) attempt.current = { fingerprint, id: requestId() }
     const controller = new AbortController()
     entry.current?.abort()
     entry.current = controller
     setCreating(true); setError('')
     try {
-      const batch = await client.create(value, attempt.current.id)
+      const batch = await client.create(value, attempt.current.id, undefined, selection)
       if (controller.signal.aborted) return
       setBatches((items) => [...(items ?? []).filter((item) => item.id !== batch.id), batch])
       attempt.current = null; setName(''); setDialog(false)
@@ -121,7 +157,7 @@ export default function BatchWorkbenchSelector({ client }: { client: BatchClient
         </select>
       </label>
       {batches && <>
-        <Button size="sm" variant="outline" disabled={opening || creating} onClick={() => setDialog(true)}>{t('batchSettings.create')}</Button>
+        <Button size="sm" variant="outline" disabled={opening || creating} onClick={showCreate}>{t('batchSettings.create')}</Button>
         <a className="font-medium text-primary underline-offset-4 hover:underline" href={`${backendBaseUrl}/batch-settings/`}>{t('batchWorkbench.manage')}</a>
       </>}
       {opening && <span role="status">{t('batchWorkbench.opening')}</span>}
@@ -132,7 +168,26 @@ export default function BatchWorkbenchSelector({ client }: { client: BatchClient
         <DialogHeader><DialogTitle>{t('batchSettings.create')}</DialogTitle><DialogDescription>{t('batchWorkbench.createHint')}</DialogDescription></DialogHeader>
         <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); void create() }}>
           <label className="block space-y-1">{t('batchSettings.newName')}<Input aria-label={t('batchSettings.newName')} value={name} onChange={(event) => setName(event.target.value)} required maxLength={200} disabled={creating} /></label>
-          <Button type="submit" disabled={creating || !name.trim()}>{t(creating ? 'batchWorkbench.submitting' : 'batchSettings.create')}</Button>
+          {modelError && <p role="alert" className="text-destructive">{modelError}</p>}
+          {!models && !modelError && <p role="status">{t('batchWorkbench.loadingModels')}</p>}
+          {models && <>
+            <label className="block space-y-1">Embedding
+              <select className="bg-background block w-full rounded-md border p-2" aria-label="Embedding" value={embedding} disabled={creating} onChange={event => setEmbedding(event.target.value)}>
+                {models.embedding.map(option => <option key={option.id} value={option.id}>
+                  {[option.model, t('batchWorkbench.dimensions', { count: option.dimensions }), embeddingLocations[option.id]].filter(Boolean).join(' · ')}
+                </option>)}
+              </select>
+            </label>
+            <label className="block space-y-1">Reranker
+              <select className="bg-background block w-full rounded-md border p-2" aria-label="Reranker" value={reranker} disabled={creating} onChange={event => setReranker(event.target.value)}>
+                {models.reranker.map(option => <option key={option.id} value={option.id}>
+                  {[option.model, rerankerLocations[option.id]].filter(Boolean).join(' · ') || t('batchWorkbench.defaultModel')}
+                </option>)}
+              </select>
+            </label>
+            {!models.embedding.length && <p role="alert">{t('batchWorkbench.noEmbedding')}</p>}
+          </>}
+          <Button type="submit" disabled={creating || !name.trim() || !embedding}>{t(creating ? 'batchWorkbench.submitting' : 'batchSettings.create')}</Button>
         </form>
       </DialogContent>
     </Dialog>

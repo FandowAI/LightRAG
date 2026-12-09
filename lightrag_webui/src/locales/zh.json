@@ -1238,6 +1238,10 @@
     }
   },
   "batchWorkbench": {
+    "loadingModels": "正在加载模型选项…",
+    "dimensions": "{{count}} 维",
+    "defaultModel": "默认模型",
+    "noEmbedding": "没有可用的 Embedding 档案。",
     "trainingExport": "训练数据导出",
     "trainingHelp": "导出最终问答并附独立溯源文件。修订结果未经复评，保留实际机器检查状态。",
     "trainingFormat": "训练格式",

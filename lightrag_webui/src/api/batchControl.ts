@@ -207,6 +207,12 @@ export type BatchTaskCommand = {
   retrieval?: { graph_depth: number; rag_top_k: number; near_dedup: boolean; near_threshold: number }
 }
 
+export type BatchModelSelection = { embedding_profile: string; reranker_profile?: string }
+export type BatchModelOptions = {
+  embedding: { id: string; model: string; dimensions: number; default: boolean }[]
+  reranker: { id: string; model: string | null }[]
+}
+
 export function createBatchClient(apiKey: string | null = null) {
   async function request(
     path: string,
@@ -257,8 +263,9 @@ export function createBatchClient(apiKey: string | null = null) {
     createTrainingExport: (id: string, task: string, format: TrainingFormat, selection: TrainingSelection, request_id: string, signal?: AbortSignal) => send<TrainingExport>(`${taskPath(id, task)}/training-exports`, 'POST', { format, selection, request_id }, signal),
     trainingExportStatus: (id: string, task: string, exported: string, signal?: AbortSignal) => send<TrainingExport>(`${taskPath(id, task)}/training-exports/${encodeURIComponent(exported)}`, 'GET', undefined, signal),
     trainingExportDownload: async (id: string, task: string, exported: string, artifact: TrainingFile, signal?: AbortSignal) => (await request(`${taskPath(id, task)}/training-exports/${encodeURIComponent(exported)}/files/${artifact}`, 'GET', undefined, signal)).blob(),
-    create: (name: string, request_id: string, copies?: Copies) =>
-      send<BatchRecord>('', 'POST', { name, request_id, ...(copies ? { copies } : {}) }),
+    modelOptions: (signal?: AbortSignal) => send<BatchModelOptions>('/model-options', 'GET', undefined, signal),
+    create: (name: string, request_id: string, copies?: Copies, models?: BatchModelSelection) =>
+      send<BatchRecord>('', 'POST', { name, request_id, ...(copies ? { copies } : {}), ...models }),
     settings: (id: string, signal?: AbortSignal) =>
       send<BatchSettings>(`${batchPath(id)}/settings`, 'GET', undefined, signal),
     indexRebuilds: (id: string, signal?: AbortSignal) => send<{ items: IndexRebuild[] }>(`${batchPath(id)}/index-rebuilds`, 'GET', undefined, signal),
