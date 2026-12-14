@@ -1,0 +1,376 @@
+"""Concurrent ingestion against a batch-only graph, including crash boundaries."""
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+from lightrag import operate
+from lightrag.entity_merge import EntityMergeManager
+from lightrag.exceptions import IndexFlushError
+from lightrag.kg.shared_storage import initialize_share_data
+from lightrag.pipeline import _PipelineMixin
+from lightrag.constants import FULL_DOCS_FORMAT_RAW
+from .test_write_ahead_indexes import _MemKV, _OrderLog, _cfg, _chunk_results, _node_dp
+
+pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
+
+
+class Graph:
+    def __init__(self, order):
+        self.order = order
+        self.nodes = {}
+        self.edges = {}
+        self.writes = []
+
+    async def get_nodes_batch(self, names):
+        return {k: dict(self.nodes[k]) for k in names if k in self.nodes}
+
+    async def get_edges_batch(self, pairs):
+        return {
+            k: dict(self.edges[k])
+            for p in pairs
+            if (k := (p["src"], p["tgt"])) in self.edges
+        }
+
+    async def upsert_nodes_batch(self, rows):
+        self.order.add("nodes")
+        self.writes.append(len(rows))
+        for name, data in rows:
+            self.nodes.setdefault(name, {}).update(data)
+
+    async def upsert_edges_batch(self, rows):
+        self.order.add("edges")
+        for src, tgt, data in rows:
+            assert src in self.nodes and tgt in self.nodes
+            self.edges[src, tgt] = data
+
+
+class Vectors(_MemKV):
+    async def query_many(self, names, **kwargs):
+        return [
+            [{**row, "distance": 0.99} for row in self.data.values()] for _ in names
+        ]
+
+    async def delete(self, keys):
+        for key in keys:
+            self.data.pop(key, None)
+
+
+@pytest.fixture
+def worker(tmp_path, monkeypatch):
+    initialize_share_data()
+    monkeypatch.setenv("ENTERPRISE_KNOWLEDGE_ENABLED", "false")
+    order = _OrderLog()
+    graph = Graph(order)
+    names = Vectors(order, "names")
+    names.index_config = SimpleNamespace(metric_type="COSINE")
+    rag = SimpleNamespace(
+        workspace=tmp_path.name,
+        chunk_entity_relation_graph=graph,
+        embedding_func=SimpleNamespace(embedding_dim=4),
+        vector_db_storage_cls=lambda **kw: names,
+    )
+    manager = EntityMergeManager(rag, str(tmp_path), rag.workspace)
+    manager.batch_merge = True
+
+    async def resolve(rows):
+        return rows, []
+
+    manager.resolve = resolve
+    options = dict(
+        global_config={**_cfg(), "workspace": rag.workspace},
+        knowledge_graph_inst=graph,
+        pipeline_status={"history_messages": []},
+        pipeline_status_lock=asyncio.Lock(),
+        entity_vdb=Vectors(order, "entities"),
+        relationships_vdb=Vectors(order, "relations"),
+        **{
+            k + "_storage": _MemKV(order, k)
+            for k in (
+                "full_entities",
+                "full_relations",
+                "entity_chunks",
+                "relation_chunks",
+            )
+        },
+    )
+    return manager, graph, options
+
+
+async def test_batch_preserves_relation_only_nodes_and_publishes_after_anchors(worker):
+    manager, graph, opts = worker
+
+    async def mark():
+        graph.order.add("durable")
+
+    await manager.merge(_chunk_results(), doc_id="d", on_anchors_durable=mark, **opts)
+    assert graph.writes == [3]
+    assert graph.nodes["BOB"]["entity_type"] == "UNKNOWN"
+    assert graph.edges["ALICE", "BOB"]["weight"] == 1
+    assert opts["entity_chunks_storage"].data["BOB"]["chunk_ids"] == ["c1"]
+    assert len(opts["entity_vdb"].data) == 3
+    assert len(opts["relationships_vdb"].data) == 1
+    events = graph.order.events
+    assert events.index("full_entities.flush") < events.index("durable")
+    assert events.index("full_relations.flush") < events.index("durable")
+    assert events.index("durable") < events.index("nodes") < events.index("edges")
+    assert events.index("edges") < events.index("names.flush")
+
+
+async def test_enterprise_competing_names_see_the_first_committed_alias(
+    worker, monkeypatch, tmp_path
+):
+    template, graph, opts = worker
+    monkeypatch.setenv("ENTERPRISE_KNOWLEDGE_ENABLED", "true")
+    monkeypatch.delenv("ENTITY_IDENTITY_REGISTRY_FILE", raising=False)
+    manager = EntityMergeManager(template.rag, str(tmp_path), template.workspace)
+    manager.batch_merge = True
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+
+    async def pause():
+        waiting.set()
+        await release.wait()
+
+    first = asyncio.create_task(
+        manager.merge(
+            [({"Team": [_node_dp("Team", "c1")]}, {})],
+            doc_id="one",
+            on_anchors_durable=pause,
+            **opts,
+        )
+    )
+    await asyncio.wait_for(waiting.wait(), 3)
+    second = asyncio.create_task(
+        manager.merge(
+            [({"Group": [_node_dp("Group", "c2")]}, {})], doc_id="two", **opts
+        )
+    )
+    try:
+        await asyncio.sleep(0.02)
+        assert not graph.nodes
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(first, second), 3)
+    assert set(graph.nodes) == {"Team"}
+    assert opts["entity_chunks_storage"].data["Team"]["chunk_ids"] == ["c1", "c2"]
+    assert manager.enterprise.aliases("Group", "person") == ["Team"]
+
+
+async def test_failed_anchor_publishes_no_tracking_graph_vectors_or_names(worker):
+    manager, graph, opts = worker
+
+    async def fail():
+        raise OSError("disk full")
+
+    opts["full_relations_storage"].index_done_callback = fail
+    with pytest.raises(IndexFlushError):
+        await manager.merge(_chunk_results(), doc_id="d", **opts)
+    assert not graph.nodes and not graph.edges and not manager.name_vdb.data
+    assert not opts["entity_chunks_storage"].data and not opts["entity_vdb"].data
+
+
+async def test_summary_does_not_hold_writer_locks_or_overwrite_newer_evidence(
+    worker, monkeypatch
+):
+    manager, graph, opts = worker
+    graph.nodes["ALICE"] = {
+        **_node_dp("ALICE", "base"),
+        "entity_id": "ALICE",
+        "description": "original",
+    }
+    started, release = asyncio.Event(), asyncio.Event()
+    opts["global_config"]["force_llm_summary_on_merge"] = 2
+
+    async def summarize(kind, name, descriptions, *args, **kw):
+        if "slow" in descriptions:
+            started.set()
+            await release.wait()
+        return "|".join(descriptions)
+
+    monkeypatch.setattr(operate, "_summarize_descriptions", summarize)
+
+    async def merge(key):
+        row = {**_node_dp("ALICE", key), "description": key}
+        await manager.merge([({"ALICE": [row]}, {})], doc_id=key, **opts)
+
+    slow = asyncio.create_task(merge("slow"))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        assert not graph.order.events
+        await asyncio.wait_for(merge("fast"), 3)
+    finally:
+        release.set()
+        await slow
+    assert graph.nodes["ALICE"]["description"] == "original|fast|slow"
+    assert opts["entity_chunks_storage"].data["ALICE"]["chunk_ids"] == [
+        "base",
+        "fast",
+        "slow",
+    ]
+
+
+async def test_disjoint_identity_domains_can_commit_concurrently(worker):
+    manager, graph, opts = worker
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def pause():
+        started.set()
+        await release.wait()
+
+    task = asyncio.create_task(
+        manager.merge(_chunk_results(), doc_id="a", on_anchors_durable=pause, **opts)
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        other = {**_node_dp("PLANET", "c2"), "entity_type": "location"}
+        await asyncio.wait_for(
+            manager.merge([({"PLANET": [other]}, {})], doc_id="b", **opts), 3
+        )
+        assert "PLANET" in graph.nodes and "ALICE" not in graph.nodes
+    finally:
+        release.set()
+        await task
+
+
+async def test_re_resolves_before_staging_alias_evidence(worker):
+    manager, graph, opts = worker
+    published = []
+    target = "Old"
+
+    async def resolve(rows):
+        nonlocal target
+        name = target
+        target = "Canonical"
+        return [({name: [_node_dp(name, "c")]}, {})], [
+            {"reason": "merged", "target": name}
+        ]
+
+    async def stage(original, resolved, decisions):
+        published.append(decisions[0]["target"])
+
+    manager.resolve = resolve
+    await manager.merge(
+        _chunk_results(), doc_id="d", on_identity_resolved=stage, **opts
+    )
+    assert published == ["Canonical"]
+    assert set(graph.nodes) == {"Canonical"}
+    assert opts["full_entities_storage"].data["d"]["entity_names"] == ["Canonical"]
+
+
+async def test_resume_purge_cannot_race_identity_publication(worker):
+    manager, graph, opts = worker
+    entered = asyncio.Event()
+
+    async def purge(*args, **kwargs):
+        entered.set()
+
+    async def clear(*args, **kwargs):
+        pass
+
+    rag = SimpleNamespace(
+        entity_merge=manager,
+        _purge_doc_chunks_and_kg=purge,
+        _clear_kg_purge_journal=clear,
+    )
+    status = SimpleNamespace(
+        chunks_list=["c"], metadata={"kg_write_state": "graph_mutation_started"}
+    )
+    async with manager.lock():
+        task = asyncio.create_task(
+            _PipelineMixin._purge_stale_extraction_if_resuming(
+                rag,
+                doc_id="d",
+                status_doc=status,
+                file_path="d.md",
+                content_data={"parse_format": FULL_DOCS_FORMAT_RAW, "content": "text"},
+                pipeline_status=opts["pipeline_status"],
+                pipeline_status_lock=opts["pipeline_status_lock"],
+            )
+        )
+        await asyncio.sleep(0)
+        raced = entered.is_set()
+    await asyncio.wait_for(task, 3)
+    assert entered.is_set() and not raced
+
+
+async def test_missing_batch_edge_is_not_published_as_a_success(worker):
+    manager, graph, opts = worker
+
+    async def no_match(rows):
+        # A Neo4j MATCH with a missing endpoint can silently select zero rows.
+        pass
+
+    graph.upsert_edges_batch = no_match
+    with pytest.raises(RuntimeError, match="edge"):
+        await manager.merge(_chunk_results(), doc_id="partial", **opts)
+    assert "partial" in opts["full_relations_storage"].data
+    assert not manager.name_vdb.data
+
+
+async def test_cancel_after_summary_discards_unpublished_changes(worker, monkeypatch):
+    from lightrag.exceptions import PipelineCancelledException
+
+    manager, graph, opts = worker
+    opts["global_config"]["force_llm_summary_on_merge"] = 2
+    graph.nodes["ALICE"] = {**_node_dp("ALICE", "original"), "description": "old"}
+
+    async def cancel(*args, **kwargs):
+        opts["pipeline_status"]["cancellation_requested"] = True
+        return "new"
+
+    monkeypatch.setattr(operate, "_summarize_descriptions", cancel)
+    with pytest.raises(PipelineCancelledException):
+        await manager.merge(
+            [({"ALICE": [_node_dp("ALICE", "c")]}, {})], doc_id="d", **opts
+        )
+    assert graph.nodes["ALICE"]["description"] == "old"
+    assert not graph.order.events
+
+
+async def test_shared_relation_endpoint_keeps_both_contributions(worker):
+    manager, graph, opts = worker
+    a = _chunk_results("ca")
+    b = _chunk_results("cb")
+    b[0][1]["ACME", "BOB"] = b[0][1].pop(("ALICE", "BOB"))
+    await asyncio.wait_for(
+        asyncio.gather(
+            manager.merge(a, doc_id="a", **opts), manager.merge(b, doc_id="b", **opts)
+        ),
+        5,
+    )
+    assert set(opts["entity_chunks_storage"].data["BOB"]["chunk_ids"]) == {"ca", "cb"}
+    assert set(graph.edges) == {("ALICE", "BOB"), ("ACME", "BOB")}
+    assert len(opts["relationships_vdb"].data) == 2
+
+
+async def test_unstable_identity_fails_closed_instead_of_retrying_forever(worker):
+    manager, graph, opts = worker
+    count = 0
+
+    async def changed(rows):
+        nonlocal count
+        count += 1
+        name = f"target{count}"
+        return [({name: [_node_dp(name, "c")]}, {})], []
+
+    manager.resolve = changed
+    with pytest.raises(RuntimeError, match="unstable"):
+        await asyncio.wait_for(manager.merge(_chunk_results(), doc_id="d", **opts), 0.5)
+    assert not graph.order.events
+
+
+async def test_cancelled_waiter_does_not_leak_lock_or_publish_stale_data(worker):
+    manager, graph, opts = worker
+    async with manager.lock():
+        task = asyncio.create_task(
+            manager.merge(_chunk_results(), doc_id="cancel", **opts)
+        )
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not graph.order.events
+    await asyncio.wait_for(manager.merge(_chunk_results(), doc_id="next", **opts), 3)
+    assert graph.writes == [3]

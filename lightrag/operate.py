@@ -3585,6 +3585,7 @@ async def merge_nodes_and_edges(
     truncation_tally: TokenLimitTruncationTally | None = None,
     truncation_write_ahead: Callable[[TokenLimitTruncationTally], Awaitable[None]]
     | None = None,
+    prepared_merge=None,
 ) -> None:
     """Merge extracted entities/relations into the KG behind write-ahead anchors.
 
@@ -3710,7 +3711,9 @@ async def merge_nodes_and_edges(
     total_entities_count = len(all_nodes)
     total_relations_count = len(all_edges)
 
-    log_message = f"Merging stage {current_file_number}/{total_files}: {file_path}"
+    planning = global_config.get("_merge_planning", False)
+    stage = "Preparing merge" if planning else "Merging stage"
+    log_message = f"{stage} {current_file_number}/{total_files}: {file_path}"
     logger.info(log_message)
     async with pipeline_status_lock:
         pipeline_status["latest_message"] = log_message
@@ -3771,6 +3774,15 @@ async def merge_nodes_and_edges(
         # with the anchors already in place — the safe direction.
         if on_anchors_durable is not None:
             await on_anchors_durable()
+
+    if prepared_merge is not None:
+        if not (full_entities_storage and full_relations_storage and doc_id):
+            raise ValueError("Prepared graph writes require durable document anchors")
+        if truncation_tally is not None:
+            truncation_tally.absorb(prepared_merge.truncations)
+        await prepared_merge.publish()
+        logger.info("Published prepared graph merge for %s", doc_id)
+        return
 
     try:
         # Get max async tasks limit from global_config for semaphore control
@@ -3985,6 +3997,8 @@ async def merge_nodes_and_edges(
         # before the caller's failure bookkeeping recomputes from it.
         _publish_summary_truncation()
 
+    if planning:
+        return
     log_message = f"Completed merging: {len(processed_entities)} entities, {len(all_added_entities)} extra entities, {len(processed_edges)} relations"
     logger.info(log_message)
     async with pipeline_status_lock:

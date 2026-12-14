@@ -14,7 +14,7 @@ name-index publication contracts still apply.
 
 For each extracted entity name, look only at the committed name collection from earlier merge operations. Names extracted in the same batch are not inserted into that collection until the batch graph merge has completed. The name vector is generated from the name alone; the existing `entities` collection still embeds the name plus description. Only candidates with the same normalized entity type enter the top-K ranking. The best candidate is selected when cosine score is at least `similarity_threshold` and the difference to the second same-type candidate is at least `margin_threshold`. A single candidate needs no margin. Exact names continue through the existing graph identity path. Missing or conflicting extracted types bypass semantic resolution.
 
-Mapping happens before the document's `full_entities` / `full_relations` write-ahead anchors, or before the custom-chunk operation journal. Both node keys and relationship endpoints are rewritten. Parallel merge operations use a workspace lock across resolution, anchor creation, graph mutation, and name-index publication. The existing merge code deduplicates relation endpoint pairs.
+Mapping happens before the document's `full_entities` / `full_relations` write-ahead anchors, or before the custom-chunk operation journal. Both node keys and relationship endpoints are rewritten. By default a workspace lock covers resolution through name-index publication. Managed document ingestion can instead use the validated batch path below. The existing merge code deduplicates relation endpoint pairs.
 
 ## Evidence that names refer to separate entities
 
@@ -59,5 +59,39 @@ The worker logs cumulative local reuse, shared calls, Redis hits and remote
 inputs separately. A restarted worker starts new counters.
 
 Name resolution batches Neo4j reads and groups Milvus searches by entity type. Each input name keeps its own top-K ranking. The enterprise resolver applies scope, glossary and provisional same-document decisions in source order. The name index and the enterprise alias index share one read of the graph nodes after the graph write.
+
+## Managed batch publication
+
+Set `"batch_graph_merge": true` in the pinned worker settings above to opt in.
+This is for a single managed Neo4j/Milvus writer. Custom-chunk operations
+continue to serialize their journals. Disable the flag and restart to return
+to scalar merging; the storage format and collections are the same.
+
+* Preparation runs the existing entity and edge reducers, including summaries,
+  on private overlays of graph, tracking and vector state. Sibling edges share
+  a private endpoint lock namespace. Only progress and reusable LLM cache
+  responses can escape. A cancelled or stale plan publishes no evidence.
+* Publication takes sorted identity-type stripes, then sorted `GraphDB` keys
+  for original names, registry targets, resolved entities and edge endpoints.
+  Semantic neighbours can affect a decision without sharing a single name:
+  all readers and publishers of the same type must coordinate. Old and new
+  types are included. Stripe collisions only reduce concurrency. Custom
+  journals and resume purges that may touch the graph take all stripes.
+* Resolve again and compare the rewritten fragments, graph rows and full
+  tracking rows, including absence. A mismatch releases all writer locks and
+  prepares again. Three preparations may overlap; after two conflicts a
+  planner drains its peers before retrying. Four unstable attempts fail the
+  document before staging. No write failure is retried as a snapshot conflict.
+* Only validated decisions stage conflict evidence. Phase 0 flushes both
+  anchors and advances the mutation marker before tracking, batched nodes,
+  batched edges, vector buffering and name/alias publication. Each Neo4j
+  batch is bounded to 256 rows. Missing edges fail closed. Partial publication
+  uses the normal anchored purge/retry path; the pipeline still flushes
+  derived stores before marking the document processed.
+
+For batched documents `admission` measures time waiting for planning slots,
+`prepare` includes speculative resolution, graph reads and summaries, and
+`lock_wait` and `lock_held` accumulate across attempts. `retries` is a count.
+`merge_nodes_and_edges` now measures the validated publication, not preparation.
 
 For ordinary document ingestion, `metadata.entity_merge.timings_seconds` records `lock_wait`, `lock_held`, `resolve`, `merge_nodes_and_edges` and `sync_candidates`. The last three timings are included in `lock_held`; adding all five would double-count them. Compare `lock_wait` to `lock_held` for documents in the same workspace, then inspect the three stages to locate the cost. A failed merge logs the document ID and available timings. Pre-existing document records can lack these fields.

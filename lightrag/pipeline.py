@@ -6104,12 +6104,22 @@ class _PipelineMixin:
         async with pipeline_status_lock:
             pipeline_status["latest_message"] = log_message
             append_pipeline_history(pipeline_status, log_message)
-        await self._purge_doc_chunks_and_kg(
-            doc_id,
-            stored_chunk_ids,
-            pipeline_status=pipeline_status,
-            pipeline_status_lock=pipeline_status_lock,
-        )
+        # A journalled rebuild reads and then replaces shared graph rows. It
+        # must not straddle the validation/publication of an optimistic merge.
+        manager = getattr(self, "entity_merge", None)
+        async with AsyncExitStack() as stack:
+            if (
+                getattr(manager, "batch_merge", False) is True
+                and (status_doc.metadata or {}).get(KG_WRITE_STATE_METADATA_KEY)
+                != KG_WRITE_STATE_PRE_GRAPH
+            ):
+                await stack.enter_async_context(manager.lock())
+            await self._purge_doc_chunks_and_kg(
+                doc_id,
+                stored_chunk_ids,
+                pipeline_status=pipeline_status,
+                pipeline_status_lock=pipeline_status_lock,
+            )
         # The status_doc carries chunks_list / chunks_count from the prior
         # run; clear them so subsequent state-machine upserts don't write
         # back stale IDs.

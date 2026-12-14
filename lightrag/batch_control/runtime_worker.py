@@ -184,6 +184,14 @@ async def run(spec):
         from .embedding_cache import install_cache
 
         install_cache(app.state.rag, cache)
+        if cache.get("batch_graph_merge") is True:
+            from lightrag.utils import logger
+
+            rag = app.state.rag
+            if startup["storage_mode"] != "neo4j_milvus":
+                raise ValueError("Batched graph publication requires Neo4j and Milvus")
+            rag.entity_merge.batch_merge = True
+            logger.info("Batched graph merge enabled workspace=%s", rag.workspace)
     from .index_rebuild.authority import startup_binding
     from .index_rebuild.binding import bind_vectors
     from .index_rebuild.builder import TargetIdentity

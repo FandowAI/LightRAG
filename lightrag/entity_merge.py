@@ -8,11 +8,18 @@ See ``docs/design/EntityNameMergeContract.md`` for the cross-store residue.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import sqlite3
 from collections import defaultdict
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import (
+    AsyncExitStack,
+    asynccontextmanager,
+    closing,
+    contextmanager,
+    nullcontext,
+)
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import perf_counter
@@ -53,6 +60,9 @@ def _measure_stage(timings: dict[str, float], stage: str):
 
 
 class EntityMergeManager:
+    batch_merge = False
+    _max_plans = 3
+
     def __init__(self, rag: Any, working_dir: str, workspace: str):
         self.rag = rag
         self.workspace = workspace or "default"
@@ -78,6 +88,8 @@ class EntityMergeManager:
             )
 
         self.enterprise = EnterpriseResolver(self) if enterprise_enabled() else None
+        self._planning_slots = asyncio.Semaphore(self._max_plans)
+        self._admission = asyncio.Lock()
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=10)
@@ -152,10 +164,25 @@ class EntityMergeManager:
             db.commit()
         return self.snapshot()
 
-    def lock(self):
+    def lock(self, domains=None):
+        if self.batch_merge and domains is None:
+            from lightrag.graph_merge_plan import IDENTITY_STRIPES
+
+            domains = [*IDENTITY_STRIPES, "write"]
         return get_storage_keyed_lock(
-            "write", namespace=f"{self.workspace}:entity-name-resolution"
+            domains or "write", namespace=f"{self.workspace}:entity-name-resolution"
         )
+
+    @asynccontextmanager
+    async def planning_slot(self, *, exclusive):
+        # Hot entities can invalidate a slow plan repeatedly. After contention
+        # let the other planners finish, then run one preparation alone. Never
+        # upgrade a held slot or hold a writer lock while waiting for capacity.
+        async with AsyncExitStack() as stack:
+            async with self._admission:
+                for _ in range(self._max_plans if exclusive else 1):
+                    await stack.enter_async_context(self._planning_slots)
+            yield
 
     async def initialize(self) -> None:
         await self.name_vdb.initialize()
@@ -466,6 +493,18 @@ class EntityMergeManager:
         waiting = perf_counter()
         completed = False
         try:
+            if (
+                self.batch_merge
+                and not already_resolved
+                and kwargs.get("doc_id")
+                and kwargs.get("full_entities_storage")
+                and kwargs.get("full_relations_storage")
+            ):
+                from lightrag.graph_merge_plan import commit_batch
+
+                stats = await commit_batch(self, chunk_results, kwargs, timings)
+                completed = True
+                return stats
             async with self.lock():
                 timings["lock_wait"] = perf_counter() - waiting
                 with _measure_stage(timings, "lock_held"):
@@ -513,6 +552,9 @@ class EntityMergeManager:
             await merge_nodes_and_edges(chunk_results=resolved, **kwargs)
         with _measure_stage(timings, "sync_candidates"):
             await self.sync_candidates(resolved)
+        return self.merge_stats(decisions, timings)
+
+    def merge_stats(self, decisions, timings):
         stats = {
             reason: sum(item["reason"] == reason for item in decisions)
             for reason in (
