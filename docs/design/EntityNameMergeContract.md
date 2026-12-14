@@ -40,6 +40,24 @@ Processed document metadata includes counts for `merged`, `exact_name`, `no_same
 
 ## Merge performance
 
+Managed Neo4j/Milvus workers can opt into exact vector caching with a private
+`embedding-cache.json` next to their `generation-*` directories. Bind `batch`
+and `revision` to the active IDs, `socket` to a private Redis Unix socket,
+`timeout` to the provider timeout in seconds and `space` to the effective model
+version and preprocessing policy. Change `space` whenever an upstream model,
+prefix or truncation policy changes behind an unchanged endpoint. Remove the
+file and restart the worker to opt out. Redis is disposable: use a bounded
+instance with eviction, no persistence and no TCP listener.
+
+`precompute` is outside `lock_wait` and `lock_held`. Only embeddings of exact
+inputs are reusable; asymmetric contexts have distinct keys. The merge pins
+these vectors locally until publication. Candidate lists, alias lookups and
+all graph decisions still use the latest committed state under the lock.
+Rewritten names not known beforehand can still require a provider call.
+Redis failures bypass the cache; provider and publication errors propagate.
+The worker logs cumulative local reuse, shared calls, Redis hits and remote
+inputs separately. A restarted worker starts new counters.
+
 Name resolution batches Neo4j reads and groups Milvus searches by entity type. Each input name keeps its own top-K ranking. The enterprise resolver applies scope, glossary and provisional same-document decisions in source order. The name index and the enterprise alias index share one read of the graph nodes after the graph write.
 
 For ordinary document ingestion, `metadata.entity_merge.timings_seconds` records `lock_wait`, `lock_held`, `resolve`, `merge_nodes_and_edges` and `sync_candidates`. The last three timings are included in `lock_held`; adding all five would double-count them. Compare `lock_wait` to `lock_held` for documents in the same workspace, then inspect the three stages to locate the cost. A failed merge logs the document ID and available timings. Pre-existing document records can lack these fields.

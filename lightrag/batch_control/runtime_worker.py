@@ -120,6 +120,20 @@ def observation(rag, spec):
     }
 
 
+def cache_settings(spec):
+    """Only opt in the pinned RAG revision in this batch's private runtime root."""
+    path = Path(spec["attempt_directory"]).parent / "embedding-cache.json"
+    if spec["startup"].get("purpose") != "rag" or not path.is_file():
+        return None
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        settings["batch"] == spec["data_batch_id"]
+        and settings["revision"] == spec["config_revision_id"]
+    ):
+        return settings
+    return None
+
+
 async def run(spec):
     startup = spec["startup"]
     registry = RuntimeStore(Registry(Path(spec["registry"])))
@@ -159,10 +173,17 @@ async def run(spec):
     from lightrag.api.lightrag_server import create_app
 
     args = initialize_config(force=True)
+    cache = cache_settings(spec)
+    if cache:
+        args.embedding_timeout = int(cache["timeout"])
     # This child has no listener; only its validated private channels receive
     # this per-generation key. Routes can retain their normal write-auth checks.
     args.key = spec["capability"]
     app = create_app(args)
+    if cache:
+        from .embedding_cache import install_cache
+
+        install_cache(app.state.rag, cache)
     from .index_rebuild.authority import startup_binding
     from .index_rebuild.binding import bind_vectors
     from .index_rebuild.builder import TargetIdentity

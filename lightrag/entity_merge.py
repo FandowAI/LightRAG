@@ -12,7 +12,7 @@ import json
 import math
 import sqlite3
 from collections import defaultdict
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import perf_counter
@@ -439,12 +439,37 @@ class EntityMergeManager:
         self, chunk_results: list, *, already_resolved: bool = False, **kwargs: Any
     ) -> dict[str, Any]:
         timings: dict[str, float] = {}
+        cache = getattr(self, "vector_cache", None)
+        with cache.pin() if cache else nullcontext():
+            if cache:
+                names, _ = collect_kg_merge_candidates(chunk_results)
+                with _measure_stage(timings, "precompute"):
+                    await cache.prepare(names, lambda: self._check_cancel(kwargs))
+            return await self._commit_merge(
+                chunk_results, already_resolved, timings, kwargs
+            )
+
+    @staticmethod
+    async def _check_cancel(kwargs):
+        status = kwargs.get("pipeline_status")
+        status_lock = kwargs.get("pipeline_status_lock")
+        if status is not None and status_lock is not None:
+            async with status_lock:
+                if status.get("cancellation_requested"):
+                    from lightrag.exceptions import PipelineCancelledException
+
+                    raise PipelineCancelledException(
+                        "Cancelled before identity results reached the graph"
+                    )
+
+    async def _commit_merge(self, chunk_results, already_resolved, timings, kwargs):
         waiting = perf_counter()
         completed = False
         try:
             async with self.lock():
                 timings["lock_wait"] = perf_counter() - waiting
                 with _measure_stage(timings, "lock_held"):
+                    await self._check_cancel(kwargs)
                     stats = await self.merge_unlocked(
                         chunk_results,
                         already_resolved=already_resolved,
@@ -483,18 +508,7 @@ class EntityMergeManager:
                 resolved, decisions = await self.resolve(chunk_results)
         if on_identity_resolved is not None:
             await on_identity_resolved(chunk_results, resolved, decisions)
-        status, status_lock = (
-            kwargs.get("pipeline_status"),
-            kwargs.get("pipeline_status_lock"),
-        )
-        if status is not None and status_lock is not None:
-            async with status_lock:
-                if status.get("cancellation_requested"):
-                    from lightrag.exceptions import PipelineCancelledException
-
-                    raise PipelineCancelledException(
-                        "Cancelled before identity results reached the graph"
-                    )
+        await self._check_cancel(kwargs)
         with _measure_stage(timings, "merge_nodes_and_edges"):
             await merge_nodes_and_edges(chunk_results=resolved, **kwargs)
         with _measure_stage(timings, "sync_candidates"):

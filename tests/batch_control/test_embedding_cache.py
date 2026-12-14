@@ -1,0 +1,216 @@
+import asyncio
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from lightrag import operate
+from lightrag.batch_control import runtime_worker
+from lightrag.entity_merge import EntityMergeManager
+from lightrag.utils import EmbeddingFunc
+
+pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
+
+
+class MemoryRedis:
+    def __init__(self):
+        self.data = {}
+        self.down = False
+
+    async def mget(self, keys):
+        if self.down:
+            raise ConnectionError("offline")
+        return [self.data.get(key) for key in keys]
+
+    def pipeline(self, transaction):
+        return self
+
+    def set(self, key, value, *, ex):
+        self.data[key] = value
+
+    async def execute(self):
+        if self.down:
+            raise ConnectionError("offline")
+
+
+def install(provider, store, *, symmetric=True, revision="v1"):
+    from lightrag.batch_control.embedding_cache import EmbeddingCache
+
+    embed = EmbeddingFunc(
+        2, provider, model_name="model", supports_asymmetric=not symmetric
+    )
+    manager = EntityMergeManager.__new__(EntityMergeManager)
+    rag = SimpleNamespace(
+        embedding_func=embed,
+        embedding_batch_num=2,
+        workspace="one",
+        entity_merge=manager,
+        embedding_func_max_async=4,
+    )
+    manager.rag = rag
+    for name in ("entities_vdb", "relationships_vdb", "chunks_vdb"):
+        setattr(rag, name, SimpleNamespace(embedding_func=embed))
+    EmbeddingCache(rag, store, revision).install()
+    return manager
+
+
+async def test_vector_writes_yield_to_queries_but_precede_semantic_chunking():
+    priorities = []
+
+    async def provider(texts, _priority=10):
+        priorities.append(_priority)
+        return np.array([[1, 2]])
+
+    manager = install(provider, MemoryRedis())
+    rag = manager.rag
+    await rag.entities_vdb.embedding_func(["query"], _priority=5)
+    with manager.vector_cache.pin():
+        await rag.embedding_func(["canonical"])
+    await rag.relationships_vdb.embedding_func(["write"])
+    await rag.embedding_func(["chunk"])
+    query, held, write, chunk = priorities
+    assert query < held < write < chunk
+
+
+async def test_pinned_batch_configuration_is_not_inherited_by_other_revisions(tmp_path):
+    spec = dict(
+        attempt_directory=str(tmp_path / "generation-8"),
+        data_batch_id="one",
+        config_revision_id="a",
+        startup={"purpose": "rag"},
+    )
+    config = dict(
+        batch="one",
+        revision="a",
+        space="fp8-v1",
+        socket="/run/vector/redis.sock",
+        timeout=120,
+    )
+    (tmp_path / "embedding-cache.json").write_text(json.dumps(config))
+    assert runtime_worker.cache_settings(spec) == config
+    assert runtime_worker.cache_settings(dict(spec, config_revision_id="b")) is None
+    assert runtime_worker.cache_settings(dict(spec, data_batch_id="two")) is None
+
+
+async def test_partial_hits_order_context_and_revision_isolation():
+    store = MemoryRedis()
+    calls = []
+
+    async def provider(texts, context):
+        calls.append(texts)
+        return np.array([[ord(t), int(context == "query")] for t in texts])
+
+    embed = install(provider, store, symmetric=False).rag.embedding_func
+    await embed(["A"], context="query")
+    other = install(provider, store, symmetric=False).rag.embedding_func
+    result = await other(["B", "A", "B"], context="query")
+    assert result.tolist() == [[66, 1], [65, 1], [66, 1]]
+    assert (await other(["A"], context="document")).tolist() == [[65, 0]]
+    await install(provider, store, symmetric=False, revision="v2").rag.embedding_func(
+        ["A"], context="query"
+    )
+    assert calls == [["A"], ["B"], ["A"], ["A"]]
+
+
+async def test_shared_miss_survives_one_waiter_cancelling():
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def provider(texts):
+        calls.append(texts)
+        entered.set()
+        await release.wait()
+        return np.array([[1, 2]])
+
+    embed = install(provider, MemoryRedis()).rag.embedding_func
+    first = asyncio.create_task(embed(["A"]))
+    await asyncio.wait_for(entered.wait(), 2)
+    second = asyncio.create_task(embed(["A"]))
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    release.set()
+    assert (await second).tolist() == [[1, 2]]
+    assert calls == [["A"]]
+
+
+async def test_preparation_compacts_misses_into_full_batches_and_yields_to_cancellation():
+    from lightrag.exceptions import PipelineCancelledException
+
+    calls = []
+
+    async def provider(texts, **kwargs):
+        calls.append(texts)
+        return np.array([[ord(t), 1] for t in texts])
+
+    manager = install(provider, MemoryRedis())
+    await manager.rag.embedding_func(["A", "C"])
+    await manager.vector_cache.prepare({"A", "B", "C", "D"})
+    assert calls == [["A", "C"], ["B", "D"]]
+    with pytest.raises(PipelineCancelledException):
+        await manager.merge(
+            [({"X": []}, {})],
+            pipeline_status={"cancellation_requested": True},
+            pipeline_status_lock=asyncio.Lock(),
+        )
+    assert len(calls) == 2
+
+
+async def test_bad_vectors_and_redis_outage_do_not_poison_retries():
+    store = MemoryRedis()
+    answers = iter([[[1]], [[1, 2]], [[3, 4]], [[5, 6]]])
+
+    async def provider(texts):
+        return np.array(next(answers))
+
+    embed = install(provider, store).rag.embedding_func
+    with pytest.raises(ValueError):
+        await embed(["A"])
+    assert not store.data
+    assert (await embed(["A"])).tolist() == [[1, 2]]
+    for key in store.data:
+        store.data[key] = b"bad"
+    assert (await embed(["A"])).tolist() == [[3, 4]]
+    store.down = True
+    assert (await embed(["A"])).tolist() == [[5, 6]]
+
+
+async def test_merge_batches_names_before_lock_but_reads_live_state_inside(monkeypatch):
+    store = MemoryRedis()
+    store.down = True
+    lock = asyncio.Lock()
+    calls = []
+
+    async def provider(texts, **kwargs):
+        assert not lock.locked()
+        calls.append(texts)
+        return np.array([[ord(t), 1] for t in texts])
+
+    manager = install(provider, store)
+    manager.lock = lambda: lock
+    embed = manager.rag.embedding_func
+
+    async def resolve(results):
+        assert lock.locked()
+        assert (await embed(["B"], context="query", _priority=5)).tolist() == [[66, 1]]
+        return results, []
+
+    async def publish(results):
+        assert lock.locked()
+        assert (await embed(["A", "C"], context="document")).tolist() == [
+            [65, 1],
+            [67, 1],
+        ]
+
+    async def merge_graph(**kwargs):
+        assert lock.locked()
+
+    manager.resolve = resolve
+    manager.sync_candidates = publish
+    monkeypatch.setattr(operate, "merge_nodes_and_edges", merge_graph)
+    result = await manager.merge([({"A": [], "B": []}, {("A", "C"): []})])
+    assert "precompute" in result["timings_seconds"]
+    assert sorted(map(len, calls)) == [1, 2]
+    assert sorted(t for batch in calls for t in batch) == ["A", "B", "C"]
