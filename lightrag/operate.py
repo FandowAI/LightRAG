@@ -3813,6 +3813,10 @@ async def merge_nodes_and_edges(
                 ):
                     try:
                         logger.debug(f"Processing entity {entity_name}")
+                        if planning:
+                            return await knowledge_graph_inst.reduce(
+                                (entity_name,), entities, status_logger
+                            )
                         entity_data = await _merge_nodes_then_upsert(
                             entity_name,
                             entities,
@@ -3903,6 +3907,10 @@ async def merge_nodes_and_edges(
                     try:
                         added_entities = []  # Track entities added during edge processing
 
+                        if planning:
+                            return await knowledge_graph_inst.reduce(
+                                edge_key, edges, status_logger
+                            )
                         edge_data = await _merge_edges_then_upsert(
                             edge_key[0],
                             edge_key[1],

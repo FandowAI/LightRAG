@@ -17,6 +17,7 @@ from lightrag.utils import get_env_value, logger
 from lightrag.utils_pipeline import strip_lightrag_doc_prefix
 
 from .detection import extract_claims
+from .llm import structured_options
 from .graph_recall import source_neighbors
 from .issue_index import valid_cosine
 from .lifecycle import EvidenceNotReady, write_ledger
@@ -74,6 +75,13 @@ class ConflictGovernance:
         self._issue_worker = asyncio.create_task(
             self.topic_history.run_discovery(), name="knowledge-issue-discovery"
         )
+        for i in range(1, min(8, get_env_value("KNOWLEDGE_DISCOVERY_WORKERS", 1, int))):
+            self._additional_workers.append(
+                asyncio.create_task(
+                    self.topic_history.run_discovery(backfill=False),
+                    name=f"knowledge-issue-discovery-{i}",
+                )
+            )
         self._rescan.set()
 
     async def stop(self):
@@ -316,8 +324,20 @@ class ConflictGovernance:
                     + "\n\n"
                     + prompt
                 )
+            if job.get("previous_error") == "ClaimExtractionError":
+                prompt = (
+                    "The previous response failed validation. Use compact JSON only. "
+                    "Check every quote against the original passage character for "
+                    "character, and each value against its quote. Preserve all "
+                    "supported claims. Return the complete array without commentary.\n\n"
+                    + prompt
+                )
             model = self.rag._role_llm_states["extract"].wrapped
-            return await model(prompt, _priority=DEFAULT_PROCESSING_PRIORITY + 1)
+            return await model(
+                prompt,
+                _priority=DEFAULT_PROCESSING_PRIORITY + 1,
+                **structured_options(),
+            )
 
         claims = await extract_claims(job["text"], complete)
         if claims:

@@ -1,0 +1,161 @@
+"""Managed extraction/merge handoff and recovery under actual pipeline scheduling."""
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+from .conftest import request_failed_retry
+from .test_pipeline_ingress_feed import _build_rag, _MarkerExtract
+from lightrag.utils import compute_mdhash_id
+
+pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
+
+
+async def test_one_extractor_feeds_next_document_during_blocked_merge(tmp_path):
+    from lightrag.merge_queue import ExtractionJournal
+
+    active, extracted, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def extract(chunks, *args, **kwargs):
+        if active.is_set():
+            extracted.set()
+        return [({}, {})]
+
+    async def merge(**kw):
+        active.set()
+        await release.wait()
+
+    rag = await _build_rag(tmp_path, extract, max_parallel_insert=1)
+    rag.extraction_journal = ExtractionJournal(
+        tmp_path / "queue.db", "revision", workers=1
+    )
+    rag.entity_merge = SimpleNamespace(merge=merge)
+    await rag.apipeline_enqueue_documents(input="first", file_paths="a.txt")
+    task = asyncio.create_task(rag.apipeline_process_enqueue_documents())
+    try:
+        await asyncio.wait_for(active.wait(), 5)
+        await rag.apipeline_enqueue_documents(input="second", file_paths="b.txt")
+        await asyncio.wait_for(extracted.wait(), 5)
+        assert not task.done()
+        assert (
+            await rag.doc_status.get_by_id(compute_mdhash_id("a.txt", prefix="doc-"))
+        )["status"] != "processed"
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 10)
+        await rag.finalize_storages()
+
+
+async def test_retry_reopens_journal_without_reextracting_or_losing_edges(tmp_path):
+    from lightrag.merge_queue import ExtractionJournal
+
+    calls = []
+    rows = [
+        ({"A": [{"entity_type": "person"}]}, {("A", "B"): [{"description": "exact"}]})
+    ]
+
+    async def extract(chunks, *args, **kwargs):
+        calls.append("extract")
+        return rows
+
+    seen = []
+
+    async def merge(**kwargs):
+        seen.append(kwargs["chunk_results"])
+        if len(seen) == 1:
+            raise OSError("merge unavailable")
+
+    rag = await _build_rag(tmp_path, extract, max_parallel_insert=1)
+    rag.entity_merge = SimpleNamespace(merge=merge)
+    path = tmp_path / "queue.db"
+    rag.extraction_journal = ExtractionJournal(path, "rev")
+    key = compute_mdhash_id("a.txt", prefix="doc-")
+    try:
+        await rag.apipeline_enqueue_documents(input="first", file_paths="a.txt")
+        await rag.apipeline_process_enqueue_documents()
+        assert (await rag.doc_status.get_by_id(key))["status"] == "failed"
+
+        async def unexpected_purge(*args, **kw):
+            raise AssertionError(
+                "intact pre-graph checkpoint should not purge its sources"
+            )
+
+        rag._purge_doc_chunks_and_kg = unexpected_purge
+        rag.extraction_journal = ExtractionJournal(path, "rev")
+        await request_failed_retry(rag)
+        await rag.apipeline_process_enqueue_documents()
+        assert (await rag.doc_status.get_by_id(key))["status"] == "processed"
+        assert calls == ["extract"] and seen == [rows, rows]
+        assert await rag.extraction_journal.load(key) is None
+    finally:
+        await rag.finalize_storages()
+
+
+async def test_low_overlap_first_with_bounded_bypass():
+    from lightrag.merge_queue import MergeQueue
+
+    q = MergeQueue(3)
+
+    async def publish():
+        pass
+
+    await q.submit("active", {"hot"}, publish)
+    first = await q.get()
+    await q.submit("wait", {"hot"}, publish)
+    for n in range(10):
+        await q.submit(str(n), {str(n)}, publish)
+        item = await q.get()
+        q.finish(item)
+        if n == 0:
+            assert item.doc_id == "0"
+        if item.doc_id == "wait":
+            break
+    else:
+        pytest.fail("Hot name starved")
+    q.finish(first)
+
+
+async def test_checkpoint_rejects_new_input_model_or_prompt(tmp_path):
+    from lightrag.merge_queue import ExtractionJournal
+
+    journal = ExtractionJournal(tmp_path / "queue.db", "revision")
+    rag = await _build_rag(tmp_path, _MarkerExtract(), max_parallel_insert=1)
+    try:
+        doc = {"content": "first", "process_options": "V"}
+        sig = journal.signature(rag, doc, "a", "created")
+        assert sig != journal.signature(
+            rag, {**doc, "content": "changed"}, "a", "created"
+        )
+        assert sig != journal.signature(
+            rag, {**doc, "process_options": "F"}, "a", "created"
+        )
+        rag.llm_model_name = "new-model"
+        assert sig != journal.signature(rag, doc, "a", "created")
+        rag.llm_model_name = "gpt-4o-mini"
+        rag._entity_extraction_prompt_profile = {"message": "changed"}
+        assert sig != journal.signature(rag, doc, "a", "created")
+        assert sig != ExtractionJournal(tmp_path / "queue.db", "v2").signature(
+            rag, doc, "a", "created"
+        )
+    finally:
+        await rag.finalize_storages()
+
+
+async def test_extraction_failure_terminates_without_waiting_for_merge(tmp_path):
+    from lightrag.merge_queue import ExtractionJournal
+
+    async def broken(*args, **kw):
+        raise ValueError("chunking rejected")
+
+    rag = await _build_rag(tmp_path, _MarkerExtract(), max_parallel_insert=1)
+    rag.extraction_journal = ExtractionJournal(tmp_path / "queue.db", "revision")
+    rag.chunking_func = broken
+    key = compute_mdhash_id("a.txt", prefix="doc-")
+    try:
+        await rag.apipeline_enqueue_documents(input="first", file_paths="a.txt")
+        await asyncio.wait_for(rag.apipeline_process_enqueue_documents(), 5)
+        assert (await rag.doc_status.get_by_id(key))["status"] == "failed"
+        assert await rag.extraction_journal.load(key) is None
+    finally:
+        await rag.finalize_storages()

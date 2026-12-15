@@ -86,25 +86,48 @@ class PendingRows:
             await storage.upsert(self.updates)
 
 
-class GraphMergePlan:
+class Overlay:
+    """One reducer's writes; endpoint effects travel with their edge."""
+
     supports_single_read_edge_merge = True
 
-    def __init__(self, resolved, stores):
-        names, pairs = operate.collect_kg_merge_candidates(resolved)
-        self.names = sorted(names)
-        self.pairs = sorted(pairs)
-        self.resolved = resolved
-        self.stores = stores
+    def __init__(self, base):
+        self.base = base
+        self.entities = PendingRows(base.entities)
+        self.relations = PendingRows(base.relations)
         self.truncations = TokenLimitTruncationTally()
         self.nodes = {}
         self.edges = {}
         self.entity_vectors = PendingRows()
         self.relation_vectors = PendingRows()
 
-    async def prepare(self):
-        self.base = await Snapshot.read(self.names, self.pairs, self.stores)
-        self.entities = PendingRows(self.base.entities)
-        self.relations = PendingRows(self.base.relations)
+    async def get_node(self, name):
+        return self.nodes.get(name, self.base.nodes.get(name))
+
+    async def get_edge(self, src, tgt):
+        return self.base.edges.get((src, tgt))
+
+    async def upsert_node(self, name, node_data):
+        # Neo4j SET +=; the caller subsequently adds a return-only entity_name.
+        self.nodes[name] = {**(await self.get_node(name) or {}), **node_data}
+
+    async def upsert_edge(self, src, tgt, edge_data):
+        self.edges[src, tgt] = dict(edge_data)
+
+
+class GraphMergePlan(Overlay):
+    def __init__(self, resolved, stores):
+        names, pairs = operate.collect_kg_merge_candidates(resolved)
+        self.names = sorted(names)
+        self.pairs = sorted(pairs)
+        self.resolved = resolved
+        self.stores = stores
+        self.reused = 0
+        self.reducers = {}
+
+    async def prepare(self, previous):
+        super().__init__(await Snapshot.read(self.names, self.pairs, self.stores))
+        self.previous = previous
         # Sibling edges must still serialize updates to their shared endpoints,
         # but they never hold the real workspace's locks across an LLM call.
         config = dict(
@@ -112,6 +135,7 @@ class GraphMergePlan:
             workspace=f"plan-{id(self)}",
             _merge_planning=True,
         )
+        self.config = config
         await operate.merge_nodes_and_edges(
             self.resolved,
             self,
@@ -136,19 +160,55 @@ class GraphMergePlan:
             },
         )
 
-    async def get_node(self, name):
-        return self.nodes.get(name, self.base.nodes.get(name))
-
-    async def get_edge(self, src, tgt):
-        return self.base.edges.get((src, tgt))
-
-    async def upsert_node(self, name, node_data):
-        # Neo4j uses SET +=. Copy now: the caller adds a return-only
-        # entity_name to its payload immediately after upsert.
-        self.nodes[name] = {**(await self.get_node(name) or {}), **node_data}
-
-    async def upsert_edge(self, src, tgt, edge_data):
-        self.edges[src, tgt] = dict(edge_data)
+    async def reduce(self, names, rows, status_logger):
+        """Run under private endpoint locks. Match every input, including absence."""
+        edge = len(names) == 2
+        relation_key = make_relation_chunk_key(*names) if edge else None
+        inputs = Snapshot(
+            {n: await self.get_node(n) for n in names},
+            {names: self.base.edges.get(names)} if edge else {},
+            {n: await self.entities.get_by_id(n) for n in names},
+            {relation_key: self.base.relations.get(relation_key)} if edge else {},
+        )
+        old = self.previous.get(names)
+        if old and old[0] == rows and old[1].base == inputs:
+            _, delta, result = old
+            self.reused += 1
+        else:
+            delta = Overlay(inputs)
+            common = dict(
+                knowledge_graph_inst=delta,
+                entity_vdb=delta.entity_vectors,
+                global_config=self.config,
+                pipeline_status=self.stores.get("pipeline_status"),
+                pipeline_status_lock=self.stores.get("pipeline_status_lock"),
+                llm_response_cache=self.stores.get("llm_response_cache"),
+                entity_chunks_storage=delta.entities,
+                status_logger=status_logger,
+                truncation_tally=delta.truncations,
+            )
+            if edge:
+                added = []
+                data = await operate._merge_edges_then_upsert(
+                    *names,
+                    rows,
+                    relationships_vdb=delta.relation_vectors,
+                    added_entities=added,
+                    relation_chunks_storage=delta.relations,
+                    **common,
+                )
+                result = (data, added)
+            else:
+                result = await operate._merge_nodes_then_upsert(*names, rows, **common)
+        self.reducers[names] = (rows, delta, result)
+        self.nodes.update(delta.nodes)
+        self.edges.update(delta.edges)
+        self.truncations.absorb(delta.truncations)
+        await delta.entities.apply(self.entities)
+        await delta.relations.apply(self.relations)
+        await delta.entity_vectors.apply(self.entity_vectors)
+        await delta.relation_vectors.apply(self.relation_vectors)
+        return result
 
     def domains(self, manager, original):
         raw_names, _ = operate.collect_kg_merge_candidates(original)
@@ -206,10 +266,12 @@ async def commit_batch(manager, original, options, timings):
         admission=0.0, lock_wait=0.0, lock_held=0.0, prepare=0.0, resolve=0.0
     )
     raw_names, _ = operate.collect_kg_merge_candidates(original)
-    for attempt in range(4):
+    previous = {}
+    timings.update(reused=0, reducers=0, identity_conflicts=0, snapshot_conflicts=0)
+    for attempt in range(6):
         timings["retries"] = attempt
         queued = perf_counter()
-        async with manager.planning_slot(exclusive=attempt >= 2):
+        async with manager.planning_slot(exclusive=attempt >= 4):
             timings["admission"] += perf_counter() - queued
             await manager._check_cancel(options)
             started = perf_counter()
@@ -218,7 +280,10 @@ async def commit_batch(manager, original, options, timings):
             cache = getattr(manager, "vector_cache", None)
             if cache and (extra := set(plan.names) - raw_names):
                 await cache.prepare(extra, lambda: manager._check_cancel(options))
-            await plan.prepare()
+            await plan.prepare(previous)
+            previous = plan.reducers
+            timings["reused"] += plan.reused
+            timings["reducers"] += len(plan.reducers) - plan.reused
             timings["prepare"] += perf_counter() - started
             stripes, names = plan.domains(manager, original)
             waiting = perf_counter()
@@ -232,9 +297,13 @@ async def commit_batch(manager, original, options, timings):
                     await manager._check_cancel(options)
                     current, decisions = await manager.resolve(original)
                     timings["resolve"] += perf_counter() - held
-                    if current != resolved or plan.base != await Snapshot.read(
+                    if current != resolved:
+                        timings["identity_conflicts"] += 1
+                        continue
+                    if plan.base != await Snapshot.read(
                         plan.names, plan.pairs, options
                     ):
+                        timings["snapshot_conflicts"] += 1
                         continue
                     await manager._check_cancel(options)
                     if hook:

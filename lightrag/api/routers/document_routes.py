@@ -6125,6 +6125,8 @@ def create_document_routes(
                 rag.chunk_entity_relation_graph,
                 rag.doc_status,
             ]
+            if getattr(rag, "extraction_journal", None) is not None:
+                storages.append(rag.extraction_journal)
 
             # Log storage drop start
             append_pipeline_history(

@@ -1,0 +1,256 @@
+import json
+import sqlite3
+from types import SimpleNamespace
+
+import pytest
+
+from lightrag.exceptions import EmptyTruncatedResponseError
+from lightrag.conflict_governance.topic_service import TopicHistoryService
+
+pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
+
+
+async def test_migrate_once_defer_writes_and_keep_tombstones(tmp_path):
+    from lightrag.kg.sqlite_llm_cache import SQLiteLLMCache
+
+    def cache():
+        return SQLiteLLMCache(
+            namespace="llm_response_cache",
+            workspace="",
+            global_config={"working_dir": str(tmp_path)},
+            embedding_func=None,
+        )
+
+    src = tmp_path / "kv_store_llm_response_cache.json"
+    src.write_text(
+        json.dumps({"a": {"return": "原文", "create_time": 5}, "b": {"return": "old"}})
+    )
+    first = cache()
+    await first.initialize()
+    assert (await first.get_by_id("a"))["return"] == "原文"
+    await first.upsert(
+        {
+            "a": {"return": "new"},
+            "d:extract:x": {"return": "discard"},
+            "d:query:y": {"return": "keep"},
+        }
+    )
+    await first.delete(["b"])
+    assert (await first.get_by_id("a"))["create_time"] == 5
+    with sqlite3.connect(first.path) as db:
+        assert db.execute("SELECT count(*) FROM cache").fetchone()[0] == 2
+    assert await first.drop_pending_upserts(cache_types={"extract"}) == 1
+    await first.index_done_callback()
+    await first.finalize()
+    second = cache()
+    await second.initialize()
+    assert [
+        x and x["return"]
+        for x in await second.get_by_ids(["b", "a", "d:extract:x", "d:query:y"])
+    ] == [None, "new", None, "keep"]
+    assert await second.filter_keys({"b", "a"}) == {"b"}
+    await second.drop()
+    await second.finalize()
+    third = cache()
+    await third.initialize()
+    assert await third.is_empty()
+    await third.finalize()
+
+
+async def test_failed_cache_commit_can_retry_without_dropping_updates(tmp_path):
+    from lightrag.kg.sqlite_llm_cache import SQLiteLLMCache
+
+    cache = SQLiteLLMCache(
+        namespace="llm_response_cache",
+        workspace="",
+        global_config={"working_dir": str(tmp_path)},
+        embedding_func=None,
+    )
+    await cache.initialize()
+    with sqlite3.connect(cache.path) as db:
+        db.execute(
+            "CREATE TRIGGER fail BEFORE INSERT ON cache BEGIN SELECT RAISE(ABORT,'full'); END"
+        )
+    await cache.upsert({"doc": {"return": "retained"}})
+    with pytest.raises(sqlite3.DatabaseError):
+        await cache.index_done_callback()
+    assert await cache.has_pending_index_ops()
+    with sqlite3.connect(cache.path) as db:
+        db.execute("DROP TRIGGER fail")
+    await cache.index_done_callback()
+    assert not await cache.has_pending_index_ops()
+    assert (await cache.get_by_id("doc"))["return"] == "retained"
+    await cache.finalize()
+
+
+async def test_governance_retries_only_truncated_draft_within_context():
+    budgets = []
+
+    async def model(prompt, **kw):
+        budgets.append(kw["max_tokens"])
+        if len(budgets) == 1:
+            raise EmptyTruncatedResponseError("no text")
+        return "complete"
+
+    topic = object.__new__(TopicHistoryService)
+    topic.rag = SimpleNamespace(
+        _role_llm_states={"extract": SimpleNamespace(wrapped=model)}
+    )
+    topic.truncation_retry_tokens = 8192
+    topic.rewrite_output_tokens = 4096
+    assert await topic._draft_completion(topic.complete, "draft") == "complete"
+    assert budgets == [4096, 8192]
+
+
+async def test_separate_governance_model_never_loops_on_truncation():
+    async def model(prompt, **kw):
+        calls.append(kw["max_tokens"])
+        raise EmptyTruncatedResponseError("no text")
+
+    calls = []
+    topic = object.__new__(TopicHistoryService)
+    topic.truncation_retry_tokens = 8192
+    topic.rewrite_output_tokens = 4096
+    with pytest.raises(EmptyTruncatedResponseError):
+        await topic._draft_completion(model, "draft")
+    assert calls == [4096, 8192]
+
+
+async def test_managed_queue_requires_single_writer_and_pins_cache_before_role_binding(
+    tmp_path, monkeypatch
+):
+    import os
+    from lightrag.batch_control import runtime_worker
+    from lightrag.kg.sqlite_llm_cache import SQLiteLLMCache
+    from tests.pipeline.test_pipeline_ingress_feed import _build_rag, _MarkerExtract
+
+    settings = dict(
+        batch_graph_merge=True,
+        merge_workers=6,
+        claim_workers=6,
+        revision="rev",
+        queue_capacity=500,
+        draft_retry_tokens=8192,
+        discovery_workers=4,
+        direct_governance_json=True,
+    )
+    with pytest.raises(ValueError):
+        runtime_worker.configure_split_ingestion(settings, 2, "neo4j_milvus")
+    with monkeypatch.context() as m:
+        m.setattr(os, "environ", os.environ.copy())
+        runtime_worker.configure_split_ingestion(settings, 1, "neo4j_milvus")
+        rag = await _build_rag(tmp_path, _MarkerExtract(), max_parallel_insert=1)
+        try:
+            assert isinstance(rag.llm_response_cache, SQLiteLLMCache)
+            assert os.environ["KNOWLEDGE_CLAIM_WORKERS"] == "6"
+            assert os.environ["KNOWLEDGE_DRAFT_RETRY_TOKENS"] == "8192"
+            from unittest.mock import AsyncMock
+            from lightrag.conflict_governance.llm import GovernanceCompletion
+            from lightrag.conflict_governance.service import ConflictGovernance
+            from lightrag.conflict_governance.store import GovernanceStore
+
+            rag._role_llm_states["extract"].wrapped = AsyncMock(return_value="[]")
+            service = ConflictGovernance(rag, GovernanceStore(tmp_path / "claims.db"))
+            await service.topic_history.complete("review")
+            assert rag._role_llm_states["extract"].wrapped.await_args.kwargs[
+                "extra_body"
+            ] == {"thinking": {"type": "disabled"}}
+            m.setenv("KNOWLEDGE_REWRITE_LLM_ENABLED", "true")
+            for k in ("API_KEY", "BASE_URL", "MODEL"):
+                m.setenv("KNOWLEDGE_GOVERNANCE_LLM_" + k, "test")
+            writer = GovernanceCompletion()
+            writer._request = AsyncMock(return_value="{}")
+            await writer.complete("draft", max_tokens=4096)
+            assert writer._request.await_args.kwargs["extra_body"] == {
+                "thinking": {"type": "disabled"}
+            }
+        finally:
+            await rag.finalize_storages()
+
+
+async def test_invalid_claim_retry_changes_prompt_and_preserves_evidence_checks(
+    tmp_path,
+):
+    from unittest.mock import AsyncMock
+    from lightrag.conflict_governance.service import ConflictGovernance
+    from lightrag.conflict_governance.store import GovernanceStore
+    from lightrag.conflict_governance.detection import ClaimExtractionError
+
+    store = GovernanceStore(tmp_path / "gov.sqlite3")
+    store.enqueue("d", "d.md", {"c": "原文。"})
+    model = AsyncMock(
+        return_value='[{"subject":"A","predicate":"P","value":"B","quote":"absent"}]'
+    )
+    rag = SimpleNamespace(
+        chunks_vdb=SimpleNamespace(
+            get_vectors_by_ids=AsyncMock(return_value={}),
+            query=AsyncMock(return_value=[]),
+        ),
+        _role_llm_states={"extract": SimpleNamespace(wrapped=model)},
+    )
+    svc = ConflictGovernance(rag, store)
+    job = store.take_job()
+    with pytest.raises(ClaimExtractionError):
+        await svc._detect(job)
+    store.fail(job, "ClaimExtractionError")
+    with store._db(write=True) as db:
+        db.execute("UPDATE jobs SET deadline=0")
+    again = store.take_job()
+    with pytest.raises(ClaimExtractionError):
+        await svc._detect(again)
+    a, b = model.await_args_list
+    assert "原文。" in b.args[0] and a.args[0] != b.args[0]
+    assert again["id"] == job["id"]
+
+
+async def test_parallel_discovery_leases_distinct_jobs_and_releases_on_stop(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    from lightrag.conflict_governance.service import ConflictGovernance
+    from lightrag.conflict_governance.store import GovernanceStore
+
+    monkeypatch.setenv("KNOWLEDGE_DISCOVERY_WORKERS", "2")
+    store = GovernanceStore(tmp_path / "jobs.db")
+    svc = ConflictGovernance(SimpleNamespace(), store)
+    for i in ("a", "b"):
+        store.enqueue(i, i, {i: "事实。"})
+        store.finish(store.take_job(), [], discover_issues=True)
+    await svc.topic_history.backfill_issues()
+    active = set()
+    ready = asyncio.Event()
+
+    async def slow(job):
+        active.add(job["job_id"])
+        if len(active) == 2:
+            ready.set()
+        await asyncio.Event().wait()
+
+    svc.topic_history.discover_job = slow
+    svc.start()
+    try:
+        await asyncio.wait_for(ready.wait(), 2)
+    finally:
+        await svc.stop()
+    assert svc.topic_history.issues.discovery_counts() == {"queued": 2}
+
+
+async def test_migrated_workspace_keeps_cache_tombstones_across_revision(
+    tmp_path, monkeypatch
+):
+    from lightrag import LightRAG
+    from lightrag.kg.sqlite_llm_cache import SQLiteLLMCache
+    from tests.pipeline.test_pipeline_ingress_feed import _build_rag, _MarkerExtract
+
+    monkeypatch.setenv("LIGHTRAG_MANAGED_SQLITE_LLM_CACHE", "1")
+    rag = await _build_rag(tmp_path, _MarkerExtract(), max_parallel_insert=1)
+    await rag.finalize_storages()
+    monkeypatch.delenv("LIGHTRAG_MANAGED_SQLITE_LLM_CACHE")
+    reopened = LightRAG(
+        working_dir=rag.working_dir,
+        workspace=rag.workspace,
+        llm_model_func=rag.llm_model_func,
+        embedding_func=rag.embedding_func,
+        tokenizer=rag.tokenizer,
+    )
+    assert isinstance(reopened.llm_response_cache, SQLiteLLMCache)

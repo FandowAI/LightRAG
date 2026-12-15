@@ -9,6 +9,13 @@ from lightrag.utils import get_env_value
 _LIMITERS = WeakValueDictionary()
 
 
+def structured_options():
+    """Opt in only on a provider that supports direct JSON without reasoning."""
+    if get_env_value("KNOWLEDGE_DIRECT_JSON", False, bool):
+        return {"extra_body": {"thinking": {"type": "disabled"}}}
+    return {}
+
+
 def _provider_request(retries):
     # The existing adapter owns retry classification, client cleanup and
     # truncated-response handling. OpenAI is optional with both roles off.
@@ -61,5 +68,6 @@ class GovernanceCompletion:
                 api_key=self._api_key,
                 timeout=self.timeout,
                 stream=False,
+                **(structured_options() if max_tokens is not None else {}),
                 **({"max_tokens": max_tokens} if max_tokens is not None else {}),
             )

@@ -301,7 +301,7 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
                 (now, self.max_attempts),
             )
             row = db.execute(
-                """SELECT j.id,doc_id,chunk_id,file_path,text,a.aliases,g.payload FROM jobs j
+                """SELECT j.id,doc_id,chunk_id,file_path,text,j.error AS previous_error,a.aliases,g.payload FROM jobs j
                 LEFT JOIN cpt_subject_aliases a ON a.job_id=j.id
                 LEFT JOIN cpt_claim_graph g ON g.job_id=j.id
                 WHERE state IN ('queued','running') AND deadline<=? ORDER BY id LIMIT 1""",

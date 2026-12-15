@@ -620,6 +620,7 @@ class _BatchRunContext:
     # ``None`` disables the check and exists only for call paths that construct
     # a context outside a reservation (tests).
     run_owner_token: str | None = None
+    merge_queue: Any = None
 
 
 class _PipelineMixin:
@@ -2759,6 +2760,13 @@ class _PipelineMixin:
             workers.append(asyncio.create_task(self._analyze_worker(ctx)))
         for _ in range(max(1, self.max_parallel_insert)):
             workers.append(asyncio.create_task(self._process_worker(ctx)))
+        journal = getattr(self, "extraction_journal", None)
+        if journal is not None:
+            from lightrag.merge_queue import MergeQueue
+
+            ctx.merge_queue = MergeQueue(journal.capacity)
+            for _ in range(journal.workers):
+                workers.append(asyncio.create_task(ctx.merge_queue.consume(ctx)))
 
         # In-batch feeder (Phase 2): ``ingress`` comes from the caller — the
         # run resolves it once against its workspace snapshot — so a batch can
@@ -2831,6 +2839,8 @@ class _PipelineMixin:
             await asyncio.gather(*(q.join() for q in ctx.parse_queues.values()))
             await ctx.q_analyze.join()
             await ctx.q_process.join()
+            if ctx.merge_queue is not None:
+                await ctx.merge_queue.join()
 
             # Queues drained. Stop the feeder (cancel = cooperative stop; a
             # cancelled parse-queue put rolls back in _admit_fed_document), then
@@ -2845,6 +2855,8 @@ class _PipelineMixin:
             await asyncio.gather(*(q.join() for q in ctx.parse_queues.values()))
             await ctx.q_analyze.join()
             await ctx.q_process.join()
+            if ctx.merge_queue is not None:
+                await ctx.merge_queue.join()
         finally:
             # Wake native parser bridges before cancelling worker tasks. Their
             # underlying worker thread then stops waiting for an in-flight LLM
@@ -5067,12 +5079,9 @@ class _PipelineMixin:
 
         file_path = resolve_doc_file_path(status_doc=status_doc)
         current_file_number = 0
-        file_extraction_stage_ok = False
         process_start_time = int(time.time())
         first_stage_tasks: list[asyncio.Task] = []
-        entity_relation_task: asyncio.Task | None = None
         chunks: dict[str, Any] = {}
-        content_data: dict[str, Any] | None = None
         extraction_meta: dict[str, Any] = {}
         chunk_results: list = []
         doc_process_opts = parse_process_options("")
@@ -5104,7 +5113,53 @@ class _PipelineMixin:
                 return chunk_ids, len(chunk_ids)
             return chunk_fields_from_status_doc(status_doc)
 
-        async with ctx.semaphore:
+        queue = getattr(ctx, "merge_queue", None)
+        journal = self.extraction_journal if queue is not None else None
+        signature = None
+
+        async def persist_chunks():
+            # Both fresh and resumed results must populate the vector buffer;
+            # a previous attempt may have died before its derived-store flush.
+            first_stage_tasks.extend(
+                [
+                    asyncio.create_task(
+                        self._upsert_doc_status_transition(
+                            ctx=ctx,
+                            doc_id=doc_id,
+                            status=DocStatus.PROCESSING,
+                            status_doc=status_doc,
+                            file_path=file_path,
+                            extra_fields={
+                                "chunks_count": len(chunks),
+                                "chunks_list": list(chunks),
+                            },
+                            metadata_extra={
+                                "process_start_time": process_start_time,
+                                **extraction_meta,
+                            },
+                        )
+                    ),
+                    asyncio.create_task(self.chunks_vdb.upsert(chunks)),
+                    asyncio.create_task(self.text_chunks.upsert(chunks)),
+                ]
+            )
+            await asyncio.gather(*first_stage_tasks)
+
+        async def enqueue_merge():
+            nonlocal chunks, chunk_results
+            from lightrag.merge_queue import scheduling_names
+
+            names = scheduling_names(chunk_results, getattr(self, "entity_merge", None))
+            # Keep only the keys needed by cancellation/failure bookkeeping.
+            chunks = dict.fromkeys(chunks)
+            chunk_results = []
+            await queue.submit(doc_id, names, publish)
+
+        async def extract():
+            nonlocal chunks, chunk_results, file_path, process_start_time, signature
+            nonlocal current_file_number, doc_process_opts
+            nonlocal extraction_meta, analyze_truncation
+            entity_relation_task: asyncio.Task | None = None
             try:
                 # Resolve file_path from full_docs before honoring a queued
                 # cancellation so corrupted doc_status placeholders do not
@@ -5176,17 +5231,44 @@ class _PipelineMixin:
                     process_options=(content_data or {}).get("process_options") or "",
                 )
 
+                saved = None
+                if journal and not doc_process_opts.skip_kg:
+                    signature = journal.signature(
+                        self, content_data or {}, file_path, status_doc.created_at
+                    )
+                    saved = await journal.load(doc_id, signature)
+
                 # Resume guard: if content was already extracted under
                 # earlier process_options, purge stale chunks + KG before
                 # rebuilding.
-                await self._purge_stale_extraction_if_resuming(
-                    doc_id=doc_id,
-                    status_doc=status_doc,
-                    file_path=file_path,
-                    content_data=content_data,
-                    pipeline_status=ctx.pipeline_status,
-                    pipeline_status_lock=ctx.pipeline_status_lock,
+                metadata = status_doc.metadata or {}
+                intact = (
+                    saved is not None
+                    and metadata.get(KG_WRITE_STATE_METADATA_KEY)
+                    == KG_WRITE_STATE_PRE_GRAPH
+                    and KG_PURGE_METADATA_KEY not in metadata
+                    and list(saved[0]) == list(status_doc.chunks_list or [])
                 )
+                if not intact:
+                    await self._purge_stale_extraction_if_resuming(
+                        doc_id=doc_id,
+                        status_doc=status_doc,
+                        file_path=file_path,
+                        content_data=content_data,
+                        pipeline_status=ctx.pipeline_status,
+                        pipeline_status_lock=ctx.pipeline_status_lock,
+                    )
+
+                if saved is not None:
+                    chunks, chunk_results, extraction_meta, analyze_truncation = saved
+                    logger.info(
+                        "Resuming durable extraction doc_id=%s chunks=%d",
+                        doc_id,
+                        len(chunks),
+                    )
+                    await persist_chunks()
+                    await enqueue_merge()
+                    return False
 
                 # Chunker dispatch is driven by whether ``process_options``
                 # explicitly named a chunking strategy:
@@ -5765,33 +5847,7 @@ class _PipelineMixin:
                 )
 
                 # Stage 1: persist doc_status PROCESSING + chunks in parallel.
-                doc_status_task = asyncio.create_task(
-                    self._upsert_doc_status_transition(
-                        ctx=ctx,
-                        doc_id=doc_id,
-                        status=DocStatus.PROCESSING,
-                        status_doc=status_doc,
-                        file_path=file_path,
-                        extra_fields={
-                            "chunks_count": len(chunks),
-                            "chunks_list": list(chunks.keys()),
-                        },
-                        metadata_extra={
-                            "process_start_time": process_start_time,
-                            **extraction_meta,
-                        },
-                    )
-                )
-                chunks_vdb_task = asyncio.create_task(self.chunks_vdb.upsert(chunks))
-                text_chunks_task = asyncio.create_task(self.text_chunks.upsert(chunks))
-                first_stage_tasks = [
-                    doc_status_task,
-                    chunks_vdb_task,
-                    text_chunks_task,
-                ]
-                entity_relation_task = None
-
-                await asyncio.gather(*first_stage_tasks)
+                await persist_chunks()
 
                 # Stage 2: entity/relation extraction (after text_chunks are
                 # saved).  When the user opted out via process_options '!',
@@ -5814,9 +5870,39 @@ class _PipelineMixin:
                         )
                     )
                     chunk_results = await entity_relation_task
-                file_extraction_stage_ok = True
+                if signature is not None:
+                    # Extraction attaches cache references to the stored chunks,
+                    # not necessarily to the dict originally passed to upsert.
+                    stored = await self.text_chunks.get_by_ids(list(chunks))
+                    for key, row in zip(chunks, stored, strict=True):
+                        if not row or row.get("full_doc_id") != doc_id:
+                            raise RuntimeError(
+                                "Extraction checkpoint missing required source chunk"
+                            )
+                        chunks[key]["llm_cache_list"] = row.get("llm_cache_list", [])
+                    await self._flush_storages(
+                        [self.text_chunks, self.llm_response_cache]
+                    )
+                    await journal.save(
+                        doc_id,
+                        signature,
+                        chunks,
+                        chunk_results,
+                        extraction_meta,
+                        truncation_metadata_extra().get(LLM_TRUNCATION_METADATA_KEY),
+                    )
+                    await enqueue_merge()
+                    return False
+                return True
 
             except Exception as e:
+                if isinstance(e, IndexFlushError):
+                    async with ctx.pipeline_status_lock:
+                        ctx.pipeline_status.update(
+                            cancellation_requested=True,
+                            cancellation_reason="internal_error",
+                            cancellation_detail=str(e),
+                        )
                 pending_tasks = first_stage_tasks + (
                     [entity_relation_task] if entity_relation_task else []
                 )
@@ -5852,181 +5938,194 @@ class _PipelineMixin:
                     pipeline_status_lock=ctx.pipeline_status_lock,
                 )
 
-            # Concurrency is controlled by keyed lock for individual
-            # entities and relationships.
-            if file_extraction_stage_ok:
-                try:
-                    await self._raise_if_cancelled(
-                        ctx.pipeline_status, ctx.pipeline_status_lock
-                    )
+        async def publish():
+            nonlocal chunks, chunk_results
+            try:
+                await self._raise_if_cancelled(
+                    ctx.pipeline_status, ctx.pipeline_status_lock
+                )
+                if signature is not None:
+                    payload = await journal.load(doc_id, signature)
+                    if payload is None:
+                        raise RuntimeError("Missing durable extraction at merge")
+                    chunks, chunk_results, _, _ = payload
 
-                    # Use chunk_results from entity_relation_task.  When
-                    # skip_kg is set, chunk_results is empty so there are no
-                    # nodes/edges to merge — but we still need to flush the
-                    # chunks_vdb / text_chunks writes (already done above)
-                    # and reach PROCESSED.
-                    governance = getattr(self, "conflict_governance", None)
-                    merge_manager = getattr(self, "entity_merge", None)
-                    identity_hook = {}
-                    if governance is not None:
-                        if merge_manager and not doc_process_opts.skip_kg:
-                            identity_hook["on_identity_resolved"] = partial(
-                                governance.stage_resolved, doc_id, file_path, chunks
-                            )
-                        else:
-                            await governance.stage(doc_id, file_path, chunks)
-                    merge_stats = None
-                    if not doc_process_opts.skip_kg:
-                        merge_func = (
-                            merge_manager.merge
-                            if merge_manager
-                            else merge_nodes_and_edges
+                # Use chunk_results from entity_relation_task.  When
+                # skip_kg is set, chunk_results is empty so there are no
+                # nodes/edges to merge — but we still need to flush the
+                # chunks_vdb / text_chunks writes (already done above)
+                # and reach PROCESSED.
+                governance = getattr(self, "conflict_governance", None)
+                merge_manager = getattr(self, "entity_merge", None)
+                identity_hook = {}
+                if governance is not None:
+                    if merge_manager and not doc_process_opts.skip_kg:
+                        identity_hook["on_identity_resolved"] = partial(
+                            governance.stage_resolved, doc_id, file_path, chunks
                         )
-                        merge_stats = await merge_func(
-                            chunk_results=chunk_results,
-                            **identity_hook,
-                            knowledge_graph_inst=self.chunk_entity_relation_graph,
-                            entity_vdb=self.entities_vdb,
-                            relationships_vdb=self.relationships_vdb,
-                            global_config=self._build_global_config(),
-                            full_entities_storage=self.full_entities,
-                            full_relations_storage=self.full_relations,
-                            doc_id=doc_id,
-                            pipeline_status=ctx.pipeline_status,
-                            pipeline_status_lock=ctx.pipeline_status_lock,
-                            llm_response_cache=self.llm_response_cache,
-                            entity_chunks_storage=self.entity_chunks,
-                            relation_chunks_storage=self.relation_chunks,
-                            current_file_number=current_file_number,
-                            total_files=ctx.total_files,
-                            file_path=file_path,
-                            on_anchors_durable=partial(
-                                self._mark_graph_mutation_started, doc_id, status_doc
-                            ),
-                            truncation_tally=truncation_tally,
-                        )
-
-                    # If another in-flight document already triggered an abort
-                    # (e.g. a storage flush error set cancellation_requested),
-                    # do not mark PROCESSED or re-run _insert_done here: the
-                    # shared flush buffer is being torn down, so re-flushing
-                    # would just re-raise the same error. Bail out as cancelled
-                    # so this document is FAILED and retried on the next run.
-                    await self._raise_if_cancelled(
-                        ctx.pipeline_status, ctx.pipeline_status_lock
+                    else:
+                        await governance.stage(doc_id, file_path, chunks)
+                merge_stats = None
+                if not doc_process_opts.skip_kg:
+                    merge_func = (
+                        merge_manager.merge if merge_manager else merge_nodes_and_edges
                     )
-
-                    # Flush ALL derived stores BEFORE the durable PROCESSED
-                    # write. doc_status backends persist immediately on
-                    # upsert, so writing PROCESSED first opens a crash window
-                    # where the status is durable but the graph/vector/chunk
-                    # data is not — a false PROCESSED that recovery can never
-                    # detect (status is the commit record).
-                    await self._insert_done()
-
-                    # A sibling document's flush error may have aborted the
-                    # batch while our flush ran; do not mark PROCESSED during
-                    # teardown — bail out so this document is FAILED and
-                    # retried on the next run.
-                    await self._raise_if_cancelled(
-                        ctx.pipeline_status, ctx.pipeline_status_lock
-                    )
-
-                    process_end_time = int(time.time())
-                    await self._upsert_doc_status_transition(
-                        ctx=ctx,
+                    merge_stats = await merge_func(
+                        chunk_results=chunk_results,
+                        **identity_hook,
+                        knowledge_graph_inst=self.chunk_entity_relation_graph,
+                        entity_vdb=self.entities_vdb,
+                        relationships_vdb=self.relationships_vdb,
+                        global_config=self._build_global_config(),
+                        full_entities_storage=self.full_entities,
+                        full_relations_storage=self.full_relations,
                         doc_id=doc_id,
-                        status=DocStatus.PROCESSED,
-                        status_doc=status_doc,
-                        file_path=file_path,
-                        extra_fields={
-                            "chunks_count": len(chunks),
-                            "chunks_list": list(chunks.keys()),
-                        },
-                        metadata_extra={
-                            "process_start_time": process_start_time,
-                            "process_end_time": process_end_time,
-                            **(
-                                {"entity_merge": merge_stats}
-                                if merge_stats is not None
-                                else {}
-                            ),
-                            **extraction_meta,
-                            # Empty on a clean run, which is what CLEARS a
-                            # previous attempt's summary: the key is not in the
-                            # carry-over whitelist, so absence means "this
-                            # attempt did not truncate", never "unchanged".
-                            **truncation_metadata_extra(),
-                        },
-                        # A PROCESSED document has no purge in flight by
-                        # definition, so retire any journal that a resume purge
-                        # left behind. Belt-and-braces next to
-                        # _clear_kg_purge_journal: a surviving ``completed``
-                        # journal would name a stale operation id and collide
-                        # with the next purge of this document.
-                        # kg_write_state is deliberately NOT dropped — it is
-                        # monotonic history, and the anchors written during this
-                        # run are the proof from here on.
-                        metadata_drop=(KG_PURGE_METADATA_KEY,),
-                    )
-
-                    if getattr(self, "conflict_governance", None) is not None:
-                        await self.conflict_governance.record(doc_id, file_path, chunks)
-
-                    async with ctx.pipeline_status_lock:
-                        log_message = (
-                            f"Completed processing file "
-                            f"{current_file_number}/{ctx.total_files}: "
-                            f"{file_path}"
-                        )
-                        logger.info(log_message)
-                        ctx.pipeline_status["latest_message"] = log_message
-                        append_pipeline_history(ctx.pipeline_status, log_message)
-
-                except Exception as e:
-                    # A storage flush failure (raised by _insert_done) is not
-                    # attributable to this document: index_done_callback flushes
-                    # a buffer shared across concurrently-processed files. We
-                    # cannot tell whose record failed, so continuing risks
-                    # marking other in-flight files PROCESSED with missing data.
-                    # Abort the whole batch via the cooperative cancellation
-                    # flag, tagging it as an internal error with the driver name
-                    # and root cause so it is distinguishable from a user cancel.
-                    if isinstance(e, IndexFlushError):
-                        async with ctx.pipeline_status_lock:
-                            ctx.pipeline_status.update(
-                                {
-                                    "cancellation_requested": True,
-                                    "cancellation_reason": "internal_error",
-                                    "cancellation_detail": (
-                                        f"{e.storage_name}[{e.namespace}]: "
-                                        f"{e.__cause__}"
-                                    ),
-                                }
-                            )
-                        logger.error(
-                            f"Aborting pipeline batch due to storage flush error: {e}"
-                        )
-                    await self._finalize_doc_failure(
-                        ctx=ctx,
-                        doc_id=doc_id,
-                        status_doc=status_doc,
-                        file_path=file_path,
-                        error=e,
-                        stage_label="merge",
-                        current_file_number=current_file_number,
-                        total_files=ctx.total_files,
-                        failed_chunks_snapshot=get_failed_chunk_snapshot(),
-                        pending_tasks=[],
-                        metadata_extra={
-                            "process_start_time": process_start_time,
-                            "process_end_time": int(time.time()),
-                            **extraction_meta,
-                            **truncation_metadata_extra(),
-                        },
                         pipeline_status=ctx.pipeline_status,
                         pipeline_status_lock=ctx.pipeline_status_lock,
+                        llm_response_cache=self.llm_response_cache,
+                        entity_chunks_storage=self.entity_chunks,
+                        relation_chunks_storage=self.relation_chunks,
+                        current_file_number=current_file_number,
+                        total_files=ctx.total_files,
+                        file_path=file_path,
+                        on_anchors_durable=partial(
+                            self._mark_graph_mutation_started, doc_id, status_doc
+                        ),
+                        truncation_tally=truncation_tally,
                     )
+
+                # If another in-flight document already triggered an abort
+                # (e.g. a storage flush error set cancellation_requested),
+                # do not mark PROCESSED or re-run _insert_done here: the
+                # shared flush buffer is being torn down, so re-flushing
+                # would just re-raise the same error. Bail out as cancelled
+                # so this document is FAILED and retried on the next run.
+                await self._raise_if_cancelled(
+                    ctx.pipeline_status, ctx.pipeline_status_lock
+                )
+
+                # Flush ALL derived stores BEFORE the durable PROCESSED
+                # write. doc_status backends persist immediately on
+                # upsert, so writing PROCESSED first opens a crash window
+                # where the status is durable but the graph/vector/chunk
+                # data is not — a false PROCESSED that recovery can never
+                # detect (status is the commit record).
+                await self._insert_done()
+
+                # A sibling document's flush error may have aborted the
+                # batch while our flush ran; do not mark PROCESSED during
+                # teardown — bail out so this document is FAILED and
+                # retried on the next run.
+                await self._raise_if_cancelled(
+                    ctx.pipeline_status, ctx.pipeline_status_lock
+                )
+
+                process_end_time = int(time.time())
+                await self._upsert_doc_status_transition(
+                    ctx=ctx,
+                    doc_id=doc_id,
+                    status=DocStatus.PROCESSED,
+                    status_doc=status_doc,
+                    file_path=file_path,
+                    extra_fields={
+                        "chunks_count": len(chunks),
+                        "chunks_list": list(chunks.keys()),
+                    },
+                    metadata_extra={
+                        "process_start_time": process_start_time,
+                        "process_end_time": process_end_time,
+                        **(
+                            {"entity_merge": merge_stats}
+                            if merge_stats is not None
+                            else {}
+                        ),
+                        **extraction_meta,
+                        # Empty on a clean run, which is what CLEARS a
+                        # previous attempt's summary: the key is not in the
+                        # carry-over whitelist, so absence means "this
+                        # attempt did not truncate", never "unchanged".
+                        **truncation_metadata_extra(),
+                    },
+                    # A PROCESSED document has no purge in flight by
+                    # definition, so retire any journal that a resume purge
+                    # left behind. Belt-and-braces next to
+                    # _clear_kg_purge_journal: a surviving ``completed``
+                    # journal would name a stale operation id and collide
+                    # with the next purge of this document.
+                    # kg_write_state is deliberately NOT dropped — it is
+                    # monotonic history, and the anchors written during this
+                    # run are the proof from here on.
+                    metadata_drop=(KG_PURGE_METADATA_KEY,),
+                )
+
+                if getattr(self, "conflict_governance", None) is not None:
+                    await self.conflict_governance.record(doc_id, file_path, chunks)
+
+                if journal:
+                    try:
+                        await journal.delete(doc_id)
+                    except Exception:
+                        # PROCESSED is already durable. A leftover checkpoint
+                        # grants no admission; never demote a committed doc.
+                        logger.exception("Checkpoint cleanup failed for %s", doc_id)
+
+                async with ctx.pipeline_status_lock:
+                    log_message = (
+                        f"Completed processing file "
+                        f"{current_file_number}/{ctx.total_files}: "
+                        f"{file_path}"
+                    )
+                    logger.info(log_message)
+                    ctx.pipeline_status["latest_message"] = log_message
+                    append_pipeline_history(ctx.pipeline_status, log_message)
+
+            except Exception as e:
+                # A storage flush failure (raised by _insert_done) is not
+                # attributable to this document: index_done_callback flushes
+                # a buffer shared across concurrently-processed files. We
+                # cannot tell whose record failed, so continuing risks
+                # marking other in-flight files PROCESSED with missing data.
+                # Abort the whole batch via the cooperative cancellation
+                # flag, tagging it as an internal error with the driver name
+                # and root cause so it is distinguishable from a user cancel.
+                if isinstance(e, IndexFlushError):
+                    async with ctx.pipeline_status_lock:
+                        ctx.pipeline_status.update(
+                            {
+                                "cancellation_requested": True,
+                                "cancellation_reason": "internal_error",
+                                "cancellation_detail": (
+                                    f"{e.storage_name}[{e.namespace}]: {e.__cause__}"
+                                ),
+                            }
+                        )
+                    logger.error(
+                        f"Aborting pipeline batch due to storage flush error: {e}"
+                    )
+                await self._finalize_doc_failure(
+                    ctx=ctx,
+                    doc_id=doc_id,
+                    status_doc=status_doc,
+                    file_path=file_path,
+                    error=e,
+                    stage_label="merge",
+                    current_file_number=current_file_number,
+                    total_files=ctx.total_files,
+                    failed_chunks_snapshot=get_failed_chunk_snapshot(),
+                    pending_tasks=[],
+                    metadata_extra={
+                        "process_start_time": process_start_time,
+                        "process_end_time": int(time.time()),
+                        **extraction_meta,
+                        **truncation_metadata_extra(),
+                    },
+                    pipeline_status=ctx.pipeline_status,
+                    pipeline_status_lock=ctx.pipeline_status_lock,
+                )
+
+        async with ctx.semaphore:
+            if await extract():
+                await publish()
 
     async def _purge_stale_extraction_if_resuming(
         self,

@@ -234,6 +234,44 @@ async def test_disjoint_identity_domains_can_commit_concurrently(worker):
         await task
 
 
+async def test_snapshot_retry_reuses_unchanged_reducers_but_keeps_endpoint_deltas(
+    worker, monkeypatch
+):
+    from collections import Counter
+
+    manager, graph, opts = worker
+    calls = Counter()
+    reduce_node = operate._merge_nodes_then_upsert
+    reduce_edge = operate._merge_edges_then_upsert
+
+    async def node(name, *args, **kwargs):
+        calls[name] += 1
+        return await reduce_node(name, *args, **kwargs)
+
+    async def edge(src, tgt, *args, **kwargs):
+        calls[src, tgt] += 1
+        return await reduce_edge(src, tgt, *args, **kwargs)
+
+    monkeypatch.setattr(operate, "_merge_nodes_then_upsert", node)
+    monkeypatch.setattr(operate, "_merge_edges_then_upsert", edge)
+    validations = 0
+
+    async def resolve(rows):
+        nonlocal validations
+        validations += 1
+        if validations == 2:
+            graph.nodes["ACME"] = {**_node_dp("ACME", "other"), "entity_id": "ACME"}
+        return rows, []
+
+    manager.resolve = resolve
+    await manager.merge(_chunk_results(), doc_id="retry", **opts)
+    assert calls == {"ACME": 2, "ALICE": 1, ("ALICE", "BOB"): 1}
+    assert opts["entity_chunks_storage"].data["ACME"]["chunk_ids"] == ["other", "c1"]
+    assert opts["entity_chunks_storage"].data["BOB"]["chunk_ids"] == ["c1"]
+    assert len(opts["entity_vdb"].data) == 3
+    assert graph.edges["ALICE", "BOB"]["weight"] == 1
+
+
 async def test_re_resolves_before_staging_alias_evidence(worker):
     manager, graph, opts = worker
     published = []

@@ -134,6 +134,28 @@ def cache_settings(spec):
     return None
 
 
+def configure_split_ingestion(settings, workers, storage_mode):
+    """Configure only the private child, before create_app binds its LLM roles."""
+    if (
+        workers != 1
+        or storage_mode != "neo4j_milvus"
+        or settings.get("batch_graph_merge") is not True
+    ):
+        raise ValueError("Split ingestion requires one managed Neo4j/Milvus writer")
+    claims = int(settings["claim_workers"])
+    discovery = int(settings.get("discovery_workers", 1))
+    budget = int(settings["draft_retry_tokens"])
+    if not 1 <= claims <= 8 or not 1 <= discovery <= 8 or not 4096 <= budget <= 8192:
+        raise ValueError("Invalid claim worker count or draft budget")
+    os.environ.update(
+        LIGHTRAG_MANAGED_SQLITE_LLM_CACHE="1",
+        KNOWLEDGE_CLAIM_WORKERS=str(claims),
+        KNOWLEDGE_DISCOVERY_WORKERS=str(discovery),
+        KNOWLEDGE_DIRECT_JSON=str(settings.get("direct_governance_json") is True),
+        KNOWLEDGE_DRAFT_RETRY_TOKENS=str(budget),
+    )
+
+
 async def run(spec):
     startup = spec["startup"]
     registry = RuntimeStore(Registry(Path(spec["registry"])))
@@ -176,6 +198,8 @@ async def run(spec):
     cache = cache_settings(spec)
     if cache:
         args.embedding_timeout = int(cache["timeout"])
+        if "merge_workers" in cache:
+            configure_split_ingestion(cache, args.workers, startup["storage_mode"])
     # This child has no listener; only its validated private channels receive
     # this per-generation key. Routes can retain their normal write-auth checks.
     args.key = spec["capability"]
@@ -191,6 +215,27 @@ async def run(spec):
             if startup["storage_mode"] != "neo4j_milvus":
                 raise ValueError("Batched graph publication requires Neo4j and Milvus")
             rag.entity_merge.batch_merge = True
+            if "merge_workers" in cache:
+                from lightrag.merge_queue import ExtractionJournal
+                from lightrag.kg.sqlite_llm_cache import SQLiteLLMCache
+
+                if not isinstance(rag.llm_response_cache, SQLiteLLMCache):
+                    raise ValueError("Missing managed SQLite LLM cache")
+                rag.extraction_journal = ExtractionJournal(
+                    rag.llm_response_cache.directory / "extractions.sqlite3",
+                    cache["revision"],
+                    workers=int(cache["merge_workers"]),
+                    capacity=int(cache["queue_capacity"]),
+                    workspace=rag.workspace,
+                )
+                rag.entity_merge.configure_planners(rag.extraction_journal.workers)
+                logger.info(
+                    "Split ingestion enabled merges=%d capacity=%d claims=%d retry_tokens=%d",
+                    rag.extraction_journal.workers,
+                    rag.extraction_journal.capacity,
+                    cache["claim_workers"],
+                    cache["draft_retry_tokens"],
+                )
             logger.info("Batched graph merge enabled workspace=%s", rag.workspace)
     from .index_rebuild.authority import startup_binding
     from .index_rebuild.binding import bind_vectors

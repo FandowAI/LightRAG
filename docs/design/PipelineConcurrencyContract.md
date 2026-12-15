@@ -39,6 +39,52 @@ Mutual-exclusion rules (all checked atomically inside the lock):
 
 The contract permits **concurrent enqueue + processing**: a freshly-uploaded doc lands in `doc_status` while the loop is mid-batch, its document message is routed into the running batch by the in-batch feeder (or resolved at the batch boundary by the quiescence decision), and the doc processes without waiting for a new run.
 
+## Managed extraction and graph publication
+
+The private single-writer Neo4j/Milvus worker can enable `merge_workers`
+in its batch/revision-pinned `embedding-cache.json`. `queue_capacity` limits
+waiting tickets, not the active producers or consumers. Both drain passes
+join the merge queue after joining the process queue. The process semaphore
+can be released after the durable handoff; **busy** and the batch's in-flight
+deduplication fence survive until all publications finish. A full queue
+backpressures producers. Active names, aliases and endpoints are scheduling
+hints only; the oldest ticket can be passed at most eight times.
+
+`extractions.sqlite3` is a checkpoint, never a second scheduler. Only the
+normal doc-status admission (including manual retry for FAILED) can use it.
+The signature binds revision, workspace, document generation and contents,
+processing options, chunk settings, model and prompt profile. Bump its schema
+version for incompatible extraction changes. The payload includes chunk
+references, ordered raw extraction, tuple edge keys, governance inputs and
+truncations. A matching `pre_graph` checkpoint with identical chunk IDs and no
+purge journal can restore chunks directly. All other cases still run normal
+resume cleanup, including anchor checks. Neither the payload nor the queue
+asserts graph history. Failure leaves a retryable checkpoint; a crash after
+PROCESSED can leave an inert row. Delete/clear remove checkpoints.
+
+Each optimistic plan still resolves identity again and validates the whole
+snapshot under writer locks. A retry can reuse a reducer only when its
+resolved input, graph and tracking rows (including endpoint effects from
+earlier reducers in this plan) match. Replay includes vector tombstones,
+tracking, graph deltas and truncations. Never replay a partially published
+plan. After four conflicts take all planning slots for progress. Inspect
+`reused`, `reducers`, `identity_conflicts`, `snapshot_conflicts` and
+`Merge dequeued` wait/depth alongside actual PROCESSED transitions.
+
+The managed LLM cache imports flat JSON into `llm_response_cache.sqlite3`
+once in a WAL transaction. Its schema version marks a successful import;
+old JSON is not a live mirror. Pending writes remain behind the existing
+text-chunk reference barrier. Back up both SQLite files with the SQLite
+backup API (or after clean shutdown) with the canonical data. For rollback
+to a JSON-only binary, export the current `cache` key/value rows while
+stopped; never restore only the original JSON over later deletions.
+
+Claim and issue workers lease jobs independently; one discovery worker
+also runs backfill. `direct_governance_json` requires a compatible provider
+for both extract and writing roles. It affects structured governance calls
+only. The draft retry reserves its larger budget in advance and runs once
+on empty truncation. Invalid claims retain the same quote/value checks.
+
 ## Post-parse content deduplication
 
 Post-parse duplicate marking takes the workspace `content_hash_dedup` keyed lock

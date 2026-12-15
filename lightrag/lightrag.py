@@ -1879,7 +1879,21 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # Initialize document status storage
         self.doc_status_storage_cls = get_storage_class(self.doc_status_storage)
 
-        self.llm_response_cache: BaseKVStorage = self.key_string_value_json_storage_cls(  # type: ignore
+        cache_cls = self.key_string_value_json_storage_cls
+        # Once imported, the old JSON cannot represent later tombstones.
+        # A revision change can turn off acceleration, not undo the migration.
+        if os.environ.get("LIGHTRAG_MANAGED_SQLITE_LLM_CACHE") == "1" or (
+            self.kv_storage == "JsonKVStorage"
+            and os.path.isfile(
+                os.path.join(
+                    self.working_dir, self.workspace, "llm_response_cache.sqlite3"
+                )
+            )
+        ):
+            from lightrag.kg.sqlite_llm_cache import SQLiteLLMCache
+
+            cache_cls = SQLiteLLMCache
+        self.llm_response_cache: BaseKVStorage = cache_cls(
             namespace=NameSpace.KV_STORE_LLM_RESPONSE_CACHE,
             workspace=self.workspace,
             global_config=global_config,
@@ -7266,6 +7280,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     # treats the document as already deleted rather than creating a zombie.
                     deletion_stage = "delete_doc_entries"
                     await withdraw_evidence(self, doc_id)
+                    if getattr(self, "extraction_journal", None) is not None:
+                        await self.extraction_journal.delete(doc_id)
                     await self.doc_status.delete([doc_id])
                     await self.full_docs.delete([doc_id])
                 except Exception as e:
@@ -7465,6 +7481,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 deletion_stage = "delete_doc_entries"
                 in_final_delete_stage = True
                 await withdraw_evidence(self, doc_id)
+                if getattr(self, "extraction_journal", None) is not None:
+                    await self.extraction_journal.delete(doc_id)
                 await self.doc_status.delete([doc_id])
                 await self.full_docs.delete([doc_id])
             except Exception as e:

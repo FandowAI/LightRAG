@@ -41,7 +41,7 @@ from .issue_neighbors import (
     signal_unread_ballot,
 )
 from .lifecycle import write_ledger
-from .llm import GovernanceCompletion
+from .llm import GovernanceCompletion, structured_options
 from .scoped_similarity import ScopedQuestionSimilarity
 
 _DECISION_REFERENCE = re.compile(
@@ -336,7 +336,12 @@ class TopicHistoryService:
             raise ValueError(
                 "Rewrite requires a positive block limit and 0 < output reserve < context"
             )
-        self.rewrite_input_tokens = context - reserve
+        self.truncation_retry_tokens = get_env_value(
+            "KNOWLEDGE_DRAFT_RETRY_TOKENS", reserve, int
+        )
+        if not reserve <= self.truncation_retry_tokens < context:
+            raise ValueError("Draft retry budget must fit the governance context")
+        self.rewrite_input_tokens = context - self.truncation_retry_tokens
         self.rewrite_output_tokens = reserve
         self._issues = None
         self._question_similarity = ScopedQuestionSimilarity(rag, store)
@@ -358,7 +363,26 @@ class TopicHistoryService:
 
     async def complete(self, prompt, **kwargs):
         model = self.rag._role_llm_states["extract"].wrapped
-        return await model(prompt, _priority=DEFAULT_PROCESSING_PRIORITY + 2, **kwargs)
+        return await model(
+            prompt,
+            _priority=DEFAULT_PROCESSING_PRIORITY + 2,
+            **structured_options(),
+            **kwargs,
+        )
+
+    async def _draft_completion(self, model, prompt):
+        from lightrag.exceptions import EmptyTruncatedResponseError
+
+        try:
+            return await model(prompt, max_tokens=self.rewrite_output_tokens)
+        except EmptyTruncatedResponseError:
+            if self.truncation_retry_tokens <= self.rewrite_output_tokens:
+                raise
+            logger.warning(
+                "Retrying empty truncated governance draft with %d tokens",
+                self.truncation_retry_tokens,
+            )
+            return await model(prompt, max_tokens=self.truncation_retry_tokens)
 
     async def retrieve_published(self, question, limit, view):
         hits = await self.rag.chunks_vdb.query(question, top_k=min(limit * 3, 100))
@@ -522,9 +546,7 @@ class TopicHistoryService:
             else self.complete
         )
 
-        complete = budgeted_complete(
-            partial(model, max_tokens=self.rewrite_output_tokens), **limits
-        )
+        complete = budgeted_complete(partial(self._draft_completion, model), **limits)
         search = self._generation_search(topic)
         if self.auto_supplement and not await self._supplement_topic(
             topic, token, search
@@ -902,7 +924,7 @@ class TopicHistoryService:
             )
         self.wake.set()
 
-    async def run_discovery(self):
+    async def run_discovery(self, *, backfill=True):
         if not self.auto_discover:
             self.backfill_state = "disabled"
             return
@@ -911,7 +933,7 @@ class TopicHistoryService:
         while True:
             self.discovery_wake.clear()
             try:
-                if loop.time() >= next_scan:
+                if backfill and loop.time() >= next_scan:
                     progressed = await self.backfill_issues()
                     next_scan = loop.time() + (0.5 if progressed else 30)
                 job = await asyncio.to_thread(self.issues.take_discovery_job)
@@ -919,7 +941,8 @@ class TopicHistoryService:
                     await self.process_discovery(job)
                     continue
             except Exception:  # noqa: BLE001 - keep the durable queue alive
-                self.backfill_state = "retrying"
+                if backfill:
+                    self.backfill_state = "retrying"
                 logger.exception("Issue discovery unavailable; will retry")
                 next_scan = loop.time() + 10
             try:
@@ -991,7 +1014,7 @@ class TopicHistoryService:
         ids = []
         if fresh:
             complete = budgeted_complete(
-                partial(self.complete, max_tokens=self.rewrite_output_tokens),
+                partial(self._draft_completion, self.complete),
                 tokenizer=await self._tokenizer(),
                 input_tokens=self.rewrite_input_tokens,
             )

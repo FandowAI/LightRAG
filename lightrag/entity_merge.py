@@ -88,7 +88,12 @@ class EntityMergeManager:
             )
 
         self.enterprise = EnterpriseResolver(self) if enterprise_enabled() else None
-        self._planning_slots = asyncio.Semaphore(self._max_plans)
+        self.configure_planners(self._max_plans)
+
+    def configure_planners(self, count: int) -> None:
+        """Set before starting the first pipeline in this worker."""
+        self._max_plans = count
+        self._planning_slots = asyncio.Semaphore(count)
         self._admission = asyncio.Lock()
 
     def _connect(self) -> sqlite3.Connection:
