@@ -229,6 +229,7 @@ async def run(spec):
                     workspace=rag.workspace,
                 )
                 rag.entity_merge.configure_planners(rag.extraction_journal.workers)
+                rag.entity_merge.fine_identity = cache.get("fine_identity") is True
                 logger.info(
                     "Split ingestion enabled merges=%d capacity=%d claims=%d retry_tokens=%d",
                     rag.extraction_journal.workers,

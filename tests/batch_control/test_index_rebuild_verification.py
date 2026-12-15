@@ -126,6 +126,29 @@ async def test_manager_transform_matches_actual_server_token_contract(source_rag
             assert compiled(role, "example", text) == text
 
 
+async def test_pg_audit_reads_current_rows_instead_of_migration_source(
+    source_rag, identity, monkeypatch
+):
+    from lightrag.kg.managed_pg import ManagedPGKVStorage
+
+    store = ManagedPGKVStorage(
+        namespace="text_chunks",
+        workspace=identity.workspace,
+        global_config=source_rag.text_chunks.global_config,
+        embedding_func=None,
+    )
+
+    class Pool:
+        async def fetch(self, query, *args):
+            return [("new-key", '{"content":"new"}')]
+
+    store.pool = Pool()
+    store.owner = "test"
+    monkeypatch.setattr(source_rag, "text_chunks", store)
+    _, rows = await snapshot_state(source_rag, identity)
+    assert rows["chunks"] == [{"id": "new-key", "content": "new"}]
+
+
 @pytest.mark.parametrize("name", KV_STORES)
 async def test_equal_count_canonical_change_is_rejected(source_rag, identity, name):
     audit, _ = await snapshot_state(source_rag, identity)

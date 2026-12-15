@@ -68,6 +68,40 @@ def _ids(page):
     return [r["id"] for r in page["members"]]
 
 
+def test_idle_writer_does_not_reserve_a_transaction(tmp_path):
+    store = GovernanceStore(tmp_path / "empty.sqlite")
+    with store._db(write=True):
+        assert store.take_topic_generation_window() is None
+
+
+def test_evidence_registration_precedes_background_work_in_writer_queue(tmp_path):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = GovernanceStore(tmp_path / "writers.sqlite")
+
+    def background():
+        with store._db(write=True) as db:
+            return db.execute(
+                "SELECT count(*) FROM jobs WHERE state='staged'"
+            ).fetchone()[0]
+
+    def queued(count):
+        deadline = time.monotonic() + 3
+        while len(store._writer.waiters) < count:
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
+
+    with ThreadPoolExecutor(2) as threads:
+        with store._db(write=True):
+            earlier = threads.submit(background)
+            queued(2)
+            later = threads.submit(store.stage, "doc", "a.md", {"chunk": "source"})
+            queued(3)
+        later.result(timeout=3)
+        assert earlier.result(timeout=3) == 1
+
+
 def test_ten_thousand_registered_sources_only_read_one_new_chunk(tmp_path, monkeypatch):
     store = _ledger(tmp_path, 10_001)
     # ID 1 existed before the publication but was enrolled later. A high-water

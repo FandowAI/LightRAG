@@ -13,6 +13,7 @@ import json
 import math
 import sqlite3
 from collections import defaultdict
+from contextvars import ContextVar
 from contextlib import (
     AsyncExitStack,
     asynccontextmanager,
@@ -61,6 +62,7 @@ def _measure_stage(timings: dict[str, float], stage: str):
 
 class EntityMergeManager:
     batch_merge = False
+    fine_identity = False
     _max_plans = 3
 
     def __init__(self, rag: Any, working_dir: str, workspace: str):
@@ -95,6 +97,31 @@ class EntityMergeManager:
         self._max_plans = count
         self._planning_slots = asyncio.Semaphore(count)
         self._admission = asyncio.Lock()
+        self._identity_changed = asyncio.Condition()
+        self._publishing = {}
+        self._candidate_limit = asyncio.Semaphore(4)
+        self._candidate_view = ContextVar("name_candidates", default=None)
+        self._candidate_epoch = 0
+        self._active_writers = 0
+
+    @contextmanager
+    def candidate_view(self):
+        """Cache only Milvus hits for one attempt. Never cache graph verification."""
+        token = self._candidate_view.set({})
+        try:
+            yield
+        finally:
+            self._candidate_view.reset(token)
+
+    @contextmanager
+    def changing_candidates(self):
+        self._candidate_epoch += 1
+        self._active_writers += 1
+        try:
+            yield
+        finally:
+            self._active_writers -= 1
+            self._candidate_epoch += 1
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=10)
@@ -169,14 +196,18 @@ class EntityMergeManager:
             db.commit()
         return self.snapshot()
 
-    def lock(self, domains=None):
-        if self.batch_merge and domains is None:
+    @asynccontextmanager
+    async def lock(self, domains=None):
+        external = self.batch_merge and domains is None
+        if external:
             from lightrag.graph_merge_plan import IDENTITY_STRIPES
 
             domains = [*IDENTITY_STRIPES, "write"]
-        return get_storage_keyed_lock(
+        async with get_storage_keyed_lock(
             domains or "write", namespace=f"{self.workspace}:entity-name-resolution"
-        )
+        ):
+            with self.changing_candidates() if external else nullcontext():
+                yield
 
     @asynccontextmanager
     async def planning_slot(self, *, exclusive):
@@ -255,14 +286,27 @@ class EntityMergeManager:
         hits_to_verify = []
         graph_names: dict[str, None] = {}
         query_many = getattr(self.name_vdb, "query_many", None)
-        for kind, group in groups.items():
+
+        async def search(kind, group):
             # Each Milvus search must apply the type filter before ranking its top K.
             names = [name for name, _ in group]
             filter_expr = f"entity_type == {json.dumps(kind, ensure_ascii=False)}"
             if query_many is not None:
-                results = await query_many(
-                    names, top_k=settings.top_k, filter_expr=filter_expr
-                )
+                view = self._candidate_view.get()
+                epoch = self._candidate_epoch
+                key = (epoch, kind, tuple(names), settings.top_k)
+                if view is not None and not self._active_writers and key in view:
+                    return view[key]
+                async with self._candidate_limit:
+                    results = await query_many(
+                        names, top_k=settings.top_k, filter_expr=filter_expr
+                    )
+                if (
+                    view is not None
+                    and not self._active_writers
+                    and epoch == self._candidate_epoch
+                ):
+                    view[key] = results
             else:
                 results = [
                     await self.name_vdb.query(
@@ -270,6 +314,15 @@ class EntityMergeManager:
                     )
                     for name in names
                 ]
+            return results
+
+        if self.fine_identity:
+            results_by_type = await asyncio.gather(
+                *(search(k, g) for k, g in groups.items())
+            )
+        else:
+            results_by_type = [await search(k, g) for k, g in groups.items()]
+        for (kind, group), results in zip(groups.items(), results_by_type, strict=True):
             for request, hits in zip(group, results, strict=True):
                 for hit in hits:
                     candidate_name = hit.get("entity_name")
@@ -507,7 +560,8 @@ class EntityMergeManager:
             ):
                 from lightrag.graph_merge_plan import commit_batch
 
-                stats = await commit_batch(self, chunk_results, kwargs, timings)
+                with self.candidate_view():
+                    stats = await commit_batch(self, chunk_results, kwargs, timings)
                 completed = True
                 return stats
             async with self.lock():

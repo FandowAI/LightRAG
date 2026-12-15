@@ -14,6 +14,38 @@ from lightrag.kg.neo4j_impl import Neo4JStorage
 pytestmark = pytest.mark.offline
 
 
+@pytest.mark.asyncio
+async def test_batch_publication_rejects_missing_edge_before_commit():
+    from types import SimpleNamespace
+    from contextlib import asynccontextmanager
+
+    committed = []
+
+    class Tx:
+        async def run(self, query, **params):
+            return _FakeResult([])
+
+    class Session:
+        async def execute_write(self, work):
+            await work(Tx())
+            committed.append(True)
+
+    @asynccontextmanager
+    async def session(**kwargs):
+        yield Session()
+
+    graph = SimpleNamespace(
+        _driver=SimpleNamespace(session=session),
+        _DATABASE="test",
+        _get_workspace_label=lambda: "ws",
+    )
+    with pytest.raises(RuntimeError, match="edge"):
+        await Neo4JStorage.publish_merge_batch(
+            graph, [("A", {"entity_id": "A"})], [("A", "absent", {})]
+        )
+    assert not committed
+
+
 class _FakeNode(dict):
     """Neo4j node stand-in: property access via .get(), truthy when populated."""
 

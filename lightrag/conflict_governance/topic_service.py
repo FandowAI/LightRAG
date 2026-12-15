@@ -323,6 +323,8 @@ class TopicHistoryService:
         self.store = store
         self.governance_model = GovernanceCompletion()
         self.wake = asyncio.Event()
+        self._poll_lock = asyncio.Lock()
+        self._idle_until = 0.0
         writer_limit = (
             self.governance_model.concurrency if self.governance_model.rewrite else 8
         )
@@ -1036,15 +1038,25 @@ class TopicHistoryService:
             self.issues.complete_supplement, tid, revision, token, ids[:12]
         )
 
+    async def _poll_draft(self):
+        # Coalesce a wake-up fanout before dispatching to the shared thread pool.
+        async with self._poll_lock:
+            loop = asyncio.get_running_loop()
+            if not self.wake.is_set() and loop.time() < self._idle_until:
+                return None
+            self.wake.clear()
+            job = await asyncio.to_thread(
+                self.store.take_topic_generation_window,
+                self.generation_concurrency,
+                self.rewrite_blocks,
+            )
+            self._idle_until = 0 if job else loop.time() + 0.5
+            return job
+
     async def run(self):
         while True:
-            self.wake.clear()
             try:
-                job = await asyncio.to_thread(
-                    self.store.take_topic_generation_window,
-                    self.generation_concurrency,
-                    self.rewrite_blocks,
-                )
+                job = await self._poll_draft()
                 if job:
                     topic, token = job
                     key, rev = topic["id"], topic["revision"]

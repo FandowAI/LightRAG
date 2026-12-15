@@ -1169,6 +1169,39 @@ class Neo4JStorage(BaseGraphStorage):
             logger.error(f"[{self.workspace}] Error during batch node upsert: {str(e)}")
             raise
 
+    async def publish_merge_batch(self, nodes, edges):
+        """Publish one validated plan atomically, verifying endpoints before commit."""
+        label = self._get_workspace_label()
+        if any(props.get("entity_id") != name for name, props in nodes):
+            raise ValueError("Mismatch between Neo4j node key and entity_id")
+
+        async def publish(tx):
+            for start in range(0, len(nodes), 256):
+                result = await tx.run(
+                    f"""UNWIND $nodes AS row
+                    MERGE (n:`{label}` {{entity_id: row.id}}) SET n += row.props""",
+                    nodes=[
+                        {"id": n, "props": p} for n, p in nodes[start : start + 256]
+                    ],
+                )
+                await result.consume()
+            for start in range(0, len(edges), 256):
+                batch = edges[start : start + 256]
+                result = await tx.run(
+                    f"""UNWIND $edges AS row
+                    MATCH (a:`{label}` {{entity_id: row.src}})
+                    MATCH (b:`{label}` {{entity_id: row.tgt}})
+                    MERGE (a)-[r:DIRECTED]-(b) SET r += row.props
+                    RETURN row.src AS src, row.tgt AS tgt""",
+                    edges=[{"src": s, "tgt": t, "props": p} for s, t, p in batch],
+                )
+                written = {(r["src"], r["tgt"]) async for r in result}
+                if written != {(s, t) for s, t, _ in batch}:
+                    raise RuntimeError("Missing edge during Neo4j publication")
+
+        async with self._driver.session(database=self._DATABASE) as session:
+            await session.execute_write(publish)
+
     @READ_RETRY
     async def has_nodes_batch(self, node_ids: list[str]) -> set[str]:
         """Check existence of multiple nodes in a single UNWIND query.

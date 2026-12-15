@@ -2,6 +2,7 @@ STORAGE_IMPLEMENTATIONS = {
     "KV_STORAGE": {
         "implementations": [
             "JsonKVStorage",
+            "ManagedPGKVStorage",
             "RedisKVStorage",
             "PGKVStorage",
             "MongoKVStorage",
@@ -38,6 +39,7 @@ STORAGE_IMPLEMENTATIONS = {
     "DOC_STATUS_STORAGE": {
         "implementations": [
             "JsonDocStatusStorage",
+            "ManagedPGDocStatusStorage",
             "RedisDocStatusStorage",
             "PGDocStatusStorage",
             "MongoDocStatusStorage",
@@ -51,6 +53,8 @@ STORAGE_IMPLEMENTATIONS = {
 STORAGE_ENV_REQUIREMENTS: dict[str, list[str]] = {
     # KV Storage Implementations
     "JsonKVStorage": [],
+    "ManagedPGKVStorage": ["LIGHTRAG_MANAGED_BATCH_ID"],
+    "ManagedPGDocStatusStorage": ["LIGHTRAG_MANAGED_BATCH_ID"],
     "MongoKVStorage": [
         "MONGO_URI",
         "MONGO_DATABASE",
@@ -122,6 +126,8 @@ STORAGE_ENV_REQUIREMENTS: dict[str, list[str]] = {
 STORAGES = {
     "NetworkXStorage": ".kg.networkx_impl",
     "JsonKVStorage": ".kg.json_kv_impl",
+    "ManagedPGKVStorage": ".kg.managed_pg",
+    "ManagedPGDocStatusStorage": ".kg.managed_pg",
     "NanoVectorDBStorage": ".kg.nano_vector_db_impl",
     "NoopVectorDBStorage": ".kg.noop_vector_db_impl",
     "JsonDocStatusStorage": ".kg.json_doc_status_impl",

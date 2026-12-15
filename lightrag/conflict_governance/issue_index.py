@@ -746,8 +746,8 @@ class IssueIndex(IssueReviewMixin):
 
     # --- section: discovery queue
     def take_discovery_job(self):
-        now = time.time()
         with self.store._db(write=True) as db:
+            now = time.time()
             db.execute(
                 """UPDATE issue_jobs SET state='failed',token=NULL,error='lease expired'
                 WHERE state='running' AND deadline<=? AND attempts>=?""",
@@ -772,8 +772,8 @@ class IssueIndex(IssueReviewMixin):
             return {**dict(row), "token": token}
 
     def renew_discovery_job(self, job):
-        now = time.time()
-        with self.store._db(write=True) as db:
+        with self.store._db(write=True, urgent=True) as db:
+            now = time.time()
             return bool(
                 db.execute(
                     """UPDATE issue_jobs SET deadline=? WHERE job_id=?
@@ -1179,7 +1179,8 @@ class IssueIndex(IssueReviewMixin):
             )
         ]
         return [
-            cid for cid, scope in eligible
+            cid
+            for cid, scope in eligible
             if not any(distinct_organizational_scope(scope, s) for s in scopes)
         ]
 

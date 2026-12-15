@@ -1857,6 +1857,13 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             self.embedding_func = replace(self.embedding_func, func=wrapped_func)
 
         # Initialize all storages
+        if os.path.isfile(
+            os.path.join(self.working_dir, self.workspace or "", "managed-pg.json")
+        ) and (
+            self.kv_storage != "ManagedPGKVStorage"
+            or self.doc_status_storage != "ManagedPGDocStatusStorage"
+        ):
+            raise RuntimeError("Migrated workspace requires its PostgreSQL row stores")
         self.key_string_value_json_storage_cls: type[BaseKVStorage] = get_storage_class(
             self.kv_storage
         )  # type: ignore

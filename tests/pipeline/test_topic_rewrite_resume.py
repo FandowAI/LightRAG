@@ -1,5 +1,6 @@
 """Exercise the writer, durable snapshot and publication boundary together."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 
@@ -9,6 +10,26 @@ from lightrag.conflict_governance.store import GovernanceStore
 from lightrag.conflict_governance.topic_service import TopicHistoryService
 
 pytestmark = pytest.mark.offline
+
+
+@pytest.mark.asyncio
+async def test_idle_draft_pollers_share_negative_result_and_wake_for_new_work(tmp_path):
+    store = GovernanceStore(tmp_path / "idle.sqlite")
+    svc = TopicHistoryService(SimpleNamespace(), store)
+    count = 0
+    take = store.take_topic_generation_window
+
+    def counted(*args):
+        nonlocal count
+        count += 1
+        return take(*args)
+
+    store.take_topic_generation_window = counted
+    assert await asyncio.gather(*(svc._poll_draft() for _ in range(20))) == [None] * 20
+    assert count == 1
+    svc.wake.set()
+    assert await svc._poll_draft() is None
+    assert count == 2
 
 
 @pytest.mark.asyncio

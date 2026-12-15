@@ -7,12 +7,15 @@ escapes until identity, graph and tracking inputs validate under writer locks.
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+import numpy as np
 from time import perf_counter
 from zlib import crc32
 
 from lightrag import operate
 from lightrag.enterprise_identity import normalize_name
+from lightrag.enterprise_knowledge import alias_rows
 from lightrag.kg.shared_storage import get_storage_keyed_lock
 from lightrag.utils import TokenLimitTruncationTally, make_relation_chunk_key
 
@@ -22,6 +25,82 @@ from lightrag.utils import TokenLimitTruncationTally, make_relation_chunk_key
 # takes every stripe, in the same order, before taking any GraphDB keys.
 IDENTITY_STRIPES = tuple(f"type:{i}" for i in range(128))
 _BATCH = 256
+
+
+@dataclass
+class _Reservation:
+    labels: set
+    vectors: tuple | None
+    threshold: float
+    revision: int
+
+    def overlaps(self, peer):
+        if self.labels & peer.labels or self.revision != peer.revision:
+            return True
+        if self.vectors is None or peer.vectors is None:
+            return True
+        # A new runner-up can invalidate the margin even below the threshold.
+        # Test both directions; query and document embeddings can differ.
+        cutoff = min(self.threshold, peer.threshold) - 1e-5
+        for left, right in ((self, peer), (peer, self)):
+            if np.any(
+                np.einsum("ij,kj->ik", left.vectors[1], right.vectors[0]) >= cutoff
+            ):
+                return True
+        return False
+
+
+async def _reservation(manager, plan, original, names):
+    snapshot = manager.snapshot()
+    settings = snapshot["settings"]
+    labels = {normalize_name(n) for n in names}
+    for nodes, _ in original:
+        for rows in nodes.values():
+            for row in rows:
+                labels.update(
+                    normalize_name(a)
+                    for a in row.get("aliases") or ()
+                    if isinstance(a, str)
+                )
+    for nodes in (plan.base.nodes, plan.nodes):
+        for node in nodes.values():
+            labels.update(
+                normalize_name(a["name"]) for a in alias_rows(node) if a.get("name")
+            )
+    labels.discard("")
+    vectors = None
+    if names and len(names) <= 512:
+        vectors = await manager.vector_cache.directions(names)
+    return _Reservation(
+        labels,
+        vectors,
+        settings["similarity_threshold"] - settings["margin_threshold"],
+        snapshot["revision"],
+    )
+
+
+@asynccontextmanager
+async def _identity_lock(manager, stripes, reservation):
+    if reservation is None:
+        async with manager.lock(stripes):
+            yield
+        return
+    # Single managed worker only. A distinct stripe keeps the existing
+    # all-stripe purge/custom-journal barrier without serializing by type.
+    active = manager._publishing
+    async with manager._identity_changed:
+        await manager._identity_changed.wait_for(
+            lambda: not any(reservation.overlaps(peer) for peer in active.values())
+        )
+        slot = next(k for k in IDENTITY_STRIPES if k not in active)
+        active[slot] = reservation
+    try:
+        async with manager.lock([slot]):
+            yield
+    finally:
+        async with manager._identity_changed:
+            del active[slot]
+            manager._identity_changed.notify_all()
 
 
 def _batches(rows):
@@ -241,6 +320,17 @@ class GraphMergePlan(Overlay):
         graph = self.stores["knowledge_graph_inst"]
         await self.entities.apply(self.stores["entity_chunks_storage"])
         await self.relations.apply(self.stores["relation_chunks_storage"])
+        if hasattr(graph, "publish_merge_batch"):
+            await graph.publish_merge_batch(
+                sorted(self.nodes.items()),
+                [(s, t, self.edges[s, t]) for s, t in sorted(self.edges)],
+            )
+        else:
+            await self._publish_separate(graph)
+        await self.entity_vectors.apply(self.stores["entity_vdb"])
+        await self.relation_vectors.apply(self.stores["relationships_vdb"])
+
+    async def _publish_separate(self, graph):
         for rows in _batches(sorted(self.nodes.items())):
             await graph.upsert_nodes_batch(rows)
         for pairs in _batches(sorted(self.edges)):
@@ -252,8 +342,6 @@ class GraphMergePlan(Overlay):
             )
             if not committed.keys() >= set(pairs):
                 raise RuntimeError("Missing edge after Neo4j batch upsert")
-        await self.entity_vectors.apply(self.stores["entity_vdb"])
-        await self.relation_vectors.apply(self.stores["relationships_vdb"])
 
 
 async def commit_batch(manager, original, options, timings):
@@ -284,17 +372,34 @@ async def commit_batch(manager, original, options, timings):
             previous = plan.reducers
             timings["reused"] += plan.reused
             timings["reducers"] += len(plan.reducers) - plan.reused
-            timings["prepare"] += perf_counter() - started
             stripes, names = plan.domains(manager, original)
+            reservation = None
+            if manager.fine_identity:
+                reservation = await _reservation(manager, plan, original, names)
+                if hasattr(cache, "warm_publication"):
+                    await cache.warm_publication(
+                        [
+                            *plan.entity_vectors.updates.values(),
+                            *plan.relation_vectors.updates.values(),
+                        ],
+                        lambda: manager._check_cancel(options),
+                    )
+            timings["prepare"] += perf_counter() - started
             waiting = perf_counter()
             async with (
-                manager.lock(stripes),
+                _identity_lock(manager, stripes, reservation),
                 get_storage_keyed_lock(names, namespace=graph_namespace),
             ):
                 held = perf_counter()
                 timings["lock_wait"] += held - waiting
                 try:
                     await manager._check_cancel(options)
+                    if (
+                        reservation
+                        and manager.snapshot()["revision"] != reservation.revision
+                    ):
+                        timings["identity_conflicts"] += 1
+                        continue
                     current, decisions = await manager.resolve(original)
                     timings["resolve"] += perf_counter() - held
                     if current != resolved:
@@ -308,14 +413,15 @@ async def commit_batch(manager, original, options, timings):
                     await manager._check_cancel(options)
                     if hook:
                         await hook(original, resolved, decisions)
-                    started = perf_counter()
-                    await operate.merge_nodes_and_edges(
-                        chunk_results=resolved, prepared_merge=plan, **options
-                    )
-                    timings["merge_nodes_and_edges"] = perf_counter() - started
-                    started = perf_counter()
-                    await manager.sync_candidates(resolved)
-                    timings["sync_candidates"] = perf_counter() - started
+                    with manager.changing_candidates():
+                        started = perf_counter()
+                        await operate.merge_nodes_and_edges(
+                            chunk_results=resolved, prepared_merge=plan, **options
+                        )
+                        timings["merge_nodes_and_edges"] = perf_counter() - started
+                        started = perf_counter()
+                        await manager.sync_candidates(resolved)
+                        timings["sync_candidates"] = perf_counter() - started
                     return manager.merge_stats(decisions, timings)
                 finally:
                     timings["lock_held"] += perf_counter() - held

@@ -56,10 +56,21 @@ async def snapshot_state(rag, identity: SourceIdentity, *, limits=None):
     nodes = await rag.chunk_entity_relation_graph.get_all_nodes()
     edges = await rag.chunk_entity_relation_graph.get_all_edges()
     data, total, count = {}, 0, len(nodes) + len(edges)
+    from lightrag.kg.managed_pg import ManagedPGDocStatusStorage, ManagedPGKVStorage
+
     for name in KV_STORES:
         storage = getattr(rag, name)
         expected = "JsonDocStatusStorage" if name == "doc_status" else "JsonKVStorage"
+        managed = (
+            ManagedPGDocStatusStorage if name == "doc_status" else ManagedPGKVStorage
+        )
         if (
+            type(storage) is managed
+            and storage.workspace == identity.workspace
+            and storage.namespace == name
+        ):
+            rows = await storage.snapshot_rows()
+        elif (
             type(storage).__name__ != expected
             or storage.workspace != identity.workspace
             or storage._storage_lock is None
@@ -68,8 +79,9 @@ async def snapshot_state(rag, identity: SourceIdentity, *, limits=None):
             raise IntegrityError(
                 "Index capture requires an initialized canonical JSON store: " + name
             )
-        async with storage._storage_lock:
-            rows = deepcopy(dict(storage._data))
+        else:
+            async with storage._storage_lock:
+                rows = deepcopy(dict(storage._data))
         count += len(rows)
         if count > limits.max_rows:
             raise ValueError("Index audit exceeds its complete source row limit")

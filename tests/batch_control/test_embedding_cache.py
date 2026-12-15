@@ -136,6 +136,23 @@ async def test_shared_miss_survives_one_waiter_cancelling():
     assert calls == [["A"]]
 
 
+async def test_small_concurrent_misses_merge_only_with_matching_context():
+    calls = []
+
+    async def provider(texts, context):
+        calls.append((context, tuple(texts)))
+        return np.array([[ord(t), int(context == "query")] for t in texts])
+
+    embed = install(provider, MemoryRedis(), symmetric=False).rag.embedding_func
+    results = await asyncio.gather(
+        embed(["A"], context="document"),
+        embed(["B"], context="document"),
+        embed(["C"], context="query"),
+    )
+    assert [a.tolist() for a in results] == [[[65, 0]], [[66, 0]], [[67, 1]]]
+    assert sorted(calls) == [("document", ("A", "B")), ("query", ("C",))]
+
+
 async def test_preparation_compacts_misses_into_full_batches_and_yields_to_cancellation():
     from lightrag.exceptions import PipelineCancelledException
 

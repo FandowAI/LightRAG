@@ -295,6 +295,14 @@ def validated_page(db, topic_id, report, cursor):
 
 class GenerationStoreMixin:
     def take_topic_generation_window(self, max_concurrent=1, max_blocks=24):
+        # The writer rechecks both availability and capacity under BEGIN IMMEDIATE.
+        with self._db() as db:
+            if not db.execute(
+                """SELECT 1 FROM history_topics WHERE state='queued'
+                OR (state='running' AND deadline<=?) LIMIT 1""",
+                (time.time(),),
+            ).fetchone():
+                return None
         with self._db(write=True) as db:
             lease = self._take_generation_lease(db, max_concurrent)
             if lease is None:

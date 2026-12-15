@@ -234,6 +234,85 @@ async def test_disjoint_identity_domains_can_commit_concurrently(worker):
         await task
 
 
+@pytest.mark.parametrize("similar", [False, True])
+async def test_same_type_publication_checks_uncommitted_cosine_candidates(
+    worker, similar
+):
+    import numpy as np
+    from contextlib import nullcontext
+
+    manager, graph, opts = worker
+    paused, release = asyncio.Event(), asyncio.Event()
+
+    async def pause():
+        paused.set()
+        await release.wait()
+
+    async def prepare(names, check_cancel=None):
+        pass
+
+    async def directions(names):
+        matrix = np.asarray(
+            [[1, 0] if name == "A" or similar else [0, 1] for name in names],
+            dtype=np.float32,
+        )
+        return matrix, matrix
+
+    manager.vector_cache = SimpleNamespace(
+        prepare=prepare,
+        pin=nullcontext,
+        directions=directions,
+    )
+    manager.fine_identity = True
+    first = asyncio.create_task(
+        manager.merge(
+            [({"A": [_node_dp("A", "a")]}, {})],
+            doc_id="a",
+            on_anchors_durable=pause,
+            **opts,
+        )
+    )
+    await asyncio.wait_for(paused.wait(), 3)
+    second = asyncio.create_task(
+        manager.merge([({"B": [_node_dp("B", "b")]}, {})], doc_id="b", **opts)
+    )
+    try:
+        if similar:
+            await asyncio.sleep(0.05)
+            assert "B" not in graph.nodes
+        else:
+            await asyncio.wait_for(asyncio.shield(second), 1)
+            assert "B" in graph.nodes and "A" not in graph.nodes
+    finally:
+        release.set()
+        await asyncio.gather(first, second)
+    assert set(graph.nodes) == {"A", "B"}
+
+
+async def test_candidate_reuse_ends_at_the_next_publication(worker):
+    from lightrag.entity_merge import EntityMergeSettings
+
+    manager, graph, opts = worker
+    settings = EntityMergeSettings()
+    searches = []
+    original = manager.name_vdb.query_many
+
+    async def query(names, **kwargs):
+        searches.append(names)
+        return await original(names, **kwargs)
+
+    manager.name_vdb.query_many = query
+
+    async def resolve(rows):
+        await manager.candidates_many([("other", "person")], settings)
+        return rows, []
+
+    manager.resolve = resolve
+    for key in ("first", "next"):
+        await manager.merge(_chunk_results(key), doc_id=key, **opts)
+    assert searches == [["other"], ["other"]]
+
+
 async def test_snapshot_retry_reuses_unchanged_reducers_but_keeps_endpoint_deltas(
     worker, monkeypatch
 ):

@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS history_topics(
     draft TEXT, state TEXT NOT NULL DEFAULT 'idle', token TEXT,
     deadline REAL NOT NULL DEFAULT 0, error TEXT
 );
+CREATE INDEX IF NOT EXISTS history_topics_due ON history_topics(state,deadline,id);
 CREATE TABLE IF NOT EXISTS history_members(
     topic_id INTEGER NOT NULL REFERENCES history_topics ON DELETE CASCADE,
     claim_id INTEGER NOT NULL REFERENCES claims ON DELETE CASCADE,
@@ -807,8 +808,8 @@ class TopicStoreMixin(GenerationStoreMixin):
             return _topic(db, topic_id), token
 
     def renew_topic_generation(self, topic_id, token):
-        now = time.time()
-        with self._db(write=True) as db:
+        with self._db(write=True, urgent=True) as db:
+            now = time.time()
             return bool(
                 db.execute(
                     """UPDATE history_topics SET deadline=?

@@ -3,9 +3,12 @@
 import json
 import re
 import sqlite3
+import threading
 import time
 import unicodedata
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from collections import deque
+from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
@@ -138,12 +141,52 @@ def _scalar_field(claim):
     )
 
 
+class _WriterQueue:
+    """Serialize ledger writes, giving lease and ingestion writes bounded priority."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.waiters = deque()
+
+    @contextmanager
+    def enter(self, urgent=False):
+        turn = threading.Event()
+        now = time.monotonic()
+        ticket = (turn, urgent, now)
+        with self.lock:
+            if not self.waiters:
+                turn.set()
+            # Never preempt the current owner or bypass an aged background job.
+            pos = len(self.waiters)
+            if urgent:
+                while pos > 1:
+                    _, priority, queued = self.waiters[pos - 1]
+                    if priority or now - queued >= 0.5:
+                        break
+                    pos -= 1
+            self.waiters.insert(pos, ticket)
+        try:
+            turn.wait()
+            yield
+        finally:
+            with self.lock:
+                self.waiters.remove(ticket)
+                if self.waiters:
+                    self.waiters[0][0].set()
+
+
+@lru_cache(maxsize=128)
+def _writers(path):
+    return _WriterQueue()
+
+
 class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
     lease_seconds = 120
     max_attempts = 3
 
     def __init__(self, path: Path):
         self.path = Path(path)
+        self._writer = _writers(self.path.resolve())
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._db() as db:
             db.execute("PRAGMA journal_mode=WAL")
@@ -152,17 +195,29 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
             )
 
     @contextmanager
-    def _db(self, *, write=False):
-        db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
-        db.row_factory = sqlite3.Row
-        try:
-            db.execute("PRAGMA foreign_keys=ON")
-            if write:
-                db.execute("BEGIN IMMEDIATE")
-            yield db
-            db.commit()
-        finally:
-            db.close()  # Rolls back an interrupted transaction.
+    def _db(self, *, write=False, urgent=False):
+        with self._writer.enter(urgent) if write else nullcontext():
+            db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+            db.row_factory = sqlite3.Row
+            try:
+                db.execute("PRAGMA foreign_keys=ON")
+                if write:
+                    for attempt in range(3):
+                        try:
+                            db.execute("BEGIN IMMEDIATE")
+                            break
+                        except sqlite3.OperationalError as exc:
+                            if (
+                                getattr(exc, "sqlite_errorcode", None)
+                                != sqlite3.SQLITE_BUSY
+                                or attempt == 2
+                            ):
+                                raise
+                            time.sleep(0.05 * (2**attempt))
+                yield db
+                db.commit()
+            finally:
+                db.close()  # Rolls back an interrupted transaction.
 
     def stage(self, doc_id, file_path, chunks, *, expected_chunks=None):
         self._register(doc_id, file_path, chunks, "staged", expected_chunks)
@@ -203,7 +258,7 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
         recovery=False,
         fence=None,
     ):
-        with self._db(write=True) as db:
+        with self._db(write=True, urgent=not recovery) as db:
             if recovery:
                 if db.execute(
                     "SELECT 1 FROM cpt_withdrawn_documents WHERE doc_id=?", (doc_id,)
@@ -293,8 +348,8 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
             )
 
     def take_job(self):
-        now = time.time()
         with self._db(write=True) as db:
+            now = time.time()
             db.execute(
                 """UPDATE jobs SET state='failed',token=NULL,error='lease expired'
                        WHERE state='running' AND deadline<=? AND attempts>=?""",
@@ -323,7 +378,7 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
             return job
 
     def renew(self, job):
-        with self._db(write=True) as db:
+        with self._db(write=True, urgent=True) as db:
             return bool(
                 db.execute(
                     """UPDATE jobs SET deadline=?
@@ -771,7 +826,7 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
             return self._case(db, row), token
 
     def renew_debate(self, case_id, token):
-        with self._db(write=True) as db:
+        with self._db(write=True, urgent=True) as db:
             now = time.time()
             return bool(
                 db.execute(

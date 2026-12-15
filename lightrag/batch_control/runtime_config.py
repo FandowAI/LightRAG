@@ -296,6 +296,17 @@ def compile_startup(
         ).lower(),
         "EMBEDDING_SEND_DIM": str(rag.embedding_send_dim).lower(),
     }
+    marker = runtime_root / "storage" / batch["workspace"] / "managed-pg.json"
+    if marker.exists():
+        if binding or policy.storage_mode != "neo4j_milvus":
+            raise ValueError(
+                "Managed PG rows require an unadopted Neo4j/Milvus workspace"
+            )
+        environment.update(
+            LIGHTRAG_KV_STORAGE="ManagedPGKVStorage",
+            LIGHTRAG_DOC_STATUS_STORAGE="ManagedPGDocStatusStorage",
+            LIGHTRAG_MANAGED_SQLITE_LLM_CACHE="1",
+        )
     chunking_params = rag.chunking_params
     if rag.chunking_strategy == "fixed_token":
         if "split_by_character" in chunking_params:

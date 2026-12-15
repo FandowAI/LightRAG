@@ -25,8 +25,9 @@ def install_cache(rag, settings: dict) -> None:
 
     client = Redis(
         unix_socket_path=settings["socket"],
-        socket_connect_timeout=0.25,
-        socket_timeout=0.5,
+        socket_connect_timeout=1,
+        socket_timeout=2,
+        health_check_interval=30,
         retry=Retry(NoBackoff(), 0),
         protocol=2,
     )
@@ -52,10 +53,12 @@ class EmbeddingCache:
             self.embed.max_token_size,
             self.embed.supports_asymmetric,
         ]
-        self.inflight: dict[bytes, tuple[asyncio.Task, int]] = {}
+        self.inflight: dict[bytes, asyncio.Future] = {}
         self.local = ContextVar("merge_vectors", default=None)
         self.preparations = asyncio.Semaphore(max(1, rag.embedding_func_max_async - 1))
         self.stats = Counter()
+        self.pending = {}
+        self.flushing = set()
         self.retry_at = 0.0
 
     def install(self) -> None:
@@ -69,6 +72,8 @@ class EmbeddingCache:
 
         async def shutdown(*args, **kwargs):
             try:
+                if self.flushing:
+                    await asyncio.gather(*tuple(self.flushing), return_exceptions=True)
                 await self.provider.shutdown(*args, **kwargs)
             finally:
                 await self.client.aclose()
@@ -130,6 +135,30 @@ class EmbeddingCache:
                     if check_cancel:
                         await check_cancel()
 
+    async def directions(self, names):
+        """Use the same pinned vectors as the COSINE name index, in both directions."""
+
+        async def unit(context):
+            matrix = await self.embed(list(names), context=context)
+            norm = np.linalg.norm(matrix, axis=1, keepdims=True)
+            if not np.all(np.isfinite(norm) & (norm > 0)):
+                raise ValueError("Invalid name embedding norm")
+            return matrix / norm
+
+        documents = await unit("document")
+        queries = await unit("query") if self.embed.supports_asymmetric else documents
+        return documents, queries
+
+    async def warm_publication(self, rows, check_cancel):
+        texts = sorted({row["content"] for row in rows})
+        for i in range(0, len(texts), self.batch_size * 4):
+            await check_cancel()
+            await self.embed(
+                texts[i : i + self.batch_size * 4],
+                context="document",
+                _priority=DEFAULT_PROCESSING_PRIORITY - 1,
+            )
+
     def unavailable(self, error: Exception) -> None:
         self.stats["redis_errors"] += 1
         if monotonic() >= self.retry_at:
@@ -174,6 +203,43 @@ class EmbeddingCache:
             for key in keys:
                 self.inflight.pop(key, None)
 
+    async def _dispatch(self, group, batch, kwargs):
+        # A shared miss belongs to the queue, not the first (cancellable) waiter.
+        try:
+            if len(batch) < self.batch_size:
+                await asyncio.sleep(0.004)
+            if self.pending.get(group) is batch:
+                del self.pending[group]
+            keys, texts, futures = zip(*batch)
+            vectors = await self.compute(keys, list(texts), kwargs)
+            for future, vector in zip(futures, vectors, strict=True):
+                future.set_result(vector)
+        except BaseException as exc:
+            for key, _, future in batch:
+                if self.inflight.get(key) is future:
+                    self.inflight.pop(key)
+                if not future.done():
+                    future.set_exception(exc)
+            if not isinstance(exc, Exception):
+                raise
+
+    def _submit(self, key, text, group, kwargs):
+        if key in self.inflight:
+            self.stats["shared_hits"] += 1
+            return self.inflight[key]
+        future = asyncio.get_running_loop().create_future()
+        future.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+        self.inflight[key] = future
+        batch = self.pending.setdefault(group, [])
+        batch.append((key, text, future))
+        if len(batch) == 1:
+            task = asyncio.create_task(self._dispatch(group, batch, kwargs))
+            self.flushing.add(task)
+            task.add_done_callback(self.flushing.discard)
+        if len(batch) == self.batch_size:
+            self.pending.pop(group)
+        return future
+
     async def lookup(self, texts, kwargs):
         # EmbeddingFunc already strips context for symmetric providers.
         # Scheduling arguments never alter the model input.
@@ -196,22 +262,8 @@ class EmbeddingCache:
         missing = [key for key in missing if key not in rows]
         if pinned is not None:
             kwargs.setdefault("_priority", DEFAULT_QUERY_PRIORITY + 1)
-        for start in range(0, len(missing), self.batch_size):
-            batch = missing[start : start + self.batch_size]
-            # No await between checking ownership and publishing the shared task.
-            owned = [key for key in batch if key not in self.inflight]
-            self.stats["shared_hits"] += len(batch) - len(owned)
-            if owned:
-                task = asyncio.create_task(
-                    self.compute(owned, [unique[k] for k in owned], kwargs)
-                )
-                # A disconnected sole waiter must not leak an unobserved error.
-                task.add_done_callback(
-                    lambda done: None if done.cancelled() else done.exception()
-                )
-                for index, key in enumerate(owned):
-                    self.inflight[key] = task, index
-            waiting = [(key, *self.inflight[key]) for key in batch]
-            for key, task, index in waiting:
-                rows[key] = (await asyncio.shield(task))[index]
+        group = json.dumps(kwargs, sort_keys=True)
+        waiting = [(k, self._submit(k, unique[k], group, kwargs)) for k in missing]
+        for key, future in waiting:
+            rows[key] = await asyncio.shield(future)
         return np.stack([rows[key] for key in keys])

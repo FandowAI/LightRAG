@@ -730,10 +730,35 @@ def _final_report(final, sources, critique, basis):
     cited = {i for row in report["sentences"] for i in row["evidence_ids"]}
     missing = _member_ids(sources) - cited
     if missing:
-        raise _ReadabilityError(
+        error = _ReadabilityError(
             f"整理遗漏了本组材料 {sorted(missing)}。重复证据可在同一句合并引用。"
         )
+        error.missing = missing
+        raise error
     return report
+
+
+async def _patch_missing(title, final, sources, complete, error, critique, basis):
+    """Keep the validated narrative; check the combined report against all sources."""
+    missing = error.missing
+    patch = await _ask(
+        complete,
+        _WRITING
+        + f'仅补充遗漏材料的正文，每条材料都须引用。仅输出 {{"sentences":{_LINES}}}。',
+        {"topic": title, "members": [s for s in sources if s["id"] in missing]},
+    )
+    lines = patch.get("sentences")
+    if (
+        not isinstance(lines, list)
+        or not lines
+        or not all(isinstance(r, dict) for r in lines)
+    ):
+        raise ValueError("Missing cited supplement")
+    for line in lines:
+        _citations(line, missing)
+    return _final_report(
+        {**final, "sentences": final["sentences"] + lines}, sources, critique, basis
+    )
 
 
 _POSITIVE_DECISION = re.compile(
@@ -853,6 +878,23 @@ async def _write_packet(title, sources, complete, search, *, always_review):
                     raise
                 if attempt:
                     raise
+                if (
+                    getattr(exc, "missing", None)
+                    and getattr(complete, "repair_incomplete", False) is True
+                ):
+                    return await _patch_missing(
+                        title,
+                        {
+                            **initial,
+                            "verifications": [],
+                            "unverified_pairs": unresolved,
+                        },
+                        sources,
+                        complete,
+                        exc,
+                        [],
+                        [],
+                    )
                 instruction = _DIRECT + "\n返修要求：" + str(exc)
                 if getattr(complete, "repair_incomplete", False) is not True:
                     packet["previous_version"] = initial
@@ -940,6 +982,24 @@ async def _write_packet(title, sources, complete, search, *, always_review):
                 raise
             if attempt:
                 raise
+            if (
+                getattr(exc, "missing", None)
+                and getattr(complete, "repair_incomplete", False) is True
+            ):
+                report = await _patch_missing(
+                    title,
+                    {
+                        **final,
+                        "verifications": verifications,
+                        "unverified_pairs": pending,
+                    },
+                    sources,
+                    complete,
+                    exc,
+                    critique,
+                    basis,
+                )
+                break
             instruction = _FINAL + "\n返修要求：" + str(exc)
             if getattr(complete, "repair_incomplete", False) is not True:
                 editorial_packet["previous_version"] = final

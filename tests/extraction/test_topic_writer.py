@@ -74,6 +74,19 @@ def as_json(*args):
 
 
 @pytest.mark.asyncio
+async def test_repair_only_uncovered_evidence(monkeypatch, members):
+    monkeypatch.setenv("KNOWLEDGE_REWRITE_REVIEW", "false")
+    partial = brief(**draft(), review_needed=False, unverified_pairs=[])
+    patch = {"sentences": [brief()["sentences"][1]]}
+    complete = AsyncMock(side_effect=as_json(partial, patch))
+    complete.repair_incomplete = True
+    result = await generate_topic_report("试点", members, complete)
+    assert result["sentences"] == brief()["sentences"]
+    followup = complete.await_args.args[0]
+    assert members[1]["quote"] in followup and members[0]["quote"] not in followup
+
+
+@pytest.mark.asyncio
 async def test_writer_receives_document_meeting_identity_and_time(monkeypatch):
     monkeypatch.delenv("KNOWLEDGE_REWRITE_REVIEW")
     member = {
