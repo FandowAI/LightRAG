@@ -44,6 +44,40 @@ async def _wait_until(predicate, timeout=5.0, interval=0.01):
         await asyncio.sleep(interval)
 
 
+@pytest.mark.parametrize("global_cap", [False, True])
+async def test_governance_stops_yielding_to_fresh_extractions_after_grace(global_cap):
+    _init({GROUP: 1} if global_cap else None)
+    entered, release = asyncio.Event(), asyncio.Event()
+    order = []
+
+    async def work(label):
+        if label == "busy":
+            entered.set()
+            await release.wait()
+        else:
+            order.append(label)
+
+    wrapped = lr_utils.priority_limit_async_func_call(
+        1, concurrency_group=GROUP, background_grace=0.08
+    )(work)
+    tasks = [asyncio.create_task(wrapped("busy"))]
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        for label, priority in [("discovery", 12), ("claim", 11), ("early", 10)]:
+            tasks.append(asyncio.create_task(wrapped(label, _priority=priority)))
+        await asyncio.sleep(0.2)
+        for label, priority in [("fresh", 10), ("summary", 8), ("query", 5)]:
+            tasks.append(asyncio.create_task(wrapped(label, _priority=priority)))
+        await asyncio.sleep(0.01)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 4)
+        assert order == ["query", "summary", "early", "claim", "discovery", "fresh"]
+        await _wait_drained(wrapped)
+    finally:
+        release.set()
+        await wrapped.shutdown()
+
+
 async def _wait_drained(wrapped, timeout=5.0, interval=0.01):
     """Poll until the wrapper's accounting fully quiesces to zero.
 

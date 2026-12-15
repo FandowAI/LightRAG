@@ -195,6 +195,10 @@ class _RoleLLMMixin:
             llm_timeout=timeout,
             queue_name=spec.queue_name,
             concurrency_group=f"llm:{role_name}",
+            background_grace=15.0
+            if role_name == "extract"
+            and getattr(self, "kv_storage", None) == "ManagedPGKVStorage"
+            else None,
         )(
             partial(
                 raw_func,

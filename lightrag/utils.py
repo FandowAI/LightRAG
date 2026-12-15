@@ -1199,6 +1199,7 @@ def priority_limit_async_func_call(
     cleanup_timeout: float = 2.0,
     queue_name: str = "limit_async",
     concurrency_group: str | None = None,
+    background_grace: float | None = None,
 ):
     """
     Enhanced priority-limited asynchronous function call decorator with robust timeout handling
@@ -1218,6 +1219,9 @@ def priority_limit_async_func_call(
         max_task_duration: Maximum time before health check intervenes (defaults to llm_timeout + 60s)
         cleanup_timeout: Maximum time to wait for cleanup operations (defaults to 2.0s)
         queue_name: Optional queue name for logging identification (defaults to "limit_async")
+        background_grace: When set, allow processing requests to overtake
+            background work for this many seconds per priority step. Queries
+            and summaries retain strict priority. The default is strict ordering.
         concurrency_group: Optional cross-process concurrency group name (e.g.
             "llm:extract", "embedding", "rerank"). When shared storage was
             initialized with a global limit for this group, workers acquire a
@@ -2460,6 +2464,19 @@ def priority_limit_async_func_call(
                 raise RuntimeError(f"{queue_name}: Queue is shutting down")
 
             await ensure_workers()
+
+            if background_grace is not None:
+                # A static virtual arrival time avoids mutating heap entries.
+                # Later submissions cannot indefinitely overtake an old claim
+                # or discovery job, even under continuous extraction load.
+                tier = min(_priority, DEFAULT_PROCESSING_PRIORITY)
+                arrival = 0.0
+                if tier == DEFAULT_PROCESSING_PRIORITY:
+                    arrival = (
+                        asyncio.get_running_loop().time()
+                        + (_priority - tier) * background_grace
+                    )
+                _priority = (tier, arrival)
 
             if use_global_limit:
                 return await _limited_wait(
