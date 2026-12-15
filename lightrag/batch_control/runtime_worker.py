@@ -134,6 +134,17 @@ def cache_settings(spec):
     return None
 
 
+def configure_embedding_runtime(spec: dict) -> dict | None:
+    """Set the private worker's queue limit before LightRAG binds its defaults."""
+    settings = cache_settings(spec)
+    if settings and "embedding_max_async" in settings:
+        limit = settings["embedding_max_async"]
+        if type(limit) is not int or limit < 1:
+            raise ValueError("Embedding concurrency must be a positive integer")
+        os.environ["EMBEDDING_FUNC_MAX_ASYNC"] = str(limit)
+    return settings
+
+
 def configure_split_ingestion(settings, workers, storage_mode):
     """Configure only the private child, before create_app binds its LLM roles."""
     if (
@@ -191,11 +202,11 @@ async def run(spec):
         Path(startup["environment"][key]).mkdir(parents=True, exist_ok=True, mode=0o700)
     # No project .env is loaded: imports execute from the private attempt directory.
     sys.argv = ["lightrag-server"]
+    cache = configure_embedding_runtime(spec)
     from lightrag.api.config import initialize_config
     from lightrag.api.lightrag_server import create_app
 
     args = initialize_config(force=True)
-    cache = cache_settings(spec)
     if cache:
         args.embedding_timeout = int(cache["timeout"])
         if "merge_workers" in cache:
@@ -207,6 +218,11 @@ async def run(spec):
     if cache:
         from .embedding_cache import install_cache
 
+        if (
+            "embedding_max_async" in cache
+            and app.state.rag.embedding_func_max_async != cache["embedding_max_async"]
+        ):
+            raise RuntimeError("Embedding queue did not adopt the private worker limit")
         install_cache(app.state.rag, cache)
         if cache.get("batch_graph_merge") is True:
             from lightrag.utils import logger

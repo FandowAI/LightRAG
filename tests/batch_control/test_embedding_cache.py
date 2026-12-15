@@ -93,6 +93,40 @@ async def test_pinned_batch_configuration_is_not_inherited_by_other_revisions(tm
     assert runtime_worker.cache_settings(dict(spec, data_batch_id="two")) is None
 
 
+async def test_embedding_concurrency_only_changes_for_pinned_ingestion(
+    tmp_path, monkeypatch
+):
+    import os
+
+    spec = dict(
+        attempt_directory=str(tmp_path / "generation-8"),
+        data_batch_id="one",
+        config_revision_id="a",
+        startup={"purpose": "rag"},
+    )
+    monkeypatch.setenv("EMBEDDING_FUNC_MAX_ASYNC", "4")
+    monkeypatch.setenv("EMBEDDING_BATCH_NUM", "16")
+    path = tmp_path / "embedding-cache.json"
+    settings = dict(batch="one", revision="a", embedding_max_async=8)
+    path.write_text(json.dumps(settings))
+    for other in (
+        dict(spec, startup={"purpose": "index_build"}),
+        dict(spec, data_batch_id="two"),
+        dict(spec, config_revision_id="b"),
+    ):
+        runtime_worker.configure_embedding_runtime(other)
+        assert os.environ["EMBEDDING_FUNC_MAX_ASYNC"] == "4"
+    for invalid in (0, -1, True, 2.5):
+        path.write_text(json.dumps(dict(settings, embedding_max_async=invalid)))
+        with pytest.raises(ValueError):
+            runtime_worker.configure_embedding_runtime(spec)
+        assert os.environ["EMBEDDING_FUNC_MAX_ASYNC"] == "4"
+    path.write_text(json.dumps(settings))
+    runtime_worker.configure_embedding_runtime(spec)
+    assert os.environ["EMBEDDING_FUNC_MAX_ASYNC"] == "8"
+    assert os.environ["EMBEDDING_BATCH_NUM"] == "16"
+
+
 async def test_partial_hits_order_context_and_revision_isolation():
     store = MemoryRedis()
     calls = []
