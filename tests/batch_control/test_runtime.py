@@ -160,6 +160,85 @@ def create(control, key="first"):
     return control.create("user", f"Batch {key}", key)
 
 
+def test_embedding_replica_is_admitted_only_for_its_pinned_ingestion(
+    managed, tmp_path, monkeypatch
+):
+    from lightrag.batch_control.provider_quota.hooks import Admission
+    from lightrag.batch_control.runtime_config import compile_startup
+    from lightrag.batch_control.runtime_worker import configure_embedding_runtime
+
+    control, runtime, _ = managed
+    batch = create(control)
+    owner, _, document, _, manifest = control.read("user", batch["id"])
+    env = tmp_path / "storage.env"
+    env.write_text("NEO4J_URI=bolt://graph:7687\nMILVUS_URI=http://vectors:19530\n")
+    policy = replace(
+        runtime.policy, storage_mode="neo4j_milvus", storage_credentials_file=env
+    )
+    path = (
+        control.paths.runtime_root
+        / "batch-runtime"
+        / batch["namespace"]
+        / "embedding-cache.json"
+    )
+    path.parent.mkdir(parents=True)
+    url = "http://replica:8080/v1/embedding"
+
+    def compile_route(url, revision=batch["active"], purpose="rag", **options):
+        atomic_json(
+            path,
+            dict(
+                batch=batch["id"],
+                revision=revision,
+                embedding_max_async=8,
+                embedding_replica=dict(url=url, **options),
+            ),
+        )
+        return compile_startup(
+            control,
+            "user",
+            owner,
+            batch["active"],
+            document,
+            manifest,
+            policy,
+            index_purpose=purpose,
+        )[0]
+
+    disabled = compile_route("")
+    assert not Admission(disabled["provider_admission"]).owns(url)
+    assert compile_route(url, revision="another") == disabled
+    assert "embedding_replica" not in compile_route(url, purpose="index_preflight")
+    enabled = compile_route(url, max_async=3)
+    assert Admission(enabled["provider_admission"]).owns(url)
+    assert enabled["embedding_replica"]["max_async"] == 3
+    assert enabled["environment"] == disabled["environment"]
+    monkeypatch.setenv("EMBEDDING_FUNC_MAX_ASYNC", "4")
+    spec = dict(
+        attempt_directory=str(path.parent / "generation-1"),
+        data_batch_id=batch["id"],
+        config_revision_id=batch["active"],
+        startup=enabled,
+    )
+    configure_embedding_runtime(spec)
+    assert os.environ["EMBEDDING_FUNC_MAX_ASYNC"] == "11"
+    compile_route("http://other/embedding")
+    with pytest.raises(ValueError):
+        configure_embedding_runtime(spec)
+    for invalid in (
+        "http://user:pass@host/embedding",
+        url + "?key=secret",
+        "http://host/v1",
+        "http://127.0.0.1:9/v1/embeddings",
+    ):
+        with pytest.raises(ValueError):
+            compile_route(invalid)
+    with pytest.raises(ValueError):
+        compile_route(url, max_async=0)
+    with pytest.raises(ValueError):
+        compile_route(url, model="different-model")
+
+
 def test_governance_settings_reach_child_without_persisting_credentials(
     managed, tmp_path, monkeypatch
 ):

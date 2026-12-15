@@ -14,7 +14,7 @@ import time
 import traceback
 
 from .resources import digest
-from .runtime_config import fingerprint
+from .runtime_config import embedding_replica, fingerprint, pinned_embedding_settings
 from .runtime_process import atomic_json, process_identity, process_scope
 from .runtime_store import RuntimeStore
 from .storage import Registry
@@ -123,24 +123,31 @@ def observation(rag, spec):
 def cache_settings(spec):
     """Only opt in the pinned RAG revision in this batch's private runtime root."""
     path = Path(spec["attempt_directory"]).parent / "embedding-cache.json"
-    if spec["startup"].get("purpose") != "rag" or not path.is_file():
+    if spec["startup"].get("purpose") != "rag":
         return None
-    settings = json.loads(path.read_text(encoding="utf-8"))
-    if (
-        settings["batch"] == spec["data_batch_id"]
-        and settings["revision"] == spec["config_revision_id"]
-    ):
-        return settings
-    return None
+    return pinned_embedding_settings(
+        path, spec["data_batch_id"], spec["config_revision_id"]
+    )
 
 
 def configure_embedding_runtime(spec: dict) -> dict | None:
     """Set the private worker's queue limit before LightRAG binds its defaults."""
     settings = cache_settings(spec)
-    if settings and "embedding_max_async" in settings:
-        limit = settings["embedding_max_async"]
+    startup = spec["startup"]
+    environment = startup.get("environment", {})
+    replica = embedding_replica(settings, environment)
+    if replica != startup.get("embedding_replica"):
+        raise ValueError(
+            "Embedding replica changed after provider admission was compiled"
+        )
+    if settings and ("embedding_max_async" in settings or replica):
+        limit = settings.get("embedding_max_async")
+        if "embedding_max_async" not in settings:
+            limit = int(environment["EMBEDDING_FUNC_MAX_ASYNC"])
         if type(limit) is not int or limit < 1:
             raise ValueError("Embedding concurrency must be a positive integer")
+        if replica:
+            limit += replica["max_async"]
         os.environ["EMBEDDING_FUNC_MAX_ASYNC"] = str(limit)
     return settings
 
@@ -209,6 +216,7 @@ async def run(spec):
     args = initialize_config(force=True)
     if cache:
         args.embedding_timeout = int(cache["timeout"])
+        args.embedding_replica = startup.get("embedding_replica")
         if "merge_workers" in cache:
             configure_split_ingestion(cache, args.workers, startup["storage_mode"])
     # This child has no listener; only its validated private channels receive
@@ -218,11 +226,14 @@ async def run(spec):
     if cache:
         from .embedding_cache import install_cache
 
-        if (
-            "embedding_max_async" in cache
-            and app.state.rag.embedding_func_max_async != cache["embedding_max_async"]
+        if app.state.rag.embedding_func_max_async != int(
+            os.environ["EMBEDDING_FUNC_MAX_ASYNC"]
         ):
             raise RuntimeError("Embedding queue did not adopt the private worker limit")
+        if args.embedding_replica:
+            await asyncio.wait_for(
+                app.state.embedding_pool.verify(), args.embedding_timeout
+            )
         install_cache(app.state.rag, cache)
         if cache.get("batch_graph_merge") is True:
             from lightrag.utils import logger

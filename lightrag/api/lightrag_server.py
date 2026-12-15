@@ -2422,6 +2422,10 @@ def create_app(args):
     import inspect
 
     embedding_func = create_embedding_function_from_args(args, config_cache)
+    if replica := getattr(args, "embedding_replica", None):
+        from lightrag.batch_control.embedding_pool import create_embedding_pool
+
+        app.state.embedding_pool = create_embedding_pool(embedding_func, args, replica)
 
     # Configure rerank function based on args.rerank_bindingparameter
     rerank_model_func = None
@@ -3021,6 +3025,8 @@ def create_app(args):
                     "rerank_queue_status": await rag.get_rerank_queue_status(),
                 }
             )
+            if hasattr(app.state, "embedding_pool"):
+                status_data["embedding_pool"] = app.state.embedding_pool.stats()
             return status_data
         except Exception as e:
             logger.error(f"Error getting health status: {str(e)}")

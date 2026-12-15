@@ -40,6 +40,41 @@ grants until capacity is available. A first standalone runtime initializes the
 same authority under a configuration lock. Missing/corrupt admission storage
 fails closed; worker readiness requires the actual installed HTTP adapter.
 
+## Two embedding servers for one managed RAG worker
+
+Add these fields to the batch/revision-pinned `embedding-cache.json` described
+in [EntityNameMergeContract.md](EntityNameMergeContract.md). Leave `url` empty
+to keep the existing single-server behavior.
+
+```json
+{
+  "embedding_max_async": 8,
+  "embedding_replica": {
+    "url": "",
+    "model": "qwen3-vl-embedding-8b-fp8",
+    "max_async": 8,
+    "truncate_prompt_tokens": 1024
+  }
+}
+```
+
+Use the full `/embedding` or `/embeddings` URL of a second deployment of the
+same model and preprocessing policy. It must accept float output and the
+server-side truncation option without the primary's credential or `dimensions`.
+The manager compiles the route into provider admission. Load the updated manager
+and restart the target worker when enabling or disabling the route. Startup
+compares uncached document and query probes (cosine at least 0.999 per row)
+before allowing writes. A failed comparison prevents readiness.
+
+The existing priority queue dispatches each unique batch once, across all
+embedding uses. With the example limits and 16 texts per request, up to 8
+requests per server can run simultaneously, subject to provider admission.
+The least occupied server takes the next batch; ties alternate. A transient
+connection, timeout or server error that escapes the provider marks that server
+unavailable for 30 seconds and permits one attempt on the other server. Invalid
+responses and quota refusals propagate. `/health` exposes per-server counts
+under `embedding_pool` and the combined queue under `embedding_queue_status`.
+
 ## Requests, streams and unknown outcomes
 
 Each HTTP attempt gets a durable FIFO request identity. Waiting/cancelled calls

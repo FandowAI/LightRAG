@@ -187,6 +187,172 @@ async def test_small_concurrent_misses_merge_only_with_matching_context():
     assert sorted(calls) == [("document", ("A", "B")), ("query", ("C",))]
 
 
+async def test_two_batches_run_together_and_fast_replica_takes_next_miss():
+    from lightrag.batch_control.embedding_pool import EmbeddingPool
+    from lightrag.utils import priority_limit_async_func_call
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def primary(texts, context):
+        calls.append(("A", texts, context))
+        entered.set()
+        await release.wait()
+        return np.array([[ord(t), 1] for t in texts])
+
+    async def replica(texts, context):
+        calls.append(("B", texts, context))
+        return np.array([[ord(t), 1] for t in texts])
+
+    pool = EmbeddingPool(primary, replica, 1, 1, 2)
+    queue = priority_limit_async_func_call(2)(pool.embed)
+    rag = install(queue, MemoryRedis(), symmetric=False).rag
+    first = asyncio.create_task(rag.embedding_func(["A", "B"], context="document"))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        result = await asyncio.wait_for(
+            rag.chunks_vdb.embedding_func(["C", "D", "E", "C"], context="document"), 2
+        )
+        assert result.tolist() == [[67, 1], [68, 1], [69, 1], [67, 1]]
+        assert not first.done()
+        release.set()
+        assert (await first).tolist() == [[65, 1], [66, 1]]
+        await rag.entities_vdb.embedding_func(["A", "E"], context="document")
+        assert calls == [
+            ("A", ["A", "B"], "document"),
+            ("B", ["C", "D"], "document"),
+            ("B", ["E"], "document"),
+        ]
+    finally:
+        release.set()
+        await asyncio.gather(first, return_exceptions=True)
+        await queue.shutdown()
+
+
+async def test_replica_limit_and_slot_release_on_cancellation():
+    from lightrag.batch_control.embedding_pool import EmbeddingPool
+
+    busy = [0, 0]
+    full, release = asyncio.Event(), asyncio.Event()
+
+    def provider(index):
+        async def embed(texts, **kwargs):
+            busy[index] += 1
+            try:
+                if sum(busy) == 3:
+                    full.set()
+                await release.wait()
+                return np.array([[1, 2]])
+            finally:
+                busy[index] -= 1
+
+        return embed
+
+    pool = EmbeddingPool(provider(0), provider(1), 2, 1, 2)
+    tasks = [asyncio.create_task(pool.embed([str(i)])) for i in range(4)]
+    try:
+        await asyncio.wait_for(full.wait(), 2)
+        assert busy == [2, 1]
+        full.clear()
+        tasks[0].cancel()
+        await asyncio.wait_for(full.wait(), 2)
+        assert busy == [2, 1]
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert busy == [0, 0]
+
+
+async def test_transient_outage_retries_only_the_failed_batch_and_skips_unhealthy_route():
+    from lightrag.batch_control.embedding_pool import EmbeddingPool
+
+    calls = []
+
+    async def primary(texts):
+        calls.append(("A", texts))
+        raise TimeoutError
+
+    async def replica(texts):
+        calls.append(("B", texts))
+        return np.array([[1, 2]])
+
+    pool = EmbeddingPool(primary, replica, 1, 1, 2)
+    assert (await pool.embed(["a"])).tolist() == [[1, 2]]
+    await pool.embed(["b"])
+    assert calls == [("A", ["a"]), ("B", ["a"]), ("B", ["b"])]
+    assert pool.stats()["primary"]["failures"] == 1
+    assert pool.stats()["replica"]["completed"] == 2
+
+
+@pytest.mark.parametrize("vectors", [[[1]], [[float("nan"), 1]], [[0, 1]]])
+async def test_pool_refuses_incompatible_space_even_with_matching_dimensions(vectors):
+    from lightrag.batch_control.embedding_pool import EmbeddingPool
+
+    async def primary(texts, **kwargs):
+        return np.array([[1, 0]] * len(texts))
+
+    async def replica(texts, **kwargs):
+        return np.array(vectors * len(texts))
+
+    pool = EmbeddingPool(primary, replica, 1, 1, 2)
+    with pytest.raises(ValueError):
+        await pool.verify()
+
+
+async def test_replica_sends_fp8_contract_without_primary_credentials(monkeypatch):
+    import httpx
+    from lightrag.batch_control.embedding_pool import create_embedding_pool
+
+    url = "http://replica:8080/v1/embedding"
+    sent = []
+
+    async def send(client, request):
+        assert str(request.url) == url
+        assert "primary-secret" not in str(request.headers.raw)
+        body = json.loads(request.content)
+        texts = body.pop("input")
+        assert body == dict(
+            model="model-fp8", encoding_format="float", truncate_prompt_tokens=1024
+        )
+        sent.append(texts)
+        return httpx.Response(
+            200,
+            request=request,
+            json=dict(
+                model="model-fp8",
+                data=[
+                    dict(index=i, embedding=[len(t), 1])
+                    for i, t in reversed(list(enumerate(texts)))
+                ],
+            ),
+        )
+
+    async def primary(texts, context="document", embedding_dim=None):
+        prefix = "Q:" if context == "query" else "D:"
+        return np.array([[len(prefix + t), 1] for t in texts])
+
+    monkeypatch.setenv("EMBEDDING_OPENAI_ENDPOINT", "http://primary/v1/embedding")
+    monkeypatch.setattr(httpx.AsyncClient, "_send_single_request", send)
+    args = SimpleNamespace(
+        embedding_timeout=120,
+        embedding_func_max_async=2,
+        embedding_document_prefix="D:",
+        embedding_query_prefix="Q:",
+        embedding_binding_api_key="primary-secret",
+    )
+    route = dict(url=url, model="model-fp8", max_async=1, truncate_prompt_tokens=1024)
+    embed = EmbeddingFunc(
+        2, primary, supports_asymmetric=True, send_dimensions=True, model_name="model"
+    )
+    pool = create_embedding_pool(embed, args, route)
+    await pool.verify()
+    sent.clear()
+    await pool.embed(["one"], context="document", embedding_dim=2)
+    result = await pool.embed(["A", "BB"], context="query", embedding_dim=2)
+    assert result.tolist() == [[3, 1], [4, 1]]
+    assert sent == [["Q:A", "Q:BB"]]
+
+
 async def test_preparation_compacts_misses_into_full_batches_and_yields_to_cancellation():
     from lightrag.exceptions import PipelineCancelledException
 

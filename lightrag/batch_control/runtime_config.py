@@ -39,6 +39,54 @@ class EmbeddingProfile(ModelProfile):
     full_endpoint: bool = False
 
 
+class EmbeddingReplica(Contract):
+    url: str
+    model: str = Field(min_length=1)
+    max_async: int = Field(default=8, gt=0, le=128)
+    truncate_prompt_tokens: int = Field(default=1024, gt=0)
+
+
+def pinned_embedding_settings(path: Path, batch: str, revision: str) -> dict | None:
+    if not path.is_file():
+        return None
+    if path.resolve() != path:
+        raise ValueError("Private embedding settings must not traverse symlinks")
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    if settings["batch"] == batch and settings["revision"] == revision:
+        return settings
+    return None
+
+
+def embedding_replica(settings: dict | None, environment: dict) -> dict | None:
+    from .provider_quota.core import embedding_backend, is_embedding
+
+    options = (settings or {}).get("embedding_replica")
+    if not options:
+        return None
+    if not isinstance(options, dict) or not isinstance(options.get("url"), str):
+        raise ValueError("Expected a private embedding replica URL")
+    if not options["url"].strip():
+        return None
+    model = environment["EMBEDDING_MODEL"]
+    route = EmbeddingReplica.model_validate({"model": model, **options})
+    parsed = urlsplit(route.url)
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or not is_embedding(route.url)
+        or embedding_backend(route.url)
+        == embedding_backend(environment["EMBEDDING_BINDING_HOST"])
+    ):
+        raise ValueError("Expected a distinct, credential-free embedding endpoint")
+    # The local forwarding profile retains the collection name while the
+    # direct replica advertises the FP8 serving alias.
+    if route.model.lower() not in {model.lower(), model.lower() + "-fp8"}:
+        raise ValueError("Replica must serve the primary embedding model")
+    return route.model_dump()
+
+
 class RerankerProfile(ModelProfile):
     binding: Literal["cohere"] = "cohere"
 
@@ -592,6 +640,18 @@ def compile_startup(
     from .provider_quota.wiring import runtime_spec
 
     urls = [profile.api_url for profile in provider_profiles]
+    if index_purpose == "rag":
+        path = paths.under(
+            paths.runtime_root,
+            "batch-runtime",
+            batch["namespace"],
+            "embedding-cache.json",
+        )
+        settings = pinned_embedding_settings(path, batch["id"], revision)
+        replica = embedding_replica(settings, environment)
+        if replica:
+            startup["embedding_replica"] = replica
+            urls.append(replica["url"])
     if governance_url := environment.get("KNOWLEDGE_GOVERNANCE_LLM_BASE_URL"):
         urls.append(governance_url)
     startup["provider_admission"] = runtime_spec(control, batch["id"], urls)

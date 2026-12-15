@@ -1066,6 +1066,9 @@ async def openai_embed(
     context: str = "document",
     query_prefix: str | None = None,
     document_prefix: str | None = None,
+    *,
+    endpoint_url: str | None = None,
+    truncate_prompt_tokens: int | None = None,
 ) -> np.ndarray:
     """Generate embeddings for a list of texts using OpenAI's API with automatic text truncation.
 
@@ -1108,6 +1111,8 @@ async def openai_embed(
             when supports_asymmetric=True. Default is "document".
         query_prefix: Optional prefix to prepend to texts when context="query" (e.g., "search_query: ").
         document_prefix: Optional prefix to prepend to texts when context="document" (e.g., "search_document: ").
+        endpoint_url: Explicit float-output endpoint for this request only.
+        truncate_prompt_tokens: Optional server-side input limit for a compatible endpoint.
 
     Returns:
         A numpy array of embeddings, one per input text.
@@ -1163,7 +1168,9 @@ async def openai_embed(
 
         texts = truncated_texts
 
-    endpoint = os.getenv("EMBEDDING_OPENAI_ENDPOINT") if not use_azure else None
+    endpoint = endpoint_url or (
+        os.getenv("EMBEDDING_OPENAI_ENDPOINT") if not use_azure else None
+    )
     if endpoint and not api_key:
         api_key = "local-embedding"
 
@@ -1190,7 +1197,11 @@ async def openai_embed(
 
         # Add encoding_format parameter (some providers like Yandex don't support base64)
         # OpenAI client defaults to base64, so we must explicitly set it to "float" if disabled
-        api_params["encoding_format"] = "base64" if EMBEDDING_USE_BASE64 else "float"
+        api_params["encoding_format"] = (
+            "base64" if EMBEDDING_USE_BASE64 and not endpoint_url else "float"
+        )
+        if truncate_prompt_tokens is not None:
+            api_params["truncate_prompt_tokens"] = truncate_prompt_tokens
 
         # Add dimensions parameter only if embedding_dim is provided
         if embedding_dim is not None:
