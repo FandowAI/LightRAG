@@ -44,6 +44,7 @@ class EmbeddingReplica(Contract):
     model: str = Field(min_length=1)
     max_async: int = Field(default=8, gt=0, le=128)
     truncate_prompt_tokens: int = Field(default=1024, gt=0)
+    qwen_gguf_tokenizer: str | None = None
 
 
 def pinned_embedding_settings(path: Path, batch: str, revision: str) -> dict | None:
@@ -84,7 +85,16 @@ def embedding_replica(settings: dict | None, environment: dict) -> dict | None:
     # direct replica advertises the FP8 serving alias.
     if route.model.lower() not in {model.lower(), model.lower() + "-fp8"}:
         raise ValueError("Replica must serve the primary embedding model")
-    return route.model_dump()
+    if route.qwen_gguf_tokenizer is not None:
+        path = Path(route.qwen_gguf_tokenizer)
+        if (
+            route.model != "qwen3-vl-embedding-8b"
+            or route.truncate_prompt_tokens != 1024
+            or not path.is_absolute()
+            or not path.is_file()
+        ):
+            raise ValueError("Invalid Qwen GGUF model, input limit or tokenizer")
+    return route.model_dump(exclude_none=True)
 
 
 class RerankerProfile(ModelProfile):

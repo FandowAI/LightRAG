@@ -66,6 +66,17 @@ and restart the target worker when enabling or disabling the route. Startup
 compares uncached document and query probes (cosine at least 0.999 per row)
 before allowing writes. A failed comparison prevents readiness.
 
+For a mixed FP8 / llama.cpp Q4_K_M deployment only, opt in with
+`embedding_replica.model` set to `qwen3-vl-embedding-8b` and
+`embedding_replica.qwen_gguf_tokenizer` set to the absolute path of the
+Qwen3-VL-Embedding-8B `tokenizer.json`. This route applies the Qwen input
+template locally, caps the token array at 1024 including the final pooling
+token, and requires cosine at least 0.97 on each probe, including short names
+and truncated input. The two precisions are approximate, not identical:
+similarity rankings and threshold decisions can change. This mode isolates
+its shared cache from single-precision entries. Disabling it stops new mixed
+writes but does not convert already stored vectors.
+
 The existing priority queue dispatches each unique batch once, across all
 embedding uses. With the example limits and 16 texts per request, up to 8
 requests per server can run simultaneously, subject to provider admission.

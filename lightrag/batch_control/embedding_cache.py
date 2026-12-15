@@ -32,6 +32,9 @@ def install_cache(rag, settings: dict) -> None:
         protocol=2,
     )
     space = [settings["batch"], settings["revision"], settings["space"]]
+    replica = settings.get("embedding_replica") or {}
+    if replica.get("url", "").strip() and replica.get("qwen_gguf_tokenizer"):
+        space.extend(["qwen-gguf-mixed-v1", replica])
     EmbeddingCache(rag, client, space).install()
 
 

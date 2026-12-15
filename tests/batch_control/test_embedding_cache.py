@@ -299,6 +299,78 @@ async def test_pool_refuses_incompatible_space_even_with_matching_dimensions(vec
         await pool.verify()
 
 
+async def test_qwen_gguf_batches_keep_eos_and_only_relax_the_opted_in_probe(
+    monkeypatch,
+):
+    import httpx
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from lightrag.batch_control.embedding_pool import create_embedding_pool
+
+    tokenizer = Tokenizer(
+        models.WordLevel({"?": 0, "<|endoftext|>": 151643}, unk_token="?")
+    )
+    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    prompts = []
+
+    class Encoder:
+        def token_to_id(self, text):
+            return tokenizer.token_to_id(text)
+
+        def encode(self, text, add_special_tokens):
+            prompts.append(text)
+            return tokenizer.encode(text, add_special_tokens=add_special_tokens)
+
+    monkeypatch.setattr(Tokenizer, "from_file", lambda path: Encoder())
+    sent = []
+    drift = 0.2
+
+    async def send(client, request):
+        body = json.loads(request.content)
+        assert "dimensions" not in body
+        sent.append(body["input"])
+        return httpx.Response(
+            200,
+            request=request,
+            json=dict(
+                model=body["model"],
+                data=[
+                    dict(index=i, embedding=[1, drift] if i == 0 else [drift, 1])
+                    for i in range(len(body["input"]))
+                ],
+            ),
+        )
+
+    async def primary(texts, **kwargs):
+        return np.array([[1, 0]] + [[0, 1]] * (len(texts) - 1))
+
+    monkeypatch.setattr(httpx.AsyncClient, "_send_single_request", send)
+    args = SimpleNamespace(embedding_timeout=120, embedding_func_max_async=2)
+    route = dict(
+        url="http://gguf/v1/embeddings",
+        model="qwen3-vl-embedding-8b",
+        max_async=1,
+        truncate_prompt_tokens=1024,
+    )
+    with pytest.raises(ValueError, match="vector-space"):
+        await create_embedding_pool(EmbeddingFunc(2, primary), args, route).verify()
+    route["qwen_gguf_tokenizer"] = "/models/tokenizer.json"
+    pool = create_embedding_pool(EmbeddingFunc(2, primary), args, route)
+    await pool.verify()
+    original = ["short", "long " * 2000]
+    await pool.embed(original)
+    await pool.embed(original)
+    assert (
+        prompts[-2]
+        == "<|im_start|>system\nRepresent the user's input.<|im_end|>\n<|im_start|>user\nshort<|im_end|>\n<|im_start|>assistant\n"
+    )
+    assert len(sent[-1][0]) < 1024 and len(sent[-1][1]) == 1024
+    assert all(row[-1] == 151643 for row in sent[-1])
+    assert original[1] == "long " * 2000
+    drift = 0.5
+    with pytest.raises(ValueError, match="vector-space"):
+        await pool.verify()
+
+
 async def test_replica_sends_fp8_contract_without_primary_credentials(monkeypatch):
     import httpx
     from lightrag.batch_control.embedding_pool import create_embedding_pool
