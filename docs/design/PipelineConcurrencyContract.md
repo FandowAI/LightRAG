@@ -50,6 +50,18 @@ deduplication fence survive until all publications finish. A full queue
 backpressures producers. Active names, aliases and endpoints are scheduling
 hints only; the oldest ticket can be passed at most eight times.
 
+With `rolling_ingestion` the managed worker reads up to 50 rows per strict
+keyset page, through the same live workers. The cursor advances only after
+validation. Multi-page runs use the immutable `(created_at, id)` order for
+deduplication; mailbox notifications stay with the supervisor until drain.
+Cancellation and sticky manual requests preempt the next page. The bounded
+priority recovery page still drains separately. A failed page read re-arms
+rescan and lets earlier publications finish before surfacing the error.
+At 60% of merge capacity, stop new extractions and refills, then resume
+at 20%. Already active producers may finish; the hard queue limit remains.
+Large documents have two soft slots; collisions, aliases and queue age
+influence preference, never permission to publish.
+
 `extractions.sqlite3` is a checkpoint, never a second scheduler. Only the
 normal doc-status admission (including manual retry for FAILED) can use it.
 The signature binds revision, workspace, document generation and contents,
@@ -71,6 +83,14 @@ plan. After four conflicts take all planning slots for progress. Inspect
 `reused`, `reducers`, `identity_conflicts`, `snapshot_conflicts` and
 `Merge dequeued` wait/depth alongside actual PROCESSED transitions.
 
+Rolling planners reserve resolved names during one attempt. Independent
+reducers proceed while shared names wait up to 20 seconds for earlier
+planners, then refresh affected rows. A timeout falls back to optimistic
+validation. The locked conflict snapshot can seed the next speculative
+attempt but never replaces its final validation. `vector_warm` overlaps
+`reduction`; only `vector_tail` adds to elapsed preparation. The prefetch
+uses the document's pinned cache and drains before the anchor barrier.
+
 The managed LLM cache imports flat JSON into `llm_response_cache.sqlite3`
 once in a WAL transaction. Its schema version marks a successful import;
 old JSON is not a live mirror. Pending writes remain behind the existing
@@ -81,7 +101,11 @@ stopped; never restore only the original JSON over later deletions.
 
 Claim and issue workers lease jobs independently; one discovery worker
 also runs backfill. `direct_governance_json` requires a compatible provider
-for both extract and writing roles. It affects structured governance calls
+for both extract and writing roles. Set `discovery_base` below
+`discovery_workers` to let extra workers yield before taking another lease
+when extraction is queued or at least 85% occupied. The base workers keep
+running. The direct JSON option
+affects structured governance calls
 only. The draft retry reserves its larger budget in advance and runs once
 on empty truncation. Invalid claims retain the same quote/value checks.
 

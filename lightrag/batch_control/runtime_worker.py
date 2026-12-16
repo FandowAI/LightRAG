@@ -162,13 +162,19 @@ def configure_split_ingestion(settings, workers, storage_mode):
         raise ValueError("Split ingestion requires one managed Neo4j/Milvus writer")
     claims = int(settings["claim_workers"])
     discovery = int(settings.get("discovery_workers", 1))
+    base = int(settings.get("discovery_base", discovery))
     budget = int(settings["draft_retry_tokens"])
-    if not 1 <= claims <= 8 or not 1 <= discovery <= 8 or not 4096 <= budget <= 8192:
+    if (
+        not 1 <= claims <= 8
+        or not 1 <= base <= discovery <= 8
+        or not 4096 <= budget <= 8192
+    ):
         raise ValueError("Invalid claim worker count or draft budget")
     os.environ.update(
         LIGHTRAG_MANAGED_SQLITE_LLM_CACHE="1",
         KNOWLEDGE_CLAIM_WORKERS=str(claims),
         KNOWLEDGE_DISCOVERY_WORKERS=str(discovery),
+        KNOWLEDGE_DISCOVERY_BASE=str(base),
         KNOWLEDGE_DIRECT_JSON=str(settings.get("direct_governance_json") is True),
         KNOWLEDGE_DRAFT_RETRY_TOKENS=str(budget),
     )
@@ -257,6 +263,22 @@ async def run(spec):
                 )
                 rag.entity_merge.configure_planners(rag.extraction_journal.workers)
                 rag.entity_merge.fine_identity = cache.get("fine_identity") is True
+                if cache.get("rolling_ingestion") is True:
+                    if rag.pipeline_scheduling_page_size <= 0:
+                        raise ValueError(
+                            "Rolling ingestion requires bounded keyset paging"
+                        )
+                    rag.extraction_journal.rolling = True
+                    rag.entity_merge.reserve_plans = True
+                    rag.pipeline_scheduling_page_size = min(
+                        50, rag.pipeline_scheduling_page_size
+                    )
+                    logger.info(
+                        "Rolling ingestion enabled page=%d discovery=%s..%s",
+                        rag.pipeline_scheduling_page_size,
+                        os.environ["KNOWLEDGE_DISCOVERY_BASE"],
+                        os.environ["KNOWLEDGE_DISCOVERY_WORKERS"],
+                    )
                 logger.info(
                     "Split ingestion enabled merges=%d capacity=%d claims=%d retry_tokens=%d",
                     rag.extraction_journal.workers,

@@ -63,6 +63,7 @@ def _measure_stage(timings: dict[str, float], stage: str):
 class EntityMergeManager:
     batch_merge = False
     fine_identity = False
+    reserve_plans = False
     _max_plans = 3
 
     def __init__(self, rag: Any, working_dir: str, workspace: str):
@@ -99,6 +100,7 @@ class EntityMergeManager:
         self._admission = asyncio.Lock()
         self._identity_changed = asyncio.Condition()
         self._publishing = {}
+        self._preparing = {}
         self._candidate_limit = asyncio.Semaphore(4)
         self._candidate_view = ContextVar("name_candidates", default=None)
         self._candidate_epoch = 0

@@ -346,8 +346,82 @@ async def test_snapshot_retry_reuses_unchanged_reducers_but_keeps_endpoint_delta
     await manager.merge(_chunk_results(), doc_id="retry", **opts)
     assert calls == {"ACME": 2, "ALICE": 1, ("ALICE", "BOB"): 1}
     assert opts["entity_chunks_storage"].data["ACME"]["chunk_ids"] == ["other", "c1"]
+    # Reuse the locked conflict snapshot, but still validate again before publish.
+    assert validations == 3
     assert opts["entity_chunks_storage"].data["BOB"]["chunk_ids"] == ["c1"]
     assert len(opts["entity_vdb"].data) == 3
+    assert graph.edges["ALICE", "BOB"]["weight"] == 1
+
+
+async def test_reserved_name_waits_but_independent_reducer_runs(worker, monkeypatch):
+    manager, graph, opts = worker
+    manager.reserve_plans = True
+    started, release, independent = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original = operate._merge_nodes_then_upsert
+    seen = []
+
+    async def node(name, rows, *args, **kwargs):
+        if rows[0]["source_id"] == "first":
+            started.set()
+            await release.wait()
+        elif name == "OTHER":
+            independent.set()
+        else:
+            seen.append(name)
+        return await original(name, rows, *args, **kwargs)
+
+    monkeypatch.setattr(operate, "_merge_nodes_then_upsert", node)
+
+    async def run(doc, names):
+        nodes = {n: [_node_dp(n, doc)] for n in names}
+        await manager.merge([(nodes, {})], doc_id=doc, **opts)
+
+    first = asyncio.create_task(run("first", ["HOT"]))
+    await asyncio.wait_for(started.wait(), 3)
+    second = asyncio.create_task(run("second", ["HOT", "OTHER"]))
+    try:
+        await asyncio.wait_for(independent.wait(), 3)
+        assert not seen
+    finally:
+        release.set()
+        await asyncio.gather(first, second)
+    assert seen == ["HOT"]
+    assert opts["entity_chunks_storage"].data["HOT"]["chunk_ids"] == ["first", "second"]
+
+
+async def test_vectors_overlap_slow_reducers_and_finish_before_anchors(
+    worker, monkeypatch
+):
+    from contextlib import nullcontext
+
+    manager, graph, opts = worker
+    warmed = set()
+    ready = asyncio.Event()
+    original = operate._merge_edges_then_upsert
+
+    async def edge(*args, **kwargs):
+        await asyncio.wait_for(ready.wait(), 2)
+        return await original(*args, **kwargs)
+
+    async def noop(*args):
+        pass
+
+    async def warm(rows, check_cancel):
+        assert not graph.nodes and not opts["full_entities_storage"].data
+        warmed.update(row["content"] for row in rows)
+        ready.set()
+
+    monkeypatch.setattr(operate, "_merge_edges_then_upsert", edge)
+    manager.fine_identity = True
+    manager.vector_cache = SimpleNamespace(
+        prepare=noop, directions=noop, pin=nullcontext, warm_publication=warm
+    )
+    rows = _chunk_results()
+    for i in range(65):
+        name = f"extra{i}"
+        rows[0][0][name] = [_node_dp(name, "c1")]
+    await manager.merge(rows, doc_id="prefetch", **opts)
+    assert len(warmed) >= 69
     assert graph.edges["ALICE", "BOB"]["weight"] == 1
 
 

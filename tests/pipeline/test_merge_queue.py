@@ -12,6 +12,59 @@ from lightrag.utils import compute_mdhash_id
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
 
 
+async def test_rolling_sweep_extracts_across_pages_before_first_commit(tmp_path):
+    from lightrag.merge_queue import ExtractionJournal
+
+    calls, commits = [], []
+    ready, release = asyncio.Event(), asyncio.Event()
+
+    async def extract(chunks, *args, **kwargs):
+        calls.extend(chunks)
+        if len(calls) == 4:
+            ready.set()
+        return [({}, {})]
+
+    async def merge(**kwargs):
+        await release.wait()
+        commits.append(kwargs["doc_id"])
+
+    rag = await _build_rag(tmp_path, extract, max_parallel_insert=1)
+    rag.pipeline_scheduling_page_size = 1
+    rag.extraction_journal = ExtractionJournal(tmp_path / "q.db", "rev", workers=1)
+    rag.extraction_journal.rolling = True
+    rag.entity_merge = SimpleNamespace(merge=merge)
+    paths = [f"{n}.txt" for n in range(4)]
+    await rag.apipeline_enqueue_documents(
+        input=[f"unique text {n}" for n in range(4)], file_paths=paths
+    )
+    task = asyncio.create_task(rag.apipeline_process_enqueue_documents())
+    try:
+        await asyncio.wait_for(ready.wait(), 4)
+        assert not commits and not task.done()
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 8)
+        await rag.finalize_storages()
+    assert len(calls) == len(commits) == len(set(commits)) == 4
+
+
+async def test_merge_slots_mix_costs_without_piling_up_long_plans():
+    from lightrag.merge_queue import MergeQueue
+
+    queue = MergeQueue(6)
+    for i in range(3):
+        await queue.submit(str(i), {f"{i}/{j}" for j in range(350)}, asyncio.sleep)
+    await queue.submit("short", {"separate"}, asyncio.sleep)
+    items = [await queue.get() for _ in range(3)]
+    assert [item.doc_id for item in items] == ["0", "1", "short"]
+    for item in items:
+        queue.finish(item)
+    last = await queue.get()
+    assert last.doc_id == "2"
+    queue.finish(last)
+    await queue.join()
+
+
 async def test_one_extractor_feeds_next_document_during_blocked_merge(tmp_path):
     from lightrag.merge_queue import ExtractionJournal
 

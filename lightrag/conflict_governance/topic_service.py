@@ -926,15 +926,23 @@ class TopicHistoryService:
             )
         self.wake.set()
 
-    async def run_discovery(self, *, backfill=True):
+    async def run_discovery(self, *, backfill=True, elastic=False):
         if not self.auto_discover:
             self.backfill_state = "disabled"
             return
         loop = asyncio.get_running_loop()
         next_scan = 0.0
         while True:
-            self.discovery_wake.clear()
             try:
+                if elastic:
+                    # Yield before leasing, never while holding a durable job.
+                    queue = (await self.rag.get_llm_queue_status()).get("extract", {})
+                    if queue.get("queued") or queue.get(
+                        "running", 0
+                    ) >= 0.85 * queue.get("max_async", 0):
+                        await asyncio.sleep(1)
+                        continue
+                self.discovery_wake.clear()
                 if backfill and loop.time() >= next_scan:
                     progressed = await self.backfill_issues()
                     next_scan = loop.time() + (0.5 if progressed else 30)

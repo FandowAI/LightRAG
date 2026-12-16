@@ -7,6 +7,7 @@ escapes until identity, graph and tracking inputs validate under writer locks.
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import numpy as np
@@ -194,6 +195,78 @@ class Overlay:
         self.edges[src, tgt] = dict(edge_data)
 
 
+@asynccontextmanager
+async def _planning_names(manager):
+    """Reserve canonical names for this attempt only, never across retries."""
+    ticket = asyncio.get_running_loop().create_future()
+    owned = []
+
+    def reserve(names):
+        peers = {}
+        if manager.reserve_plans:
+            for name in names:
+                owner = manager._preparing.setdefault(name, ticket)
+                if owner is ticket:
+                    owned.append(name)
+                else:
+                    peers[name] = owner
+        return peers
+
+    try:
+        yield reserve
+    finally:
+        for name in owned:
+            del manager._preparing[name]
+        ticket.set_result(None)
+
+
+class _VectorPrefetch:
+    """One bounded stream per plan. Share exact texts only within cache.pin()."""
+
+    def __init__(self, cache, check_cancel, warmed, timings):
+        self.cache = cache
+        self.check_cancel = check_cancel
+        self.warmed = warmed
+        self.timings = timings
+        self.pending = {}
+        self.task = None
+
+    def offer(self, delta):
+        for vectors in (delta.entity_vectors, delta.relation_vectors):
+            for row in vectors.updates.values():
+                text = row["content"]
+                if text not in self.warmed:
+                    self.pending[text] = row
+        if self.task and self.task.done():
+            self.task.result()
+            self.task = None
+        if len(self.pending) >= 64 and self.task is None:
+            self.task = asyncio.create_task(self._run())
+
+    async def _run(self):
+        while self.pending:
+            rows, self.pending = self.pending, {}
+            started = perf_counter()
+            await self.cache.warm_publication(list(rows.values()), self.check_cancel)
+            self.timings["vector_warm"] += perf_counter() - started
+            self.timings["vector_texts"] += len(rows)
+            self.warmed.update(rows)
+            for text in rows:
+                self.pending.pop(text, None)
+            if len(self.pending) < 64:
+                break
+
+    async def drain(self):
+        if self.task:
+            await self.task
+        await self._run()
+
+    async def close(self):
+        if self.task:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+
+
 class GraphMergePlan(Overlay):
     def __init__(self, resolved, stores):
         names, pairs = operate.collect_kg_merge_candidates(resolved)
@@ -204,8 +277,12 @@ class GraphMergePlan(Overlay):
         self.reused = 0
         self.reducers = {}
 
-    async def prepare(self, previous):
-        super().__init__(await Snapshot.read(self.names, self.pairs, self.stores))
+    async def prepare(self, previous, snapshot, prefetch, peers, timings):
+        super().__init__(snapshot)
+        self.prefetch = prefetch
+        self.peers = peers
+        self.refresh_lock = asyncio.Lock()
+        self.timings = timings
         self.previous = previous
         # Sibling edges must still serialize updates to their shared endpoints,
         # but they never hold the real workspace's locks across an LLM call.
@@ -239,8 +316,35 @@ class GraphMergePlan(Overlay):
             },
         )
 
+    async def _refresh_shared(self):
+        # Only shared reducers wait. No real graph locks have been taken.
+        # A slow predecessor falls back to normal optimistic validation.
+        async with self.refresh_lock:
+            if not self.peers:
+                return
+            started = perf_counter()
+            done, _ = await asyncio.wait(set(self.peers.values()), timeout=20)
+            self.timings["peer_wait"] += perf_counter() - started
+            names = [name for name, peer in self.peers.items() if peer in done]
+            if names:
+                hot = set(names)
+                pairs = [pair for pair in self.pairs if all(n in hot for n in pair)]
+                fresh = await Snapshot.read(names, pairs, self.stores)
+                for name in names:
+                    self.base.nodes.pop(name, None)
+                for pair in pairs:
+                    self.base.edges.pop(pair, None)
+                self.base.nodes.update(fresh.nodes)
+                self.base.edges.update(fresh.edges)
+                self.base.entities.update(fresh.entities)
+                self.base.relations.update(fresh.relations)
+                self.timings["refreshed_names"] += len(names)
+            self.peers.clear()
+
     async def reduce(self, names, rows, status_logger):
         """Run under private endpoint locks. Match every input, including absence."""
+        if self.peers and any(name in self.peers for name in names):
+            await self._refresh_shared()
         edge = len(names) == 2
         relation_key = make_relation_chunk_key(*names) if edge else None
         inputs = Snapshot(
@@ -287,6 +391,8 @@ class GraphMergePlan(Overlay):
         await delta.relations.apply(self.relations)
         await delta.entity_vectors.apply(self.entity_vectors)
         await delta.relation_vectors.apply(self.relation_vectors)
+        if self.prefetch:
+            self.prefetch.offer(delta)
         return result
 
     def domains(self, manager, original):
@@ -355,35 +461,77 @@ async def commit_batch(manager, original, options, timings):
     )
     raw_names, _ = operate.collect_kg_merge_candidates(original)
     previous = {}
+    retry_snapshot = None
+    warmed = set()
+    timings.update(
+        plan_resolve=0.0,
+        snapshot_read=0.0,
+        reduction=0.0,
+        reservation=0.0,
+        vector_warm=0.0,
+        vector_tail=0.0,
+        vector_texts=0,
+        validation_read=0.0,
+        snapshot_reuse=0,
+        peer_wait=0.0,
+        refreshed_names=0,
+    )
     timings.update(reused=0, reducers=0, identity_conflicts=0, snapshot_conflicts=0)
     for attempt in range(6):
         timings["retries"] = attempt
         queued = perf_counter()
-        async with manager.planning_slot(exclusive=attempt >= 4):
+        async with (
+            manager.planning_slot(exclusive=attempt >= 4),
+            _planning_names(manager) as reserve,
+        ):
             timings["admission"] += perf_counter() - queued
             await manager._check_cancel(options)
             started = perf_counter()
-            resolved, _ = await manager.resolve(original)
+            # Locked validation produced a newer, complete speculative input.
+            # Always re-resolve and re-read again before publication. Exclusive
+            # fallback starts fresh after waiting for all peers to finish.
+            if retry_snapshot is not None and attempt < 4:
+                resolved, snapshot = retry_snapshot
+                timings["snapshot_reuse"] += 1
+            else:
+                resolved, _ = await manager.resolve(original)
+                snapshot = None
+            retry_snapshot = None
             plan = GraphMergePlan(resolved, options)
+            peers = reserve(plan.names)
             cache = getattr(manager, "vector_cache", None)
             if cache and (extra := set(plan.names) - raw_names):
                 await cache.prepare(extra, lambda: manager._check_cancel(options))
-            await plan.prepare(previous)
+            stamp = perf_counter()
+            timings["plan_resolve"] += stamp - started
+            if snapshot is None:
+                snapshot = await Snapshot.read(plan.names, plan.pairs, options)
+            timings["snapshot_read"] += perf_counter() - stamp
+            prefetch = None
+            if manager.fine_identity and hasattr(cache, "warm_publication"):
+                prefetch = _VectorPrefetch(
+                    cache, lambda: manager._check_cancel(options), warmed, timings
+                )
+            stamp = perf_counter()
+            try:
+                await plan.prepare(previous, snapshot, prefetch, peers, timings)
+                timings["reduction"] += perf_counter() - stamp
+                stamp = perf_counter()
+                if prefetch:
+                    await prefetch.drain()
+                timings["vector_tail"] += perf_counter() - stamp
+            finally:
+                if prefetch:
+                    await prefetch.close()
             previous = plan.reducers
             timings["reused"] += plan.reused
             timings["reducers"] += len(plan.reducers) - plan.reused
+            stamp = perf_counter()
             stripes, names = plan.domains(manager, original)
             reservation = None
             if manager.fine_identity:
                 reservation = await _reservation(manager, plan, original, names)
-                if hasattr(cache, "warm_publication"):
-                    await cache.warm_publication(
-                        [
-                            *plan.entity_vectors.updates.values(),
-                            *plan.relation_vectors.updates.values(),
-                        ],
-                        lambda: manager._check_cancel(options),
-                    )
+            timings["reservation"] += perf_counter() - stamp
             timings["prepare"] += perf_counter() - started
             waiting = perf_counter()
             async with (
@@ -405,10 +553,12 @@ async def commit_batch(manager, original, options, timings):
                     if current != resolved:
                         timings["identity_conflicts"] += 1
                         continue
-                    if plan.base != await Snapshot.read(
-                        plan.names, plan.pairs, options
-                    ):
+                    stamp = perf_counter()
+                    latest = await Snapshot.read(plan.names, plan.pairs, options)
+                    timings["validation_read"] += perf_counter() - stamp
+                    if plan.base != latest:
                         timings["snapshot_conflicts"] += 1
+                        retry_snapshot = (current, latest)
                         continue
                     await manager._check_cancel(options)
                     if hook:

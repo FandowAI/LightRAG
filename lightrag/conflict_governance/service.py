@@ -75,10 +75,12 @@ class ConflictGovernance:
         self._issue_worker = asyncio.create_task(
             self.topic_history.run_discovery(), name="knowledge-issue-discovery"
         )
-        for i in range(1, min(8, get_env_value("KNOWLEDGE_DISCOVERY_WORKERS", 1, int))):
+        workers = min(8, get_env_value("KNOWLEDGE_DISCOVERY_WORKERS", 1, int))
+        base = get_env_value("KNOWLEDGE_DISCOVERY_BASE", workers, int)
+        for i in range(1, workers):
             self._additional_workers.append(
                 asyncio.create_task(
-                    self.topic_history.run_discovery(backfill=False),
+                    self.topic_history.run_discovery(backfill=False, elastic=i >= base),
                     name=f"knowledge-issue-discovery-{i}",
                 )
             )

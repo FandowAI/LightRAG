@@ -29,39 +29,79 @@ class MergeTicket:
     names: frozenset[str]
     publish: Callable[[], Awaitable[None]]
     queued: float
+    large: bool
     bypassed: int = 0
 
 
 class MergeQueue(asyncio.Queue):
     """Prefer disjoint names, but bypass the oldest ticket at most eight times."""
 
-    def __init__(self, capacity):
+    def __init__(self, capacity, *, rolling=False):
         super().__init__(maxsize=capacity)
         self.active = Counter()
+        self.large_active = 0
+        self.hot = Counter()
+        self.high = max(1, capacity * 3 // 5) if rolling else capacity
+        self.low = self.high // 3 if rolling else capacity - 1
+        self.room = asyncio.Event()
+        self.room.set()
 
-    async def submit(self, doc_id, names, publish):
+    async def submit(self, doc_id, names, publish, *, chunks=0, relations=0):
         ticket = MergeTicket(
             doc_id,
             frozenset(normalize_name(n) for n in names),
             publish,
             time.monotonic(),
+            chunks >= 30 or len(names) + relations >= 350,
         )
         await self.put(ticket)
+        if self.qsize() >= self.high:
+            self.room.clear()
         logger.info("Extraction queued doc_id=%s depth=%d", doc_id, self.qsize())
+
+    async def wait_for_room(self, ctx):
+        while not self.room.is_set() and not ctx.pipeline_cancel_event.is_set():
+            try:
+                await asyncio.wait_for(self.room.wait(), 0.5)
+            except asyncio.TimeoutError:
+                pass
 
     def _get(self):
         oldest = self._queue[0]
         if self.active and oldest.bypassed < 8:
-            best = min(self._queue, key=lambda t: sum(self.active[n] for n in t.names))
+            now = time.monotonic()
+
+            def cost(ticket):
+                risk = sum(
+                    self.active[n] * (1 + self.hot[n])
+                    for n in ticket.names
+                    if n in self.active
+                )
+                # A soft share: fill up to two long slots, then lend either
+                # class all spare capacity. Age breaks ties within a class.
+                mismatch = ticket.large != (self.large_active < 2)
+                return risk, mismatch, -(now - ticket.queued)
+
+            best = min(self._queue, key=cost)
             if best is not oldest:
                 oldest.bypassed += 1
                 self._queue.remove(best)
                 self._queue.appendleft(best)
         item = super()._get()
+        if self.qsize() <= self.low:
+            self.room.set()
+        self.large_active += item.large
+        # Remember recent collisions only. These are hints, never identities.
+        self.hot.update(item.names.intersection(self.active))
+        if len(self.hot) > 1024:
+            self.hot = Counter(
+                {k: v // 2 for k, v in self.hot.most_common(512) if v > 1}
+            )
         self.active.update(item.names)
         return item
 
     def finish(self, item):
+        self.large_active -= item.large
         self.active.subtract(item.names)
         self.active = +self.active
         self.task_done()
@@ -109,6 +149,7 @@ def scheduling_names(results, manager):
 
 class ExtractionJournal:
     namespace = "pending_extractions"
+    rolling = False
 
     def __init__(
         self, path: Path, revision: str, *, workers=6, capacity=500, workspace=""

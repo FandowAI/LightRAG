@@ -2104,12 +2104,41 @@ class _PipelineMixin:
                 )
                 append_pipeline_history(pipeline_status, log_message)
 
+                async def refill():
+                    nonlocal sweep_cursor
+                    while (
+                        sweep_cursor is not CURSOR_END
+                        and sweep_cursor is not CURSOR_START
+                    ):
+                        # Peek only. Cancellation and manual requests must be
+                        # handled at the normal, fully drained boundary.
+                        async with pipeline_status_lock:
+                            if (
+                                pipeline_status.get("cancellation_requested")
+                                or ingress.peek_next_manual_retry() is not None
+                            ):
+                                return {}
+                        page, cursor = await self._next_scheduling_page(
+                            sweep_statuses, sweep_cursor
+                        )
+                        page = await self._validate_and_fix_document_consistency(
+                            page, pipeline_status, pipeline_status_lock
+                        )
+                        sweep_cursor = cursor
+                        if page:
+                            return page
+                    return {}
+
+                rolling = getattr(
+                    getattr(self, "extraction_journal", None), "rolling", False
+                )
                 await self._run_pipeline_batch(
                     to_process_docs,
                     pipeline_status=pipeline_status,
                     pipeline_status_lock=pipeline_status_lock,
                     ingress=ingress,
                     token=token,
+                    **({"refill": refill} if rolling else {}),
                 )
 
                 # Atomic exit handoff: if a wake-up signal arrived during this
@@ -2633,6 +2662,7 @@ class _PipelineMixin:
         pipeline_status_lock,
         ingress,
         token: str | None = None,
+        refill=None,
     ) -> None:
         """Run one batch of pending documents through the parse → analyze →
         process queues.
@@ -2764,7 +2794,7 @@ class _PipelineMixin:
         if journal is not None:
             from lightrag.merge_queue import MergeQueue
 
-            ctx.merge_queue = MergeQueue(journal.capacity)
+            ctx.merge_queue = MergeQueue(journal.capacity, rolling=refill is not None)
             for _ in range(journal.workers):
                 workers.append(asyncio.create_task(ctx.merge_queue.consume(ctx)))
 
@@ -2773,6 +2803,36 @@ class _PipelineMixin:
         # never straddle two coordination namespaces; its cancellation is
         # guaranteed by the finally alongside the workers.
         feeder_task: asyncio.Task | None = None
+        refill_error = None
+
+        async def documents():
+            nonlocal refill_error, total_files
+            page = to_process_docs
+            while page:
+                for pair in page.items():
+                    yield pair
+                if refill is None:
+                    return
+                await ctx.merge_queue.wait_for_room(ctx)
+                try:
+                    page = await refill()
+                except Exception as exc:
+                    # Do not cancel other documents mid-publication on a
+                    # strict page read error. Drain, then surface the failure.
+                    refill_error = exc
+                    _rearm_auto_rescan(ingress)
+                    return
+                if page:
+                    async with pipeline_status_lock:
+                        ctx.total_files += len(page)
+                        total_files = ctx.total_files
+                        pipeline_status.update(docs=total_files, batchs=total_files)
+                    logger.info(
+                        "Rolling refill docs=%d total=%d depth=%d",
+                        len(page),
+                        total_files,
+                        ctx.merge_queue.qsize(),
+                    )
 
         # The workers above are live asyncio tasks; their cancellation MUST be
         # guaranteed even if enqueuing or a queue join raises (e.g. an orchestrator-
@@ -2782,9 +2842,9 @@ class _PipelineMixin:
         # ``busy`` — leaving busy=False while processing visibly continues.
         try:
             # Add pending files to the correct parsing queue
-            for current_file_number, (doc_id, status_doc) in enumerate(
-                to_process_docs.items(), start=1
-            ):
+            current_file_number = 0
+            async for doc_id, status_doc in documents():
+                current_file_number += 1
                 file_path = getattr(status_doc, "file_path", "unknown_source")
                 # Per-document isolation: the engine-routing get_by_id is the only
                 # orchestrator-level storage read in this loop. A transient/corrupt
@@ -2834,7 +2894,11 @@ class _PipelineMixin:
             # routes documents that arrive DURING this batch straight into the
             # parse queues (the latency win), so the joins below wait on both
             # the initial batch and everything the feeder adds.
-            feeder_task = asyncio.create_task(self._pipeline_feeder(ctx, ingress))
+            # A multi-page sweep uses the immutable keyset as its dedup
+            # fence. Never mix mailbox routing with those additional pages:
+            # the supervisor serves retained notifications after drain.
+            if refill_error is None and total_files == len(to_process_docs):
+                feeder_task = asyncio.create_task(self._pipeline_feeder(ctx, ingress))
 
             await asyncio.gather(*(q.join() for q in ctx.parse_queues.values()))
             await ctx.q_analyze.join()
@@ -2849,9 +2913,10 @@ class _PipelineMixin:
             # cascade is stable. A document message still sitting in the mailbox
             # stays there and is resolved by the quiescence decision
             # (CONTINUE_DOCUMENT) or the next batch's feeder.
-            feeder_task.cancel()
-            await asyncio.gather(feeder_task, return_exceptions=True)
-            feeder_task = None
+            if feeder_task is not None:
+                feeder_task.cancel()
+                await asyncio.gather(feeder_task, return_exceptions=True)
+                feeder_task = None
             await asyncio.gather(*(q.join() for q in ctx.parse_queues.values()))
             await ctx.q_analyze.join()
             await ctx.q_process.join()
@@ -2889,6 +2954,8 @@ class _PipelineMixin:
             )
         if internal_abort:
             await self._discard_pending_index_ops()
+        if refill_error is not None:
+            raise refill_error
 
     def _build_pending_reset_update(
         self,
@@ -5025,6 +5092,8 @@ class _PipelineMixin:
             item = await ctx.q_process.get()
             try:
                 doc_id_w, status_doc_w, parsed_data_w = item
+                if getattr(ctx, "merge_queue", None) is not None:
+                    await ctx.merge_queue.wait_for_room(ctx)
                 await self.process_single_document(
                     doc_id=doc_id_w,
                     status_doc=status_doc_w,
@@ -5150,10 +5219,13 @@ class _PipelineMixin:
             from lightrag.merge_queue import scheduling_names
 
             names = scheduling_names(chunk_results, getattr(self, "entity_merge", None))
+            relations = sum(len(edges) for _, edges in chunk_results)
             # Keep only the keys needed by cancellation/failure bookkeeping.
             chunks = dict.fromkeys(chunks)
             chunk_results = []
-            await queue.submit(doc_id, names, publish)
+            await queue.submit(
+                doc_id, names, publish, chunks=len(chunks), relations=relations
+            )
 
         async def extract():
             nonlocal chunks, chunk_results, file_path, process_start_time, signature

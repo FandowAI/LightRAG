@@ -203,6 +203,45 @@ async def test_invalid_claim_retry_changes_prompt_and_preserves_evidence_checks(
     assert again["id"] == job["id"]
 
 
+async def test_extra_discovery_leases_only_while_extraction_has_headroom(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    from lightrag.conflict_governance.service import ConflictGovernance
+    from lightrag.conflict_governance.store import GovernanceStore
+
+    monkeypatch.setenv("KNOWLEDGE_DISCOVERY_WORKERS", "2")
+    monkeypatch.setenv("KNOWLEDGE_DISCOVERY_BASE", "1")
+    load = {"max_async": 100, "running": 100, "queued": 2}
+
+    async def queues():
+        return {"extract": load}
+
+    store = GovernanceStore(tmp_path / "elastic.db")
+    svc = ConflictGovernance(SimpleNamespace(get_llm_queue_status=queues), store)
+    for key in ("a", "b"):
+        store.enqueue(key, key, {key: "事实。"})
+        store.finish(store.take_job(), [], discover_issues=True)
+    await svc.topic_history.backfill_issues()
+    arrivals = asyncio.Queue()
+
+    async def hold(job):
+        arrivals.put_nowait(job["job_id"])
+        await asyncio.Event().wait()
+
+    svc.topic_history.discover_job = hold
+    svc.start()
+    try:
+        first = await asyncio.wait_for(arrivals.get(), 3)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(arrivals.get(), 0.25)
+        load.update(running=10, queued=0)
+        assert await asyncio.wait_for(arrivals.get(), 5) != first
+    finally:
+        await svc.stop()
+    assert svc.topic_history.issues.discovery_counts() == {"queued": 2}
+
+
 async def test_parallel_discovery_leases_distinct_jobs_and_releases_on_stop(
     tmp_path, monkeypatch
 ):
