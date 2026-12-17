@@ -1,6 +1,7 @@
-"""SQLite ledger for one workspace. Each mutating operation owns one transaction."""
+"""Governance ledger for one workspace. Each mutation owns one transaction."""
 
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -186,6 +187,15 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
 
     def __init__(self, path: Path):
         self.path = Path(path)
+        self.postgres = None
+        if (
+            self.path.with_suffix(".pg.json").is_file()
+            or os.getenv("KNOWLEDGE_REQUIRE_PG") == "1"
+        ):
+            from .pg_store import PostgresLedger
+
+            self.postgres = PostgresLedger(self.path)
+            return
         self._writer = _writers(self.path.resolve())
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._db() as db:
@@ -195,7 +205,11 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
             )
 
     @contextmanager
-    def _db(self, *, write=False, urgent=False):
+    def _db(self, *, write=False, urgent=False, lane="mutation"):
+        if self.postgres:
+            with self.postgres.transaction(write, lane) as db:
+                yield db
+            return
         with self._writer.enter(urgent) if write else nullcontext():
             db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
             db.row_factory = sqlite3.Row
@@ -214,6 +228,12 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
                             ):
                                 raise
                             time.sleep(0.05 * (2**attempt))
+                    # The importer publishes the marker under BEGIN IMMEDIATE.
+                    # A waiting writer may still hold a pre-cutover store object.
+                    if self.path.with_suffix(".pg.json").exists():
+                        raise RuntimeError(
+                            "Governance ledger migrated; reopen the store"
+                        )
                 yield db
                 db.commit()
             finally:
@@ -297,7 +317,7 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
             db.execute(
                 """INSERT INTO cpt_document_inventory VALUES(?,?)
                 ON CONFLICT(doc_id) DO UPDATE SET expected_chunks=excluded.expected_chunks
-                WHERE expected_chunks!=excluded.expected_chunks""",
+                WHERE cpt_document_inventory.expected_chunks!=excluded.expected_chunks""",
                 (doc_id, expected_chunks),
             )
             return True
@@ -348,7 +368,7 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
             )
 
     def take_job(self):
-        with self._db(write=True) as db:
+        with self._db(write=True, lane="claims") as db:
             now = time.time()
             db.execute(
                 """UPDATE jobs SET state='failed',token=NULL,error='lease expired'
@@ -359,7 +379,8 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
                 """SELECT j.id,doc_id,chunk_id,file_path,text,j.error AS previous_error,a.aliases,g.payload FROM jobs j
                 LEFT JOIN cpt_subject_aliases a ON a.job_id=j.id
                 LEFT JOIN cpt_claim_graph g ON g.job_id=j.id
-                WHERE state IN ('queued','running') AND deadline<=? ORDER BY id LIMIT 1""",
+                WHERE state IN ('queued','running') AND deadline<=? ORDER BY id LIMIT 1"""
+                + (" FOR UPDATE OF j SKIP LOCKED" if self.postgres else ""),
                 (now,),
             ).fetchone()
             if row is None:
@@ -430,8 +451,9 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
             topics = []
             for chunk_id in dict.fromkeys(chunk_ids):
                 rows = db.execute(
-                    """SELECT DISTINCT c.subject,c.predicate FROM claims c
-                    JOIN jobs j ON j.id=c.job_id WHERE j.chunk_id=? ORDER BY c.id LIMIT 24""",
+                    """SELECT c.subject,c.predicate FROM claims c
+                    JOIN jobs j ON j.id=c.job_id WHERE j.chunk_id=?
+                    GROUP BY c.subject,c.predicate ORDER BY min(c.id) LIMIT 24""",
                     (chunk_id,),
                 )
                 for row in rows:
@@ -635,6 +657,10 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
                 "SELECT 1 FROM sqlite_master WHERE name='issue_candidates'"
             ).fetchone():
                 db.execute("DELETE FROM issue_candidates")
+            # A later AI revision may reference an earlier human publication.
+            # Remove both cross-revision references before the topic cascade.
+            db.execute("DELETE FROM history_auto_saves")
+            db.execute("DELETE FROM history_generation")
             db.execute("DELETE FROM history_topics")
             db.execute("DELETE FROM jobs")
             db.execute("DELETE FROM cpt_document_inventory")
@@ -722,7 +748,7 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
         with self._db() as db:
             db.execute("BEGIN")
             rows = db.execute(
-                """SELECT * FROM cases WHERE (? IS NULL OR status=?)
+                """SELECT * FROM cases WHERE (CAST(? AS TEXT) IS NULL OR status=?)
                 ORDER BY id LIMIT ? OFFSET ?""",
                 (status, status, limit, offset),
             )
@@ -820,7 +846,7 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
             )
             db.execute(
                 """INSERT INTO debate_attempts VALUES(?,1) ON CONFLICT(case_id)
-                DO UPDATE SET attempts=attempts+1""",
+                DO UPDATE SET attempts=debate_attempts.attempts+1""",
                 (row["id"],),
             )
             return self._case(db, row), token
@@ -980,7 +1006,7 @@ class GovernanceStore(CaseAdjudicationMixin, TopicStoreMixin):
                 + f""", hits(chunk_id,rank) AS (VALUES {values})
                 SELECT e.*, MIN(h.rank) AS rank FROM hits h JOIN jobs j ON j.chunk_id=h.chunk_id
                 JOIN claims c ON c.job_id=j.id JOIN effective e ON c.id IN (e.lhs,e.rhs)
-                GROUP BY e.kind,e.ref ORDER BY rank,e.kind,e.ref LIMIT ?""",
+                GROUP BY e.kind,e.ref,e.lhs,e.rhs,e.merged ORDER BY rank,e.kind,e.ref LIMIT ?""",
                 (*params, limit),
             )
             return self._materialize(db, rows)

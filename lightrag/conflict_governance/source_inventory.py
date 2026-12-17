@@ -218,10 +218,11 @@ def register_chunks(db, doc_id, file_path, chunks, state, expected_chunks=None):
         records,
     )
     db.executemany(
-        """INSERT INTO cpt_chunk_positions(doc_id,chunk_id,ordinal,start,end)
+        """INSERT INTO cpt_chunk_positions(doc_id,chunk_id,ordinal,start,"end")
            VALUES(?,?,?,?,?) ON CONFLICT(doc_id,chunk_id) DO UPDATE SET
-           ordinal=coalesce(excluded.ordinal,ordinal),start=coalesce(excluded.start,start),
-           end=coalesce(excluded.end,end)""",
+           ordinal=coalesce(excluded.ordinal,cpt_chunk_positions.ordinal),
+           start=coalesce(excluded.start,cpt_chunk_positions.start),
+           "end"=coalesce(excluded."end",cpt_chunk_positions."end")""",
         positions,
     )
     if state == "staged":

@@ -241,6 +241,8 @@ class IssueIndex(IssueReviewMixin):
 
     def __init__(self, store):
         self.store = store
+        if store.postgres:
+            return
         with store._db() as db:
             db.executescript(
                 SCHEMA
@@ -337,7 +339,9 @@ class IssueIndex(IssueReviewMixin):
         """Persist extraction metadata and enqueue one durable discovery job."""
         now = time.time()
         meta = {**{row["id"]: ("assertion", "") for row in rows}, **meta}
-        with self.store._db(write=True) as db:
+        with self.store._db(write=True, lane="index") as db:
+            if self.store.postgres:
+                db.execute("SELECT id FROM jobs WHERE id=? FOR UPDATE", (job_id,))
             db.executemany(
                 """INSERT OR IGNORE INTO issue_claim_meta(claim_id,role,reason)
                 VALUES(?,?,?)""",
@@ -369,7 +373,7 @@ class IssueIndex(IssueReviewMixin):
 
     def queue_unobserved_jobs(self, limit=200):
         """Done jobs that have no discovery row yet; the restart/backfill path."""
-        with self.store._db() as db:
+        with self.store._db(write=True) as db:
             return db.execute(
                 """INSERT INTO issue_jobs(job_id,doc_id,chunk_id,created_at)
                 SELECT j.id,j.doc_id,j.chunk_id,?
@@ -422,11 +426,20 @@ class IssueIndex(IssueReviewMixin):
                 )
             )
             postings_by_term = {}
+            grouped = (
+                db.postings(query_terms, MAX_POSTING + 1)
+                if self.store.postgres
+                else None
+            )
             for term in query_terms:
-                postings = db.execute(
-                    "SELECT DISTINCT issue_id FROM issue_terms WHERE term=? LIMIT ?",
-                    (term, MAX_POSTING + 1),
-                ).fetchall()
+                postings = (
+                    [(i,) for i in grouped[term]]
+                    if grouped is not None
+                    else db.execute(
+                        "SELECT DISTINCT issue_id FROM issue_terms WHERE term=? LIMIT ?",
+                        (term, MAX_POSTING + 1),
+                    ).fetchall()
+                )
                 if len(postings) > MAX_POSTING:
                     limited = True
                     continue
@@ -475,12 +488,12 @@ class IssueIndex(IssueReviewMixin):
             graph_issues = set()
             for chunk_id in neighbors[:100]:
                 hits = db.execute(
-                    """SELECT DISTINCT m.issue_id FROM jobs j
-                    CROSS JOIN claims c ON c.job_id=j.id
-                    CROSS JOIN issue_members m ON m.claim_id=c.id
+                    """SELECT m.issue_id FROM jobs j
+                    JOIN claims c ON c.job_id=j.id
+                    JOIN issue_members m ON m.claim_id=c.id
                     WHERE j.chunk_id=? AND m.issue_id NOT IN
                         (SELECT value FROM json_each(?))
-                    ORDER BY c.id,m.issue_id LIMIT ?""",
+                    GROUP BY m.issue_id ORDER BY min(c.id),m.issue_id LIMIT ?""",
                     (chunk_id, own_json, limit + 1),
                 )
                 issue_ids = [row[0] for row in hits]
@@ -746,7 +759,7 @@ class IssueIndex(IssueReviewMixin):
 
     # --- section: discovery queue
     def take_discovery_job(self):
-        with self.store._db(write=True) as db:
+        with self.store._db(write=True, lane="discovery") as db:
             now = time.time()
             db.execute(
                 """UPDATE issue_jobs SET state='failed',token=NULL,error='lease expired'
@@ -758,7 +771,8 @@ class IssueIndex(IssueReviewMixin):
                 (SELECT j.text FROM jobs j WHERE j.id=q.job_id) AS source_text FROM issue_jobs q
                 LEFT JOIN issue_job_recall_signals s USING(job_id) WHERE ((state='queued'
                 AND attempts<:cap) OR state='running') AND deadline<=:now
-                ORDER BY job_id LIMIT 1""",
+                ORDER BY job_id LIMIT 1"""
+                + (" FOR UPDATE OF q SKIP LOCKED" if self.store.postgres else ""),
                 {"cap": self.max_attempts, "now": now},
             ).fetchone()
             if row is None:
@@ -1229,7 +1243,7 @@ class IssueIndex(IssueReviewMixin):
             return bool(generation_lease(db, topic_id, revision, token))
 
     def promote(self, issue_id, min_docs, job=None):
-        """Publish a complete source-membership handoff in one SQLite transaction."""
+        """Publish a complete source-membership handoff in one transaction."""
         with self.store._db(write=True) as db:
             self._require_lease(db, job)
             candidate = db.execute(

@@ -305,16 +305,22 @@ async def _select_related(title, seeds, candidates, complete):
         '只输出 JSON {"ids":[整数证据编号]}，允许空列表。\n'
         + json.dumps(data, ensure_ascii=False)
     )
-    raw = remove_think_tags(await complete(prompt)).strip()
-    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, re.DOTALL | re.IGNORECASE)
-    payload = json.loads(fenced.group(1) if fenced else raw)
-    ids = payload.get("ids") if isinstance(payload, dict) else None
     allowed = {row["id"] for row in candidates}
-    if not isinstance(ids, list) or any(
-        type(i) is not int or i not in allowed for i in ids
-    ):
-        raise ValueError("Invalid issue discovery references")
-    return list(dict.fromkeys(ids))[:12]
+    for attempt in range(2):
+        if attempt:
+            prompt = (
+                "上次引用编号无效。请逐条复制 candidates 中的 id，不要用列表序号。"
+                f"可选编号仅限 {sorted(allowed)}。\n" + prompt
+            )
+        raw = remove_think_tags(await complete(prompt)).strip()
+        fenced = re.fullmatch(
+            r"```(?:json)?\s*(.*?)\s*```", raw, re.DOTALL | re.IGNORECASE
+        )
+        payload = json.loads(fenced.group(1) if fenced else raw)
+        ids = payload.get("ids") if isinstance(payload, dict) else None
+        if isinstance(ids, list) and all(type(i) is int and i in allowed for i in ids):
+            return list(dict.fromkeys(ids))[:12]
+    raise ValueError("Invalid issue discovery references")
 
 
 class TopicHistoryService:
@@ -323,7 +329,9 @@ class TopicHistoryService:
         self.store = store
         self.governance_model = GovernanceCompletion()
         self.wake = asyncio.Event()
-        self._poll_lock = asyncio.Lock()
+        self._poll_lock = (
+            asyncio.Semaphore(6) if getattr(store, "postgres", None) else asyncio.Lock()
+        )
         self._idle_until = 0.0
         writer_limit = (
             self.governance_model.concurrency if self.governance_model.rewrite else 8

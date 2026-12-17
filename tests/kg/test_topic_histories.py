@@ -11,6 +11,24 @@ pytestmark = pytest.mark.offline
 
 
 @pytest.mark.asyncio
+async def test_supplement_repairs_invalid_references_once_and_rechecks_every_id():
+    from lightrag.conflict_governance.topic_service import _select_related
+
+    rows = [
+        dict(
+            id=453612, subject="方案", predicate="决定", quote="方案通过", file_path="a"
+        )
+    ]
+    complete = AsyncMock(side_effect=['{"ids":[1]}', '{"ids":[453612]}'])
+    assert await _select_related("方案", [], rows, complete) == [453612]
+    assert complete.await_args_list[0].args != complete.await_args_list[1].args
+    invalid = AsyncMock(return_value='{"ids":[453612,1]}')
+    with pytest.raises(ValueError, match="Invalid issue discovery references"):
+        await _select_related("方案", [], rows, invalid)
+    assert invalid.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_writer_loads_verified_meeting_metadata_once_per_source():
     from lightrag.conflict_governance.topic_service import TopicHistoryService
 

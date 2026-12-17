@@ -2117,7 +2117,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             path = ledger_path(self.working_dir, self.workspace)
             # Pausing conflict detection must not put previously masked sources
             # back into answers. Fresh, ungoverned workspaces need no ledger.
-            if self.enable_knowledge_conflicts or path.is_file():
+            if (
+                self.enable_knowledge_conflicts
+                or path.is_file()
+                or path.with_suffix(".pg.json").is_file()
+                or os.getenv("KNOWLEDGE_REQUIRE_PG") == "1"
+            ):
                 from lightrag.conflict_governance.store import GovernanceStore
 
                 self._knowledge_rewrite_store = await asyncio.to_thread(
@@ -2274,6 +2279,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         """
         if getattr(self, "conflict_governance", None) is not None:
             await self.conflict_governance.stop()
+        pg_ledger = getattr(
+            getattr(self, "_knowledge_rewrite_store", None), "postgres", None
+        )
+        if pg_ledger:
+            await asyncio.to_thread(pg_ledger.close)
         self._shutdown_parser_executor()
         # A release-time queue drive still running at shutdown is
         # cancelled, not awaited: its auto-rescan flag stays armed in the

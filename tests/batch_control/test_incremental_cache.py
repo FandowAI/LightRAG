@@ -168,6 +168,31 @@ async def test_managed_queue_requires_single_writer_and_pins_cache_before_role_b
             await rag.finalize_storages()
 
 
+async def test_pg_governance_worker_budget_requires_dedicated_pool(monkeypatch):
+    import os
+    from lightrag.batch_control.runtime_worker import configure_split_ingestion
+
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    settings = dict(
+        batch_graph_merge=True,
+        merge_workers=8,
+        claim_workers=24,
+        queue_capacity=500,
+        draft_retry_tokens=8192,
+        revision="rev",
+        discovery_workers=48,
+        topic_workers=80,
+        pg_governance=True,
+    )
+    with pytest.raises(ValueError):
+        configure_split_ingestion(settings, 1, "neo4j_milvus")
+    settings["bailian_governance"] = True
+    configure_split_ingestion(settings, 1, "neo4j_milvus")
+    assert os.environ["KNOWLEDGE_CLAIM_WORKERS"] == "24"
+    assert os.environ["KNOWLEDGE_TOPIC_WORKERS"] == "80"
+    assert os.environ["KNOWLEDGE_REQUIRE_PG"] == "1"
+
+
 async def test_invalid_claim_retry_changes_prompt_and_preserves_evidence_checks(
     tmp_path,
 ):

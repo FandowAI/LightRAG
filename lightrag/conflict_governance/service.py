@@ -58,7 +58,12 @@ class ConflictGovernance:
             self.topic_history.run(), name="knowledge-topic-histories"
         )
         self._worker = asyncio.create_task(self._work(), name="knowledge-conflicts")
-        for i in range(1, min(16, get_env_value("KNOWLEDGE_CLAIM_WORKERS", 2, int))):
+        cap = (
+            32
+            if self.store.postgres and self.topic_history.governance_model.bailian
+            else 16
+        )
+        for i in range(1, min(cap, get_env_value("KNOWLEDGE_CLAIM_WORKERS", 2, int))):
             self._additional_workers.append(
                 asyncio.create_task(self._work(), name=f"knowledge-claims-{i}")
             )

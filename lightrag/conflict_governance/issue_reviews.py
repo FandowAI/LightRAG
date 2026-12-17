@@ -46,7 +46,7 @@ class IssueReviewMixin:
                         """INSERT INTO issue_membership_reviews(claim_id,candidates,reason)
                            VALUES(?,?,?) ON CONFLICT(claim_id) DO UPDATE SET
                            candidates=excluded.candidates,reason=excluded.reason
-                           WHERE status='pending'""",
+                           WHERE issue_membership_reviews.status='pending'""",
                         (claim_id, json.dumps(choices), reason),
                     )
 

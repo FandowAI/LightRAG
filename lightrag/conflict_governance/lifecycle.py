@@ -32,16 +32,29 @@ async def withdraw_evidence(
     path = ledger_path(directory, rag.workspace)
 
     def withdraw():
-        if not path.is_file():
+        if not (
+            path.is_file()
+            or path.with_suffix(".pg.json").exists()
+            or os.getenv("KNOWLEDGE_REQUIRE_PG") == "1"
+        ):
             return
         from .store import GovernanceStore
 
-        store = GovernanceStore(path)
-        if doc_id is None:
-            store.clear()
-        elif staged_chunks is not None:
-            store.discard_staged(doc_id, staged_chunks)
-        else:
-            store.remove_document(doc_id)
+        active = getattr(rag, "_knowledge_rewrite_store", None)
+        store = (
+            active
+            if isinstance(active, GovernanceStore) and active.path == path
+            else GovernanceStore(path)
+        )
+        try:
+            if doc_id is None:
+                store.clear()
+            elif staged_chunks is not None:
+                store.discard_staged(doc_id, staged_chunks)
+            else:
+                store.remove_document(doc_id)
+        finally:
+            if store is not active and store.postgres:
+                store.postgres.close()
 
     await write_ledger(withdraw)

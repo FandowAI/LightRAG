@@ -157,7 +157,7 @@ def _page(db, topic_id):
         end = (job, claim)
     db.execute(
         "UPDATE history_generation SET page_job=?,page_claim=?,has_more=? WHERE topic_id=?",
-        (*end, more, topic_id),
+        (*end, int(more), topic_id),
     )
     by_id = {
         r["id"]: dict(r)
@@ -295,7 +295,8 @@ def validated_page(db, topic_id, report, cursor):
 
 class GenerationStoreMixin:
     def take_topic_generation_window(self, max_concurrent=1, max_blocks=24):
-        # The writer rechecks both availability and capacity under BEGIN IMMEDIATE.
+        # An idle poll must never wait behind a writer. Capacity and eligibility
+        # are rechecked under the admission lock before a token is granted.
         with self._db() as db:
             if not db.execute(
                 """SELECT 1 FROM history_topics WHERE state='queued'
@@ -303,16 +304,36 @@ class GenerationStoreMixin:
                 (time.time(),),
             ).fetchone():
                 return None
+        if self.postgres:
+            # Reserve capacity in a short transaction. Loading sources on an
+            # independent transaction must recheck the token after any edit.
+            with self._db(write=True, lane="capacity") as db:
+                db.execute("SELECT pg_advisory_xact_lock(hashtext(current_schema()),2)")
+                lease = self._take_generation_lease(db, max_concurrent)
+            if lease is None:
+                return None
+            tid, token = lease
+            with self._db(write=True, lane="prepare") as db:
+                if not db.execute(
+                    """SELECT 1 FROM history_topics WHERE id=? AND token=?
+                       AND state='running' AND deadline>? FOR UPDATE""",
+                    (tid, token, time.time()),
+                ).fetchone():
+                    return None
+                return self._prepare_window(db, tid, token, max_blocks)
         with self._db(write=True) as db:
             lease = self._take_generation_lease(db, max_concurrent)
             if lease is None:
                 return None
-            tid, token = lease
-            if not db.execute(
-                "SELECT 1 FROM history_generation WHERE topic_id=?", (tid,)
-            ).fetchone():
-                _start(db, tid, max(1, int(max_blocks)))
-            return _page(db, tid), token
+            return self._prepare_window(db, *lease, max_blocks)
+
+    @staticmethod
+    def _prepare_window(db, tid, token, max_blocks):
+        if not db.execute(
+            "SELECT 1 FROM history_generation WHERE topic_id=?", (tid,)
+        ).fetchone():
+            _start(db, tid, max(1, int(max_blocks)))
+        return _page(db, tid), token
 
     def incremental_topic_generation(self, topic_id, revision, token, max_blocks=24):
         """Switch a token-heavy first page to the latest safe published base."""

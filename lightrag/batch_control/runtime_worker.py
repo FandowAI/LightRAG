@@ -184,15 +184,20 @@ def configure_split_ingestion(settings, workers, storage_mode):
     discovery = int(settings.get("discovery_workers", 1))
     base = int(settings.get("discovery_base", discovery))
     dedicated = settings.get("bailian_governance") is True
+    pg = settings.get("pg_governance") is True
+    topics = int(settings.get("topic_workers", 60))
     if dedicated:
         base = discovery
     budget = int(settings["draft_retry_tokens"])
     if (
-        not 1 <= claims <= 8
+        not 1 <= claims <= (32 if pg and dedicated else 8)
+        or (pg and not 1 <= topics <= (128 if dedicated else 8))
         or not 1 <= base <= discovery <= (200 if dedicated else 8)
         or not 4096 <= budget <= 8192
     ):
         raise ValueError("Invalid claim worker count or draft budget")
+    if pg:
+        os.environ.update(KNOWLEDGE_REQUIRE_PG="1", KNOWLEDGE_TOPIC_WORKERS=str(topics))
     os.environ.update(
         LIGHTRAG_MANAGED_SQLITE_LLM_CACHE="1",
         KNOWLEDGE_CLAIM_WORKERS=str(claims),

@@ -134,7 +134,8 @@ class ScopedQuestionSimilarity:
             return {}
         out = {}
         with self.store._db() as db:
-            db.execute(_CACHE)
+            if not self.store.postgres:
+                db.execute(_CACHE)
             for digest, blob in db.execute(
                 """SELECT question_hash, embedding FROM issue_question_vectors WHERE space=?
                    AND question_hash IN (SELECT value FROM json_each(?))""",

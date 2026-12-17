@@ -220,7 +220,7 @@ def _publications(db, topic_id):
         }
         for r in db.execute(
             """SELECT p.*, COALESCE(a.origin,'human') origin,
-                CASE WHEN p.approve_current THEN p.revision ELSE a.current_revision END current_revision
+                CASE WHEN p.approve_current=1 THEN p.revision ELSE a.current_revision END current_revision
                 FROM history_publications p LEFT JOIN history_auto_saves a USING(topic_id,revision)
                 WHERE p.topic_id=? ORDER BY p.revision DESC""",
             (topic_id,),
@@ -436,7 +436,7 @@ def _publish_saved_report(
     if origin != "human":
         previous = db.execute(
             f"""WITH members AS ({publication_members})
-            SELECT CASE WHEN p.approve_current THEN p.revision ELSE a.current_revision END
+            SELECT CASE WHEN p.approve_current=1 THEN p.revision ELSE a.current_revision END
             FROM history_publications p LEFT JOIN history_auto_saves a USING(topic_id,revision)
             WHERE p.topic_id=:tid AND p.valid=1
             AND NOT EXISTS (SELECT 1 FROM history_generation_rebuild WHERE topic_id=:tid)
@@ -458,7 +458,7 @@ def _publish_saved_report(
     db.execute(
         """INSERT INTO history_publications(topic_id,revision,report,actor,created_at,approve_current,valid)
         SELECT id,revision,draft,?,?,?,1 FROM history_topics WHERE id=?""",
-        (actor, time.time(), approve_current, topic_id),
+        (actor, time.time(), int(approve_current), topic_id),
     )
     current_report = json.loads(
         db.execute(
@@ -786,7 +786,8 @@ class TopicStoreMixin(GenerationStoreMixin):
             return None
         row = db.execute(
             """SELECT id FROM history_topics WHERE state='queued'
-                OR (state='running' AND deadline<=?) ORDER BY id LIMIT 1""",
+                OR (state='running' AND deadline<=?) ORDER BY id LIMIT 1"""
+            + (" FOR UPDATE SKIP LOCKED" if self.postgres else ""),
             (now,),
         ).fetchone()
         if row is None:
@@ -1129,7 +1130,7 @@ class TopicStoreMixin(GenerationStoreMixin):
                 FROM history_publications p JOIN history_topics t ON p.topic_id=t.id
                 LEFT JOIN history_auto_saves a ON a.topic_id=p.topic_id AND a.revision=p.revision
                 LEFT JOIN history_publications c ON c.topic_id=p.topic_id AND c.approve_current=1
-                    AND c.revision=(CASE WHEN p.approve_current THEN p.revision ELSE a.current_revision END)
+                    AND c.revision=(CASE WHEN p.approve_current=1 THEN p.revision ELSE a.current_revision END)
                 WHERE p.valid=1 AND (? IS NULL OR t.id=?)
                 ORDER BY p.created_at DESC LIMIT ? OFFSET ?""",
                 (topic_id, topic_id, limit, offset),
