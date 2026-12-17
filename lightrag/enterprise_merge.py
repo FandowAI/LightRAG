@@ -30,6 +30,12 @@ class EnterpriseResolver:
             db.execute(
                 "CREATE INDEX IF NOT EXISTS enterprise_alias_type ON enterprise_aliases(workspace, alias, entity_type)"
             )
+            # Publication replaces all aliases of each changed entity. The
+            # alias-first indexes would scan the workspace once per name.
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS enterprise_alias_entity "
+                "ON enterprise_aliases(workspace, entity_name)"
+            )
 
     def aliases(self, name: str, kind: str) -> list[str]:
         with closing(self.manager._connect()) as db:

@@ -1,6 +1,7 @@
 """Graph reads, name publication, and timing share the document merge lock."""
 
-from contextlib import asynccontextmanager
+import sqlite3
+from contextlib import asynccontextmanager, closing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -8,8 +9,39 @@ import pytest
 
 from lightrag import entity_merge, operate
 from lightrag.entity_merge import EntityMergeManager
+from lightrag.enterprise_merge import EnterpriseResolver
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
+
+
+async def test_replacing_aliases_does_not_scan_unrelated_entities(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("ENTITY_IDENTITY_REGISTRY_FILE", raising=False)
+    path = tmp_path / "aliases.sqlite3"
+    manager = SimpleNamespace(
+        workspace="test", rag=None, _connect=lambda: sqlite3.connect(path), _type=str
+    )
+    resolver = EnterpriseResolver(manager)
+    with closing(manager._connect()) as db, db:
+        db.executemany(
+            "INSERT INTO enterprise_aliases VALUES ('test', ?, ?, 'concept')",
+            ((str(i), str(i)) for i in range(5000)),
+        )
+        db.execute("INSERT INTO enterprise_aliases VALUES ('test','old','A','concept')")
+
+    # Bound SQLite VM work rather than wall time. One indexed replacement
+    # fits easily, but a scan of the workspace exceeds this budget.
+    def bounded():
+        db = sqlite3.connect(path)
+        db.set_progress_handler(lambda: 1, 5000)
+        return db
+
+    manager._connect = bounded
+    await resolver.sync_aliases(["A"], nodes={"A": {"entity_type": "concept"}})
+    assert resolver.aliases("old", "concept") == []
+    assert resolver.aliases("A", "concept") == ["A"]
+    assert resolver.aliases("4000", "concept") == ["4000"]
 
 
 async def test_name_index_and_enterprise_aliases_share_one_graph_read(
