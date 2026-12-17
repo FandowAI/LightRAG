@@ -395,11 +395,10 @@ async def test_staged_graph_aliases_are_reused_for_only_their_source_chunk(
     assert claim["subject"] == alias
 
 
-async def test_scan_classification_defers_the_same_evidence_without_a_gap(
+async def test_scan_reset_and_classification_defer_the_same_evidence_without_a_gap(
     tmp_path, monkeypatch
 ):
     from lightrag.conflict_governance import service
-    from lightrag.kg.shared_storage import PipelineReservationResult
 
     rag = make_rag(tmp_path, AsyncMock(return_value="[]"), True)
     await rag.initialize_storages()
@@ -407,13 +406,17 @@ async def test_scan_classification_defers_the_same_evidence_without_a_gap(
         svc = rag.conflict_governance
         await svc.stop()
         acquire = service.acquire_enqueue_reservation
-        attempts = []
+        # A scan resets failed documents before it classifies sources. The
+        # manual freeze takes precedence while both flags are set.
+        phases = iter(
+            [
+                {"manual_freeze_requested": True, "scanning_exclusive": True},
+                {"scanning_exclusive": True},
+            ]
+        )
 
-        async def during_scan(*args, **kwargs):
-            attempts.append(kwargs["token"])
-            if len(attempts) == 1:
-                return PipelineReservationResult(False, fence="scanning_exclusive")
-            return await acquire(*args, **kwargs)
+        async def during_scan(status, lock, **kwargs):
+            return await acquire(next(phases, status), lock, **kwargs)
 
         monkeypatch.setattr(service, "acquire_enqueue_reservation", during_scan)
         row = {"status": DocStatus.PROCESSED, "chunks_count": 1, "chunks_list": ["c"]}

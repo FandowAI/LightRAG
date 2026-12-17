@@ -56,8 +56,9 @@ joins the executors before closing connections. A read snapshot filters
 single-passage candidates and already synchronized memberships before
 promotion; a late unregistered member of a linked topic still needs a
 handoff. Every actual promotion rechecks the lease and evidence under the
-exclusive fence. During scan classification the evidence sweep waits without
-a reservation, then reacquires admission before reading that document.
+exclusive fence. During a manual retry freeze or scan classification the
+evidence sweep waits without a reservation, then reacquires admission before
+reading that document. A scan can trigger both phases in sequence.
 
 The dialect adapter only handles the repository's static SQL. Changes to
 ledger schemas, triggers, SQLite-specific functions, JSON predicates or

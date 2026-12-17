@@ -587,9 +587,9 @@ class ConflictGovernance:
                 )
                 if admission.acquired:
                     break
-                if admission.fence == "scanning_exclusive":
+                if admission.fence in ("manual_freeze_requested", "scanning_exclusive"):
                     # Pause the sweep without holding a reservation. Recheck all
-                    # fences and reload the committed manifest after classification.
+                    # fences after the failed-document reset or classification.
                     await asyncio.sleep(1)
                     continue
                 raise RuntimeError(
