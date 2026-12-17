@@ -4,9 +4,14 @@ runtime_root: /root/MasterRAG/runtime/source-batch-control/9621/runtime
 workspace_profile_file: /root/MasterRAG/LightRAG/config/runtime/workspace-profile-9621.yaml
 provider_limits:
   endpoints:
-    # Extraction and governance share one limit across batches using the same key.
+    # Independent credential pools for ingestion and opted-in governance.
     https://tokenhub.tencentmaas.com/v1:
       max_concurrent: 120
+    https://dashscope.aliyuncs.com/compatible-mode/v1:
+      max_concurrent: 200
+      tokens_per_minute: 4000000
+      tokens_per_6_seconds: 400000
+      default_output_tokens: 4096
   embedding_resources:
     workspace-embedding-8b:
       max_concurrent: 20

@@ -239,6 +239,53 @@ def test_embedding_replica_is_admitted_only_for_its_pinned_ingestion(
         compile_route(url, model="different-model")
 
 
+def test_bailian_governance_is_revision_pinned_and_keeps_the_key_private(managed):
+    from lightrag.batch_control.provider_quota.hooks import Admission
+    from lightrag.batch_control.runtime_config import compile_startup
+
+    control, runtime, _ = managed
+    batch = create(control)
+    owner, _, document, _, manifest = control.read("user", batch["id"])
+    path = control.paths.runtime_root / "batch-runtime" / batch["namespace"]
+    path.mkdir(parents=True, exist_ok=True)
+    url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    key = path / "bailian.key"
+
+    def compile_route(revision, purpose="rag"):
+        atomic_json(
+            path / "embedding-cache.json",
+            dict(batch=batch["id"], revision=revision, bailian_governance=True),
+        )
+        return compile_startup(
+            control,
+            "user",
+            owner,
+            batch["active"],
+            document,
+            manifest,
+            runtime.policy,
+            index_purpose=purpose,
+        )
+
+    assert not Admission(compile_route("old")[0]["provider_admission"]).owns(url)
+    assert not Admission(
+        compile_route(batch["active"], "index_preflight")[0]["provider_admission"]
+    ).owns(url)
+    with pytest.raises(ValueError, match="bailian.key"):
+        compile_route(batch["active"])
+    key.write_text("private-test-key\n")
+    key.chmod(0o600)
+    startup, env = compile_route(batch["active"])
+    assert Admission(startup["provider_admission"]).owns(url + "/chat/completions")
+    assert env["KNOWLEDGE_GOVERNANCE_LLM_API_KEY"] == "private-test-key"
+    assert "private-test-key" not in json.dumps(startup)
+    assert env["KNOWLEDGE_GOVERNANCE_LLM_MODEL"] == "qwen3.8-max"
+    assert env["KNOWLEDGE_GOVERNANCE_LLM_MAX_ASYNC"] == "200"
+    key.chmod(0o644)
+    with pytest.raises(ValueError, match="bailian.key"):
+        compile_route(batch["active"])
+
+
 def test_governance_settings_reach_child_without_persisting_credentials(
     managed, tmp_path, monkeypatch
 ):

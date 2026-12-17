@@ -123,6 +123,45 @@ def test_provider_uses_adapter_retry_policy():
 
 
 @pytest.mark.asyncio
+async def test_bailian_claims_discovery_and_drafts_share_a_separate_provider(
+    tmp_path, monkeypatch
+):
+    from lightrag.conflict_governance.store import GovernanceStore
+
+    configure(monkeypatch, True, True)
+    monkeypatch.setenv("KNOWLEDGE_BAILIAN_GOVERNANCE", "true")
+    monkeypatch.setenv("KNOWLEDGE_DIRECT_JSON", "true")
+    monkeypatch.setenv("KNOWLEDGE_GOVERNANCE_LLM_MODEL", "qwen3.8-max")
+    monkeypatch.setenv(
+        "KNOWLEDGE_GOVERNANCE_LLM_BASE_URL",
+        "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    )
+    store = GovernanceStore(tmp_path / "claims.db")
+    store.enqueue("d", "d.md", {"c": "本季度预算暂未确定。"})
+    extract = AsyncMock(return_value="[]")
+    rag = SimpleNamespace(
+        chunks_vdb=SimpleNamespace(
+            get_vectors_by_ids=AsyncMock(return_value={}),
+            query=AsyncMock(return_value=[]),
+        ),
+        _role_llm_states={"extract": SimpleNamespace(wrapped=extract)},
+    )
+    service = ConflictGovernance(rag, store)
+    topic = service.topic_history
+    request = AsyncMock(return_value="[]")
+    topic.governance_model._request = request
+    await service._detect(store.take_job())
+    await topic.complete("discover")
+    await topic.governance_model.complete("draft", max_tokens=8192)
+    extract.assert_not_awaited()
+    assert request.await_count == 3
+    for args in request.await_args_list:
+        assert args.args[0] == "qwen3.8-max"
+        assert args.kwargs["extra_body"] == {"enable_thinking": False}
+    assert request.await_args.kwargs["max_tokens"] == 8192
+
+
+@pytest.mark.asyncio
 async def test_sixty_slots_shared_by_writers_and_debates(monkeypatch):
     configure(monkeypatch, True, True)
     monkeypatch.setenv("KNOWLEDGE_GOVERNANCE_LLM_MAX_ASYNC", "60")

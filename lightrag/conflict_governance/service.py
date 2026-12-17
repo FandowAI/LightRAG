@@ -75,8 +75,16 @@ class ConflictGovernance:
         self._issue_worker = asyncio.create_task(
             self.topic_history.run_discovery(), name="knowledge-issue-discovery"
         )
-        workers = min(8, get_env_value("KNOWLEDGE_DISCOVERY_WORKERS", 1, int))
-        base = get_env_value("KNOWLEDGE_DISCOVERY_BASE", workers, int)
+        model = self.topic_history.governance_model
+        workers = min(
+            model.concurrency if model.bailian else 8,
+            get_env_value("KNOWLEDGE_DISCOVERY_WORKERS", 1, int),
+        )
+        base = (
+            workers
+            if model.bailian
+            else get_env_value("KNOWLEDGE_DISCOVERY_BASE", workers, int)
+        )
         for i in range(1, workers):
             self._additional_workers.append(
                 asyncio.create_task(
@@ -333,6 +341,10 @@ class ConflictGovernance:
                     "character, and each value against its quote. Preserve all "
                     "supported claims. Return the complete array without commentary.\n\n"
                     + prompt
+                )
+            if self.topic_history.governance_model.bailian:
+                return await self.topic_history.governance_model.complete(
+                    prompt, max_tokens=8192
                 )
             model = self.rag._role_llm_states["extract"].wrapped
             return await model(

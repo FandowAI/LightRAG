@@ -57,7 +57,7 @@ def embedding_backend(url):
     return parsed._replace(path=parsed.path.removesuffix("/embedding")).geturl()
 
 
-# Request-rate and token windows are rolling 60-second intervals. Reclaimed
+# The longest rolling window is 60 seconds. Reclaimed
 # detail rows must never fall inside those windows, so retention is floored at
 # the window width below.
 ROLLING_WINDOW_SECONDS = 60.0
@@ -75,6 +75,7 @@ class Policy:
     tokens_per_minute: int | None = None
     default_output_tokens: int = 8192
     queue_timeout_seconds: float = 900
+    tokens_per_6_seconds: int | None = None
 
     def __post_init__(self):
         for value in (
@@ -82,6 +83,7 @@ class Policy:
             self.default_output_tokens,
             self.requests_per_minute,
             self.tokens_per_minute,
+            self.tokens_per_6_seconds,
         ):
             if value is not None and (type(value) is not int or value < 1):
                 raise ValueError("Provider capacities must be positive integers")
@@ -93,17 +95,30 @@ class Policy:
         ):
             raise ValueError("Provider queue deadline must be positive and finite")
 
+    def oversized(self, tokens):
+        return any(
+            cap is not None and tokens > cap
+            for cap in (self.tokens_per_minute, self.tokens_per_6_seconds)
+        )
+
+    def record(self):
+        # Keep existing profiles readable by live workers during rolling upgrades.
+        record = asdict(self)
+        if self.tokens_per_6_seconds is None:
+            del record["tokens_per_6_seconds"]
+        return record
+
 
 def configuration(value):
     if set(value) - {"defaults", "endpoints", "embedding_resources"}:
         raise ValueError("Unknown provider admission settings")
-    defaults = asdict(Policy(**value.get("defaults", {})))
+    defaults = Policy(**value.get("defaults", {})).record()
     overrides = {}
     for url, data in value.get("endpoints", {}).items():
         normalized = endpoint(url)
         if normalized in overrides:
             raise ValueError("Provider endpoint has duplicate policy declarations")
-        overrides[normalized] = asdict(Policy(**{**defaults, **data}))
+        overrides[normalized] = Policy(**{**defaults, **data}).record()
     resources = {}
     assigned = set()
     for name, resource in value.get("embedding_resources", {}).items():
@@ -393,10 +408,7 @@ class QuotaStore:
                 if embedding
                 else None
             )
-            rejected = (
-                policy.tokens_per_minute is not None
-                and tokens > policy.tokens_per_minute
-            )
+            rejected = policy.oversized(tokens)
             db.execute(
                 "INSERT INTO provider_requests(id,pool,endpoint,batch,task,owner,state,tokens,created,reason,resource,embedding) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
@@ -487,11 +499,24 @@ class QuotaStore:
             ).fetchone()[0]
             if recent >= policy.requests_per_minute:
                 return False
-        if policy.tokens_per_minute is not None:
-            tokens = db.execute(
+        if policy.tokens_per_6_seconds is not None:
+            recent = db.execute(
                 """SELECT COALESCE(SUM(tokens),0) FROM provider_requests
-                WHERE pool=? AND granted IS NOT NULL AND (state='granted' OR finished>=?)""",
-                (pool, now - 60),
+                WHERE pool=? AND granted>?""",
+                (pool, now - 6),
+            ).fetchone()[0]
+            if recent + row["tokens"] > policy.tokens_per_6_seconds:
+                return False
+        if policy.tokens_per_minute is not None:
+            # Separate indexed ranges avoid scanning a busy pool's full history.
+            tokens = db.execute(
+                """SELECT COALESCE(SUM(tokens),0) FROM (
+                    SELECT tokens FROM provider_requests WHERE pool=? AND state='granted'
+                    UNION ALL
+                    SELECT tokens FROM provider_requests
+                    WHERE pool=? AND finished>=? AND granted IS NOT NULL
+                )""",
+                (pool, pool, now - 60),
             ).fetchone()[0]
             if tokens + row["tokens"] > policy.tokens_per_minute:
                 return False
@@ -598,10 +623,7 @@ class QuotaStore:
             reason = None
             if now - row["created"] >= policy.queue_timeout_seconds:
                 reason = "Provider admission queue deadline exceeded"
-            if (
-                policy.tokens_per_minute is not None
-                and row["tokens"] > policy.tokens_per_minute
-            ):
+            if policy.oversized(row["tokens"]):
                 reason = "Request token reservation exceeds provider capacity"
             if reason:
                 db.execute(
@@ -854,7 +876,8 @@ class QuotaStore:
             clause = " WHERE " + " AND ".join(where) if where else ""
             for pool in db.execute(
                 "SELECT DISTINCT pool FROM provider_requests WHERE "
-                + " AND ".join(["state IN ('queued','granted')", *where]), args
+                + " AND ".join(["state IN ('queued','granted')", *where]),
+                args,
             ).fetchall():
                 self.recover(db, pool[0], self.clock())
             rows = db.execute(
@@ -863,7 +886,8 @@ class QuotaStore:
                 + clause
                 + " GROUP BY pool,endpoint,state UNION ALL "
                 "SELECT pool,endpoint,state,requests AS count FROM provider_history"
-                + clause + ") GROUP BY pool,endpoint,state",
+                + clause
+                + ") GROUP BY pool,endpoint,state",
                 (*args, *args),
             ).fetchall()
             result = {}

@@ -58,6 +58,27 @@ def pinned_embedding_settings(path: Path, batch: str, revision: str) -> dict | N
     return None
 
 
+def _bailian_governance(directory, environment, secrets):
+    key = directory / "bailian.key"
+    if not key.is_file() or key.resolve() != key or key.stat().st_mode & 0o077:
+        raise ValueError("Expected a private, non-symlink bailian.key")
+    credential = key.read_text(encoding="utf-8").strip()
+    if not credential or not credential.isascii() or len(credential.split()) != 1:
+        raise ValueError("Invalid bailian.key")
+    secrets["KNOWLEDGE_GOVERNANCE_LLM_API_KEY"] = credential
+    environment.update(
+        ENABLE_KNOWLEDGE_CONFLICTS="true",
+        KNOWLEDGE_BAILIAN_GOVERNANCE="true",
+        KNOWLEDGE_REWRITE_LLM_ENABLED="true",
+        KNOWLEDGE_DEBATE_LLM_ENABLED="true",
+        KNOWLEDGE_GOVERNANCE_LLM_BASE_URL="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        KNOWLEDGE_GOVERNANCE_LLM_MODEL="qwen3.8-max",
+        KNOWLEDGE_GOVERNANCE_LLM_MAX_ASYNC="200",
+        KNOWLEDGE_GOVERNANCE_LLM_TIMEOUT="120",
+        KNOWLEDGE_GOVERNANCE_LLM_MAX_RETRIES="3",
+    )
+
+
 def embedding_replica(settings: dict | None, environment: dict) -> dict | None:
     from .provider_quota.core import embedding_backend, is_embedding
 
@@ -658,6 +679,8 @@ def compile_startup(
             "embedding-cache.json",
         )
         settings = pinned_embedding_settings(path, batch["id"], revision)
+        if settings and settings.get("bailian_governance") is True:
+            _bailian_governance(path.parent, environment, secrets)
         replica = embedding_replica(settings, environment)
         if replica:
             startup["embedding_replica"] = replica

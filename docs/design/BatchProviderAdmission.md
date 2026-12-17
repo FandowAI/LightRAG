@@ -40,6 +40,30 @@ grants until capacity is available. A first standalone runtime initializes the
 same authority under a configuration lock. Missing/corrupt admission storage
 fails closed; worker readiness requires the actual installed HTTP adapter.
 
+## Independent Bailian governance for a managed RAG worker
+
+The 9621 deployment caps DashScope at 200 concurrent calls, 4,000,000
+tokens per minute and 400,000 tokens per rolling six seconds per credential.
+`tokens_per_6_seconds` counts grants in the last six seconds, substituting
+reported usage when available. The minute window still retains live calls
+and charges for 60 seconds after completion. Both limits apply to every
+attempt, including retries. The HTTPX adapter requests uncompressed responses
+for short-window routes so the raw stream can account for usage.
+
+Opt in by setting `bailian_governance` to `true` in the private, batch- and
+revision-pinned `embedding-cache.json` and placing the raw API key in a sibling
+`bailian.key` file (mode 0600). Only the selected RAG child receives the
+credential. Restart the manager to load the policy, then the selected worker.
+Removing the flag and restarting that worker restores the deployment defaults.
+
+Standalone claim extraction, discovery, related-source selection, writing
+and requested debates share one Qwen3.8-Max pool. Ingestion, query roles,
+joint evidence reuse and automatic-debate policy are unchanged. Discovery
+workers no longer yield to the unrelated extraction queue. The local cap
+starts at 64 and grows by eight per successful window up to 200. A transient
+429 halves the cap and pauses new attempts with exponential backoff. The
+number of leased jobs is independent of the provider ceiling.
+
 ## Two embedding servers for one managed RAG worker
 
 Add these fields to the batch/revision-pinned `embedding-cache.json` described

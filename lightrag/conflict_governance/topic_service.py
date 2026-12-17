@@ -364,6 +364,8 @@ class TopicHistoryService:
         self.backfill_state = "pending"
 
     async def complete(self, prompt, **kwargs):
+        if self.governance_model.bailian:
+            return await self.governance_model.complete(prompt, **kwargs)
         model = self.rag._role_llm_states["extract"].wrapped
         return await model(
             prompt,

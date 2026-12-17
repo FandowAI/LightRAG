@@ -101,6 +101,32 @@ def test_token_reservations_survive_long_calls_and_unknown_outcomes(quota):
     assert store.poll(oversize)["state"] == "rejected"
 
 
+def test_short_token_window_reconciles_across_batches_and_keeps_minute_debt(quota):
+    store, now = quota
+    store.configure(
+        {"defaults": {"tokens_per_minute": 150, "tokens_per_6_seconds": 100}}
+    )
+    first = enqueue(store, tokens=90)
+    second = enqueue(store, "batch-b", tokens=50)
+    assert store.poll(first)["state"] == "granted"
+    assert store.poll(second)["state"] == "queued"
+    store.finish(first, tokens=50)
+    assert store.poll(second)["state"] == "granted"
+    store.finish(second)
+    assert store.poll(enqueue(store, tokens=101))["state"] == "rejected"
+    third = enqueue(store, tokens=50)
+    now[0] += 5.99
+    assert store.poll(third)["state"] == "queued"
+    now[0] += 0.02
+    assert store.poll(third)["state"] == "granted"
+    store.finish(third)
+    fourth = enqueue(store, tokens=1)
+    now[0] += 7
+    assert store.poll(fourth)["state"] == "queued"
+    now[0] += 48
+    assert store.poll(fourth)["state"] == "granted"
+
+
 def test_rpm_and_reconfiguration_preserve_existing_charges(quota):
     store, now = quota
     store.configure({"defaults": {"requests_per_minute": 1}})
@@ -224,6 +250,55 @@ async def test_waiting_cancellation_never_sends_and_frees_queue(quota):
             await pending
     assert sent == []
     assert store.summary("batch-a")["items"][0]["cancelled"] == 1
+
+
+async def test_short_window_reconciles_usage_at_the_raw_httpx_stream(quota):
+    import gzip
+
+    store, _ = quota
+    url = "https://model.invalid/v1"
+    store.configure({"endpoints": {url: {"tokens_per_6_seconds": 10000}}})
+    hooks.install_httpx(
+        {"registry": str(store.path), "batch_id": "batch-a", "endpoints": [url]}
+    )
+
+    async def transport(request):
+        data = b'{"usage":{"total_tokens":23}}'
+        headers = {"content-type": "application/json"}
+        if "gzip" in request.headers["accept-encoding"]:
+            headers["content-encoding"] = "gzip"
+            data = gzip.compress(data)
+        return httpx.Response(200, headers=headers, stream=httpx.ByteStream(data))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        response = await client.post(
+            url + "/chat/completions", json={"model": "m", "messages": []}
+        )
+        assert response.json()["usage"]["total_tokens"] == 23
+    with store.database() as db:
+        assert db.execute("SELECT tokens FROM provider_requests").fetchone()[0] == 23
+
+
+async def test_bailian_rejection_never_spends_an_upstream_retry(quota, monkeypatch):
+    from lightrag.conflict_governance.llm import GovernanceCompletion
+
+    store, _ = quota
+    url = "https://model.invalid/v1"
+    store.configure({"endpoints": {url: {"tokens_per_6_seconds": 100}}})
+    hooks.install_httpx(
+        {"registry": str(store.path), "batch_id": "batch-a", "endpoints": [url]}
+    )
+    monkeypatch.setenv("KNOWLEDGE_BAILIAN_GOVERNANCE", "true")
+    for name, value in {
+        "API_KEY": "test",
+        "BASE_URL": url,
+        "MODEL": "qwen3.8-max",
+        "MAX_RETRIES": "3",
+    }.items():
+        monkeypatch.setenv("KNOWLEDGE_GOVERNANCE_LLM_" + name, value)
+    with pytest.raises(RateLimitError, match="No upstream request"):
+        await asyncio.wait_for(GovernanceCompletion().complete("review"), timeout=2)
+    assert store.summary("batch-a")["items"][0]["rejected"] == 1
 
 
 async def test_openai_rejection_is_local_and_does_not_retry(quota):

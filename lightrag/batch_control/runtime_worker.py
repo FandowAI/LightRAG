@@ -140,6 +140,26 @@ def configure_embedding_runtime(spec: dict) -> dict | None:
         raise ValueError(
             "Embedding replica changed after provider admission was compiled"
         )
+    bailian = (settings or {}).get("bailian_governance") is True
+    if bailian != (environment.get("KNOWLEDGE_BAILIAN_GOVERNANCE") == "true"):
+        raise ValueError(
+            "Governance route changed after provider admission was compiled"
+        )
+    if bailian:
+        from .provider_quota.core import QuotaStore
+
+        admission = startup["provider_admission"]
+        endpoint = environment["KNOWLEDGE_GOVERNANCE_LLM_BASE_URL"]
+        policy = QuotaStore(admission["registry"]).limits(endpoint)
+        if (
+            endpoint not in admission["endpoints"]
+            or not 1 <= policy.max_concurrent <= 200
+            or not policy.tokens_per_minute
+            or policy.tokens_per_minute > 4_000_000
+            or not policy.tokens_per_6_seconds
+            or policy.tokens_per_6_seconds > 400_000
+        ):
+            raise ValueError("Missing or excessive Bailian governance quota")
     if settings and ("embedding_max_async" in settings or replica):
         limit = settings.get("embedding_max_async")
         if "embedding_max_async" not in settings:
@@ -163,10 +183,13 @@ def configure_split_ingestion(settings, workers, storage_mode):
     claims = int(settings["claim_workers"])
     discovery = int(settings.get("discovery_workers", 1))
     base = int(settings.get("discovery_base", discovery))
+    dedicated = settings.get("bailian_governance") is True
+    if dedicated:
+        base = discovery
     budget = int(settings["draft_retry_tokens"])
     if (
         not 1 <= claims <= 8
-        or not 1 <= base <= discovery <= 8
+        or not 1 <= base <= discovery <= (200 if dedicated else 8)
         or not 4096 <= budget <= 8192
     ):
         raise ValueError("Invalid claim worker count or draft budget")

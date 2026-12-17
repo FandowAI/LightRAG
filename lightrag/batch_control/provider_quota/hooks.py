@@ -3,7 +3,9 @@
 import asyncio
 import json
 import time
+from contextlib import nullcontext
 from contextvars import ContextVar
+from weakref import WeakValueDictionary
 
 if __package__:
     from .core import QuotaError, QuotaStore, embedding_backend, endpoint, is_embedding
@@ -74,8 +76,15 @@ class Admission:
     def __init__(self, spec):
         self.spec = spec
         self.store = QuotaStore(spec["registry"])
-        self.store.ready()
+        settings = self.store.ready()
         self.endpoints = {endpoint(value) for value in spec["endpoints"]}
+        self.short_windows = {
+            url
+            for url in self.endpoints
+            if settings["endpoints"]
+            .get(url, settings["defaults"])
+            .get("tokens_per_6_seconds")
+        }
         self.embedding_backends = {embedding_backend(url) for url in self.endpoints}
         self.embedding_only = spec.get("embedding_only", False)
 
@@ -129,7 +138,7 @@ class Admission:
                 output = max(limits)
             else:
                 output = policy.default_output_tokens
-                if policy.tokens_per_minute is not None:
+                if policy.tokens_per_minute or policy.tokens_per_6_seconds:
                     payload[
                         "max_output_tokens"
                         if str(url).rstrip("/").endswith("/responses")
@@ -213,6 +222,7 @@ def install_httpx(spec):
             raise QuotaError("A process cannot change its provider admission owner")
         return spec
     admission = Admission(spec)
+    waiters = WeakValueDictionary()
     # httpx marks Response.is_closed before it awaits the stream close. Keep
     # repairs alive even if that response is discarded or closed a second time.
     repairs = set()
@@ -291,13 +301,29 @@ def install_httpx(spec):
             return await previous(client, request)
         identity = None
         try:
-            prepared = admission.prepare(
-                str(request.url), request.headers, await request.aread()
-            )
+            # Only the head of a burst needs to poll the cross-process ledger.
+            # Release this gate before transport so responses remain concurrent.
+            gate = nullcontext()
+            if known and endpoint(request.url) in admission.short_windows:
+                # Usage sees the raw stream, before HTTPX's content decoder.
+                request.headers["Accept-Encoding"] = "identity"
+                key = (
+                    asyncio.get_running_loop(),
+                    endpoint(request.url),
+                    request.headers.get("authorization")
+                    or request.headers.get("api-key")
+                    or request.headers.get("x-api-key"),
+                )
+                gate = waiters.setdefault(key, asyncio.Lock())
+            async with gate:
+                prepared = admission.prepare(
+                    str(request.url), request.headers, await request.aread()
+                )
+                if prepared is not None:
+                    identity, raw = prepared
+                    await admission.wait_async(identity)
             if prepared is None:
                 return await previous(client, request)
-            identity, raw = prepared
-            await admission.wait_async(identity)
             if raw != request.content:
                 request._content = raw
                 request.stream = httpx.ByteStream(raw)
