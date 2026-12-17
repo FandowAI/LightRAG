@@ -632,13 +632,28 @@ async def _summarize_descriptions(
     use_prompt = prompt_template.format(**context_base)
 
     # Use LLM function with cache (higher priority for summary generation)
-    summary, _ = await use_llm_func_with_cache(
+    identity = get_llm_cache_identity(global_config, "extract")
+    request = partial(
+        use_llm_func_with_cache,
         use_prompt,
         use_llm_func,
         llm_response_cache=llm_response_cache,
         cache_type="summary",
-        llm_cache_identity=get_llm_cache_identity(global_config, "extract"),
+        llm_cache_identity=identity,
     )
+    summaries = global_config.get("_merge_summaries")
+    if summaries is None:
+        summary, _ = await request()
+    else:
+        # Share only the raw response. Every reducer owns its own truncation
+        # accounting, source attribution and vector writes.
+        key = (
+            use_prompt,
+            serialize_llm_cache_identity(identity),
+            id(global_config["role_llm_funcs"]["extract"]),
+            id(llm_response_cache),
+        )
+        summary, _ = await summaries.run(key, request)
 
     # Check BEFORE sanitizing: sanitize_text_for_encoding rebuilds a plain str
     # and drops the TruncatedResponse marker that remove_think_tags preserved.
@@ -3862,6 +3877,10 @@ async def merge_nodes_and_edges(
                         raise prefixed_exception from e
 
         # Create entity processing tasks
+        if planning:
+            all_nodes = await knowledge_graph_inst.pending_reducers(
+                all_nodes, edges=False
+            )
         entity_tasks = []
         for i, (entity_name, entities) in enumerate(all_nodes.items(), start=1):
             task = asyncio.create_task(
@@ -3963,6 +3982,10 @@ async def merge_nodes_and_edges(
                         raise prefixed_exception from e
 
         # Create relationship processing tasks
+        if planning:
+            all_edges = await knowledge_graph_inst.pending_reducers(
+                all_edges, edges=True
+            )
         edge_tasks = []
         edge_task_labels: dict[asyncio.Task, str] = {}
         for i, (edge_key, edges) in enumerate(all_edges.items(), start=1):

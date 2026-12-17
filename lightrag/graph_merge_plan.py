@@ -10,15 +10,22 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-import numpy as np
 from time import perf_counter
 from zlib import crc32
 
+import numpy as np
+
 from lightrag import operate
+from lightrag.constants import GRAPH_FIELD_SEP, SOURCE_IDS_LIMIT_METHOD_KEEP
 from lightrag.enterprise_identity import normalize_name
-from lightrag.enterprise_knowledge import alias_rows
+from lightrag.enterprise_knowledge import alias_rows, metadata_for_graph
 from lightrag.kg.shared_storage import get_storage_keyed_lock
-from lightrag.utils import TokenLimitTruncationTally, make_relation_chunk_key
+from lightrag.utils import (
+    TokenLimitTruncationTally,
+    is_truncated_response,
+    make_relation_chunk_key,
+    merge_source_ids,
+)
 
 
 # A search of a type can be affected by an entirely different name. Reserve
@@ -205,19 +212,63 @@ async def _planning_names(manager):
         peers = {}
         if manager.reserve_plans:
             for name in names:
-                owner = manager._preparing.setdefault(name, ticket)
-                if owner is ticket:
-                    owned.append(name)
-                else:
-                    peers[name] = owner
+                # Append atomically, before any await. Dependencies only point
+                # backwards, even when two plans share several different keys.
+                line = manager._preparing.setdefault(name, [])
+                if line:
+                    peers[name] = tuple(line)
+                line.append(ticket)
+                owned.append(name)
         return peers
 
     try:
         yield reserve
     finally:
         for name in owned:
-            del manager._preparing[name]
+            line = manager._preparing[name]
+            line.remove(ticket)
+            if not line:
+                del manager._preparing[name]
         ticket.set_result(None)
+
+
+@dataclass
+class _SummaryFlight:
+    task: asyncio.Task
+    waiters: int = 0
+
+
+class _SummaryRequests:
+    """Share live calls within a manager, and completed results only across retries."""
+
+    def __init__(self, flights, timings):
+        self.flights = flights
+        self.timings = timings
+        self.completed = {}
+
+    async def run(self, key, request):
+        if key in self.completed:
+            self.timings["summary_reused"] += 1
+            return self.completed[key]
+        flight = self.flights.get(key)
+        if flight is None:
+            flight = _SummaryFlight(asyncio.create_task(request()))
+            self.flights[key] = flight
+        else:
+            self.timings["summary_shared"] += 1
+        flight.waiters += 1
+        try:
+            result = await asyncio.shield(flight.task)
+            if not is_truncated_response(result[0]):
+                self.completed[key] = result
+            return result
+        finally:
+            flight.waiters -= 1
+            if not flight.waiters:
+                del self.flights[key]
+                if not flight.task.done():
+                    flight.task.cancel()
+                await asyncio.gather(flight.task, return_exceptions=True)
 
 
 class _VectorPrefetch:
@@ -271,16 +322,17 @@ class _VectorPrefetch:
 
 
 class GraphMergePlan(Overlay):
-    def __init__(self, resolved, stores):
+    def __init__(self, resolved, stores, manager):
         names, pairs = operate.collect_kg_merge_candidates(resolved)
         self.names = sorted(names)
         self.pairs = sorted(pairs)
         self.resolved = resolved
         self.stores = stores
+        self.manager = manager
         self.reused = 0
         self.reducers = {}
 
-    async def prepare(self, previous, snapshot, prefetch, peers, timings):
+    async def prepare(self, previous, snapshot, prefetch, peers, timings, summaries):
         super().__init__(snapshot)
         self.prefetch = prefetch
         self.peers = peers
@@ -293,8 +345,18 @@ class GraphMergePlan(Overlay):
             self.stores["global_config"],
             workspace=f"plan-{id(self)}",
             _merge_planning=True,
+            _merge_summaries=summaries,
         )
         self.config = config
+        # A saturated KEEP endpoint normally only appends tracking. Its
+        # summary cannot change for a fresh source; validate the actual delta
+        # under the writer lock rather than waiting for every such endpoint.
+        if config.get("source_ids_limit_method") == SOURCE_IDS_LIMIT_METHOD_KEEP:
+            limit = config["max_source_ids_per_entity"]
+            for name in list(peers):
+                sources = (snapshot.entities.get(name) or {}).get("chunk_ids") or []
+                if limit > 0 and len(sources) >= limit:
+                    del peers[name]
         await operate.merge_nodes_and_edges(
             self.resolved,
             self,
@@ -326,9 +388,18 @@ class GraphMergePlan(Overlay):
             if not self.peers:
                 return
             started = perf_counter()
-            done, _ = await asyncio.wait(set(self.peers.values()), timeout=20)
+            pending = {p for line in self.peers.values() for p in line}
+            # The old 20s cutoff was shorter than a typical summary. Bound
+            # convoy time, and check cancellation during long model calls.
+            budget = 180 if self.previous else 90
+            while pending and (left := budget - (perf_counter() - started)) > 0:
+                _, pending = await asyncio.wait(pending, timeout=min(1, left))
+                await self.manager._check_cancel(self.stores)
             self.timings["peer_wait"] += perf_counter() - started
-            names = [name for name, peer in self.peers.items() if peer in done]
+            names = [
+                name for name, line in self.peers.items() if any(p.done() for p in line)
+            ]
+            self.timings["peer_timeouts"] += bool(pending)
             if names:
                 hot = set(names)
                 pairs = [pair for pair in self.pairs if all(n in hot for n in pair)]
@@ -344,18 +415,52 @@ class GraphMergePlan(Overlay):
                 self.timings["refreshed_names"] += len(names)
             self.peers.clear()
 
-    async def reduce(self, names, rows, status_logger):
-        """Run under private endpoint locks. Match every input, including absence."""
-        if self.peers and any(name in self.peers for name in names):
-            await self._refresh_shared()
+    async def _inputs(self, names):
         edge = len(names) == 2
         relation_key = make_relation_chunk_key(*names) if edge else None
-        inputs = Snapshot(
+        return Snapshot(
             {n: await self.get_node(n) for n in names},
             {names: self.base.edges.get(names)} if edge else {},
             {n: await self.entities.get_by_id(n) for n in names},
             {relation_key: self.base.relations.get(relation_key)} if edge else {},
         )
+
+    async def pending_reducers(self, groups, *, edges):
+        """Replay an exact, dependency-closed prefix per endpoint before fan-out."""
+        if self.peers and not edges:
+            # Shared nodes can otherwise occupy every semaphore slot while
+            # waiting. Edges retain their order for endpoint attribution.
+            groups = dict(sorted(groups.items(), key=lambda row: row[0] in self.peers))
+        if not self.previous:
+            return groups
+        blocked = set(self.peers)
+        pending = {}
+        for i, (key, rows) in enumerate(groups.items(), 1):
+            names = key if edges else (key,)
+            old = self.previous.get(names)
+            if (
+                blocked.isdisjoint(names)
+                and old
+                and old[0] == rows
+                and old[1].base == await self._inputs(names)
+            ):
+                self.reused += 1
+                self.timings["unscheduled"] += 1
+                await self._apply(names, *old)
+            else:
+                # Later edges may observe the pending edge's endpoint writes.
+                # They can still reuse after the predecessor actually runs.
+                pending[key] = rows
+                blocked.update(names)
+            if i % 128 == 0:
+                await asyncio.sleep(0)
+        return pending
+
+    async def reduce(self, names, rows, status_logger):
+        """Run under private endpoint locks. Match every input, including absence."""
+        if self.peers and any(name in self.peers for name in names):
+            await self._refresh_shared()
+        inputs = await self._inputs(names)
         old = self.previous.get(names)
         if old and old[0] == rows and old[1].base == inputs:
             _, delta, result = old
@@ -373,7 +478,7 @@ class GraphMergePlan(Overlay):
                 status_logger=status_logger,
                 truncation_tally=delta.truncations,
             )
-            if edge:
+            if len(names) == 2:
                 added = []
                 data = await operate._merge_edges_then_upsert(
                     *names,
@@ -386,6 +491,10 @@ class GraphMergePlan(Overlay):
                 result = (data, added)
             else:
                 result = await operate._merge_nodes_then_upsert(*names, rows, **common)
+        await self._apply(names, rows, delta, result)
+        return result
+
+    async def _apply(self, names, rows, delta, result):
         self.reducers[names] = (rows, delta, result)
         self.nodes.update(delta.nodes)
         self.edges.update(delta.edges)
@@ -396,7 +505,64 @@ class GraphMergePlan(Overlay):
         await delta.relation_vectors.apply(self.relation_vectors)
         if self.prefetch:
             self.prefetch.offer(delta)
-        return result
+
+    def rebase_keep_appends(self, latest):
+        """Accept only proven append-only KEEP changes after locked re-resolution."""
+        if (
+            self.config.get("source_ids_limit_method") != SOURCE_IDS_LIMIT_METHOD_KEEP
+            or self.base.edges != latest.edges
+            or self.base.relations != latest.relations
+        ):
+            return False
+        limit = self.config["max_source_ids_per_entity"]
+        updates = {}
+        nodes = {}
+        for name in self.names:
+            before = self.base.nodes.get(name)
+            current = latest.nodes.get(name)
+            old = self.base.entities[name]
+            fresh = latest.entities[name]
+            if before == current and old == fresh:
+                continue
+            if not (before and current and old and fresh and limit > 0):
+                return False
+            # A changed identity, alias reservation, graph-visible source or
+            # description requires ordinary planning. Only facts can differ.
+            if {**before, "enterprise_knowledge": None} != {
+                **current,
+                "enterprise_knowledge": None,
+            }:
+                return False
+            prior = old.get("chunk_ids") or []
+            now = fresh.get("chunk_ids") or []
+            planned = self.entities.updates.get(name, {}).get("chunk_ids", [])
+            if (
+                len(prior) < limit
+                or now[: len(prior)] != prior
+                or planned[: len(prior)] != prior
+                or current.get("source_id") != GRAPH_FIELD_SEP.join(prior[:limit])
+                or merge_source_ids(now, []) != now
+            ):
+                return False
+            # A re-fed source is NOT skipped by the KEEP reducer. Rebuild its
+            # description outside the lock, even if it lies beyond the cap.
+            reducer = self.reducers.get((name,))
+            if reducer:
+                rows = reducer[0]
+                incoming = [r.get("source_id") for r in rows]
+                if not all(incoming) or not set(now).isdisjoint(incoming):
+                    return False
+                ids = merge_source_ids(now, incoming)
+                facts = metadata_for_graph(rows, current, ids)
+                nodes[name] = {**current, **facts}
+            # With a fixed, full prefix, incident edges only append tracking.
+            # Their own graph and tracking inputs matched above.
+            ids = merge_source_ids(now, planned[len(prior) :])
+            updates[name] = {"chunk_ids": ids, "count": len(ids)}
+        self.entities.updates.update(updates)
+        self.nodes.update(nodes)
+        self.timings["rebased_names"] += len(updates)
+        return True
 
     def domains(self, manager, original):
         raw_names, _ = operate.collect_kg_merge_candidates(original)
@@ -477,8 +643,14 @@ async def commit_batch(manager, original, options, timings):
         validation_read=0.0,
         snapshot_reuse=0,
         peer_wait=0.0,
+        peer_timeouts=0,
+        rebased_names=0,
+        unscheduled=0,
+        summary_reused=0,
+        summary_shared=0,
         refreshed_names=0,
     )
+    summaries = _SummaryRequests(manager._summary_flights, timings)
     timings.update(reused=0, reducers=0, identity_conflicts=0, snapshot_conflicts=0)
     for attempt in range(6):
         timings["retries"] = attempt
@@ -500,7 +672,7 @@ async def commit_batch(manager, original, options, timings):
                 resolved, _ = await manager.resolve(original)
                 snapshot = None
             retry_snapshot = None
-            plan = GraphMergePlan(resolved, options)
+            plan = GraphMergePlan(resolved, options, manager)
             peers = reserve(plan.names)
             cache = getattr(manager, "vector_cache", None)
             if cache and (extra := set(plan.names) - raw_names):
@@ -517,7 +689,9 @@ async def commit_batch(manager, original, options, timings):
                 )
             stamp = perf_counter()
             try:
-                await plan.prepare(previous, snapshot, prefetch, peers, timings)
+                await plan.prepare(
+                    previous, snapshot, prefetch, peers, timings, summaries
+                )
                 timings["reduction"] += perf_counter() - stamp
                 stamp = perf_counter()
                 if prefetch:
@@ -559,7 +733,7 @@ async def commit_batch(manager, original, options, timings):
                     stamp = perf_counter()
                     latest = await Snapshot.read(plan.names, plan.pairs, options)
                     timings["validation_read"] += perf_counter() - stamp
-                    if plan.base != latest:
+                    if plan.base != latest and not plan.rebase_keep_appends(latest):
                         timings["snapshot_conflicts"] += 1
                         retry_snapshot = (current, latest)
                         continue

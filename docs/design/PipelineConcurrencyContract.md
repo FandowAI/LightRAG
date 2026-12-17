@@ -59,8 +59,10 @@ priority recovery page still drains separately. A failed page read re-arms
 rescan and lets earlier publications finish before surfacing the error.
 At 60% of merge capacity, stop new extractions and refills, then resume
 at 20%. Already active producers may finish; the hard queue limit remains.
-Large documents have two soft slots; collisions, aliases and queue age
-influence preference, never permission to publish.
+Large documents have two soft slots. Weight active collisions by queued
+demand and recent contention. After bypassing the head, break ties against
+creating another blocker for it. Scheduling hints never grant permission
+to publish.
 
 `extractions.sqlite3` is a checkpoint, never a second scheduler. Only the
 normal doc-status admission (including manual retry for FAILED) can use it.
@@ -83,13 +85,31 @@ plan. After four conflicts take all planning slots for progress. Inspect
 `reused`, `reducers`, `identity_conflicts`, `snapshot_conflicts` and
 `Merge dequeued` wait/depth alongside actual PROCESSED transitions.
 
-Rolling planners reserve resolved names during one attempt. Independent
-reducers proceed while shared names wait up to 20 seconds for earlier
-planners, then refresh affected rows. A timeout falls back to optimistic
-validation. The locked conflict snapshot can seed the next speculative
-attempt but never replaces its final validation. `vector_warm` overlaps
+Rolling planners reserve resolved names for one attempt, atomically joining
+the tail for each name. Each ticket waits only on older tickets, never
+under a real writer lock. Independent reducers proceed while shared names
+wait up to 90 seconds (180 on retry) before refreshing affected rows.
+A timeout falls back to optimistic validation. The locked conflict snapshot
+can seed the next speculative attempt but never replaces its final
+validation. `vector_warm` overlaps
 `reduction`; only `vector_tail` adds to elapsed preparation. The prefetch
 uses the document's pinned cache and drains before the anchor barrier.
+
+On retry, replay exact deltas before scheduling tasks (`unscheduled`).
+An unresolved edge blocks early replay for both endpoints and their later
+dependents. Exact prompt, extract callable, model identity and cache must
+match to share an in-flight summary. A cancelled waiter releases only its
+own interest; the last waiter drains the call. Completed, non-truncated
+responses can be reused within the document's retries; truncation reporting
+and evidence writes remain local to each reducer.
+
+Saturated KEEP names skip the advisory wait. After locked identity validation,
+an append-only change can be incorporated locally (`rebased_names`) if the
+full tracking prefix, capped graph sources, identity, aliases and all edge
+inputs still match. Recompute source-owned facts against current tracking
+before appending incident edge contributions. A re-fed node source, deletion,
+changed visible description, or FIFO policy requires normal retry. This
+optimization never calls a model or issues storage writes under validation.
 
 The managed LLM cache imports flat JSON into `llm_response_cache.sqlite3`
 once in a WAL transaction. Its schema version marks a successful import;

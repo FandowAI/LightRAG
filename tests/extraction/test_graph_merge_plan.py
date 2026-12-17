@@ -353,17 +353,216 @@ async def test_snapshot_retry_reuses_unchanged_reducers_but_keeps_endpoint_delta
     assert graph.edges["ALICE", "BOB"]["weight"] == 1
 
 
+async def test_sparse_retry_schedules_only_dirty_dependencies(worker, monkeypatch):
+    from lightrag.graph_merge_plan import GraphMergePlan
+
+    manager, graph, opts = worker
+    scheduled = []
+    reduce = GraphMergePlan.reduce
+
+    async def observe(self, names, rows, status_logger):
+        scheduled.append(names)
+        return await reduce(self, names, rows, status_logger)
+
+    monkeypatch.setattr(GraphMergePlan, "reduce", observe)
+    validations = 0
+
+    async def resolve(rows):
+        nonlocal validations
+        validations += 1
+        if validations == 2:
+            scheduled.clear()
+            graph.nodes["BOB"] = {**_node_dp("BOB", "peer"), "entity_id": "BOB"}
+        return rows, []
+
+    manager.resolve = resolve
+    rows = _chunk_results()
+    rows[0][1]["ACME", "Z"] = [dict(rows[0][1]["ALICE", "BOB"][0], source_id="c2")]
+    await manager.merge(rows, doc_id="retry", **opts)
+    assert scheduled == [("ALICE", "BOB")]
+    assert opts["entity_chunks_storage"].data["BOB"]["chunk_ids"] == ["peer", "c1"]
+    assert opts["entity_chunks_storage"].data["Z"]["chunk_ids"] == ["c2"]
+    assert set(graph.edges) == {("ALICE", "BOB"), ("ACME", "Z")}
+    assert len(opts["relationships_vdb"].data) == 2
+    assert opts["full_entities_storage"].data["retry"]["count"] == 4
+
+
+@pytest.mark.parametrize("refed", [False, True])
+async def test_keep_hotspot_rebases_only_fresh_sources(worker, refed):
+    import json
+
+    manager, graph, opts = worker
+    manager.reserve_plans = True
+    opts["global_config"]["max_source_ids_per_entity"] = 1
+    graph.nodes["ALICE"] = {**_node_dp("ALICE", "base"), "entity_id": "ALICE"}
+    tracking = opts["entity_chunks_storage"].data
+    tracking["ALICE"] = {"chunk_ids": ["base"], "count": 1}
+    validations = 0
+
+    async def resolve(rows):
+        nonlocal validations
+        validations += 1
+        if validations == 2:
+            ids = ["base", "peer", "c1"] if refed else ["base", "peer"]
+            tracking["ALICE"] = {"chunk_ids": ids, "count": len(ids)}
+            graph.nodes["ALICE"]["enterprise_knowledge"] = (
+                '[{"source_id":"peer","record":{"fact":1}}]'
+            )
+        return rows, []
+
+    manager.resolve = resolve
+    rows = _chunk_results()
+    rows[0][0]["ALICE"][0]["aliases"] = ["Al"]
+    rows[0][0]["ALICE"][0]["description"] = "new evidence"
+    rows[0][1]["ALICE", "BOB"][0]["source_id"] = "edge"
+    await manager.merge(rows, doc_id="append", **opts)
+    assert tracking["ALICE"]["chunk_ids"] == ["base", "peer", "c1", "edge"]
+    assert graph.nodes["ALICE"]["source_id"] == "base"
+    node = graph.nodes["ALICE"]
+    assert json.loads(node["enterprise_knowledge"])[0]["source_id"] == "peer"
+    assert json.loads(node["entity_resolution_aliases"])[0]["name"] == "Al"
+    assert ("new evidence" in node["description"]) is refed
+    assert graph.edges["ALICE", "BOB"]["source_id"] == "edge"
+    assert validations == (3 if refed else 2)
+
+
+async def test_hot_followers_refresh_in_turn_instead_of_racing(worker, monkeypatch):
+    manager, graph, opts = worker
+    manager.reserve_plans = True
+    started = [asyncio.Event() for _ in range(3)]
+    release = [asyncio.Event() for _ in range(3)]
+    cold = [asyncio.Event() for _ in range(3)]
+    original = operate._merge_nodes_then_upsert
+
+    async def node(name, rows, *args, **kwargs):
+        i = int(rows[0]["source_id"])
+        if name == "HOT":
+            started[i].set()
+            await release[i].wait()
+        else:
+            cold[i].set()
+        return await original(name, rows, *args, **kwargs)
+
+    monkeypatch.setattr(operate, "_merge_nodes_then_upsert", node)
+    tasks = []
+    try:
+        for i in range(3):
+            doc = str(i)
+            rows = {n: [_node_dp(n, doc)] for n in ("HOT", "cold" + doc)}
+            tasks.append(
+                asyncio.create_task(manager.merge([(rows, {})], doc_id=doc, **opts))
+            )
+            await asyncio.wait_for(cold[i].wait(), 2)
+        release[0].set()
+        await asyncio.wait_for(started[1].wait(), 2)
+        await asyncio.sleep(0.02)
+        assert not started[2].is_set()
+    finally:
+        for event in release:
+            event.set()
+        results = await asyncio.wait_for(asyncio.gather(*tasks), 3)
+    assert all(r["timings_seconds"]["retries"] == 0 for r in results)
+    assert set(graph.nodes) == {"HOT", "cold0", "cold1", "cold2"}
+    assert opts["entity_chunks_storage"].data["HOT"]["chunk_ids"] == ["0", "1", "2"]
+    assert not manager._preparing
+
+
+async def test_identical_summary_is_shared_and_survives_one_cancelled_merge(
+    worker, monkeypatch
+):
+    manager, graph, opts = worker
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+    second_prompt = asyncio.Event()
+
+    async def fits(rows, **kwargs):
+        if started.is_set():
+            second_prompt.set()
+        return rows
+
+    monkeypatch.setattr(operate, "atruncate_list_by_token_size", fits)
+
+    async def model(prompt, **kwargs):
+        calls.append(prompt)
+        started.set()
+        await release.wait()
+        return "combined"
+
+    opts["global_config"].update(
+        force_llm_summary_on_merge=2,
+        role_llm_funcs={"extract": model},
+        summary_length_recommended=100,
+    )
+    graph.nodes["A"] = {**_node_dp("A", "original"), "description": "base"}
+
+    async def merge(doc):
+        await manager.merge([({"A": [_node_dp("A", doc)]}, {})], doc_id=doc, **opts)
+
+    first = asyncio.create_task(merge("cancelled"))
+    await asyncio.wait_for(started.wait(), 2)
+    second = asyncio.create_task(merge("kept"))
+    await asyncio.wait_for(second_prompt.wait(), 2)
+    first.cancel()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await first
+    finally:
+        release.set()
+        await asyncio.wait_for(second, 2)
+    assert len(calls) == 1
+    assert graph.nodes["A"]["description"] == "combined"
+    assert opts["entity_chunks_storage"].data["A"]["chunk_ids"] == ["original", "kept"]
+
+
+@pytest.mark.parametrize("changed", [False, True])
+async def test_retry_memo_depends_on_exact_summary_input(worker, changed):
+    manager, graph, opts = worker
+    graph.nodes["A"] = {**_node_dp("A", "base"), "description": "original"}
+    calls = []
+    validations = 0
+
+    async def resolve(rows):
+        nonlocal validations
+        validations += 1
+        if validations == 2:
+            graph.nodes["A"]["file_path"] = "updated.txt"
+            if changed:
+                graph.nodes["A"]["description"] = "updated"
+        return rows, []
+
+    async def model(prompt, **kwargs):
+        calls.append(prompt)
+        return "latest" if "updated" in prompt else "combined"
+
+    manager.resolve = resolve
+    opts["global_config"]["tokenizer"].truncate_by_token_limit = lambda text, limit: (
+        SimpleNamespace(end=len(text))
+    )
+    opts["global_config"].update(
+        force_llm_summary_on_merge=2,
+        role_llm_funcs={"extract": model},
+        summary_length_recommended=100,
+    )
+    await manager.merge([({"A": [_node_dp("A", "next")]}, {})], doc_id="next", **opts)
+    assert validations == 3
+    assert len(calls) == (2 if changed else 1)
+    assert graph.nodes["A"]["description"] == ("latest" if changed else "combined")
+    assert "updated.txt" in graph.nodes["A"]["file_path"]
+
+
 async def test_reserved_name_waits_but_independent_reducer_runs(worker, monkeypatch):
     manager, graph, opts = worker
     manager.reserve_plans = True
+    opts["global_config"]["llm_model_max_async"] = 1
     started, release, independent = asyncio.Event(), asyncio.Event(), asyncio.Event()
     original = operate._merge_nodes_then_upsert
     seen = []
 
     async def node(name, rows, *args, **kwargs):
         if rows[0]["source_id"] == "first":
-            started.set()
-            await release.wait()
+            if name == "HOT":
+                started.set()
+                await release.wait()
         elif name == "OTHER":
             independent.set()
         else:
@@ -376,16 +575,16 @@ async def test_reserved_name_waits_but_independent_reducer_runs(worker, monkeypa
         nodes = {n: [_node_dp(n, doc)] for n in names}
         await manager.merge([(nodes, {})], doc_id=doc, **opts)
 
-    first = asyncio.create_task(run("first", ["HOT"]))
+    first = asyncio.create_task(run("first", ["HOT", "HOT2"]))
     await asyncio.wait_for(started.wait(), 3)
-    second = asyncio.create_task(run("second", ["HOT", "OTHER"]))
+    second = asyncio.create_task(run("second", ["HOT", "HOT2", "OTHER"]))
     try:
         await asyncio.wait_for(independent.wait(), 3)
         assert not seen
     finally:
         release.set()
         await asyncio.gather(first, second)
-    assert seen == ["HOT"]
+    assert sorted(seen) == ["HOT", "HOT2"]
     assert opts["entity_chunks_storage"].data["HOT"]["chunk_ids"] == ["first", "second"]
 
 

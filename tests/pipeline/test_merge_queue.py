@@ -145,6 +145,28 @@ async def test_retry_reopens_journal_without_reextracting_or_losing_edges(tmp_pa
         await rag.finalize_storages()
 
 
+async def test_queue_avoids_extending_a_hot_backlog_before_forced_admission():
+    from lightrag.merge_queue import MergeQueue
+
+    q = MergeQueue(12)
+    await q.submit("running", {"A", "B"}, None)
+    running = await q.get()
+    await q.submit("oldest", {"a", "C"}, None)
+    for i in range(4):
+        await q.submit(str(i), {"A"}, None)
+    await q.submit("cooler", {"b"}, None)
+    first = await q.get()
+    assert first.doc_id == "cooler"
+    q.finish(first)
+    await q.submit("would_block_oldest", {"C"}, None)
+    await q.submit("independent", {"D"}, None)
+    second = await q.get()
+    assert second.doc_id == "independent"
+    q.finish(second)
+    q.finish(running)
+    assert (await q.get()).doc_id == "oldest"
+
+
 async def test_low_overlap_first_with_bounded_bypass():
     from lightrag.merge_queue import MergeQueue
 
