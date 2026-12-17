@@ -48,6 +48,17 @@ fence. Model calls never hold a connection or lock. Read snapshots use
 repeatable read. The worker reports aggregate pool, fence and transaction
 times without query parameters.
 
+Each PostgreSQL ledger owns separate executors for background work (12),
+drained background writes (2), and foreground document staging and commit
+(2). These are scheduling limits, not permission to bypass the advisory
+fence. Keep headroom in the 20-connection pool for direct callers. Shutdown
+joins the executors before closing connections. A read snapshot filters
+single-passage candidates and already synchronized memberships before
+promotion; a late unregistered member of a linked topic still needs a
+handoff. Every actual promotion rechecks the lease and evidence under the
+exclusive fence. During scan classification the evidence sweep waits without
+a reservation, then reacquires admission before reading that document.
+
 The dialect adapter only handles the repository's static SQL. Changes to
 ledger schemas, triggers, SQLite-specific functions, JSON predicates or
 generated IDs must be checked on both backends. Existing PostgreSQL schemas

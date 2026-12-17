@@ -1,8 +1,12 @@
 """Run against a disposable PostgreSQL database with schema creation rights."""
 
+import asyncio
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,6 +14,135 @@ from lightrag.conflict_governance.issue_index import IssueIndex
 from lightrag.conflict_governance.store import GovernanceStore
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def ledger(tmp_path, monkeypatch):
+    if not os.getenv("GOV_TEST_DSN_FILE"):
+        pytest.skip("set GOV_TEST_DSN_FILE to a private test credential path")
+    import psycopg
+
+    from lightrag.conflict_governance.pg_migration import migrate
+
+    path = tmp_path / "ledger.sqlite3"
+    IssueIndex(GovernanceStore(path))
+    credentials = Path(os.environ["GOV_TEST_DSN_FILE"])
+    monkeypatch.setenv("LIGHTRAG_MANAGED_BATCH_ID", "batch")
+    info = migrate(path, "batch", str(credentials))
+    try:
+        store = GovernanceStore(path)
+        try:
+            yield store
+        finally:
+            store.postgres.close()
+    finally:
+        with psycopg.connect(credentials.read_text().strip()) as conn:
+            conn.execute(
+                psycopg.sql.SQL("DROP SCHEMA {} CASCADE").format(
+                    psycopg.sql.Identifier(info["schema"])
+                )
+            )
+
+
+def test_governance_does_not_queue_behind_ingestion(ledger, monkeypatch):
+    from lightrag.conflict_governance.service import ConflictGovernance
+
+    service = ConflictGovernance(SimpleNamespace(), ledger)
+    scope = ContextVar("scope")
+    original = ledger.enqueue
+
+    def enqueue(*args, **kwargs):
+        assert scope.get() == "workspace"
+        original(*args, **kwargs)
+
+    monkeypatch.setattr(ledger, "enqueue", enqueue)
+
+    async def exercise():
+        scope.set("workspace")
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(1))
+        release = Event()
+        busy = loop.run_in_executor(None, release.wait, 5)
+        try:
+            await service.record("doc", "file", {"c": "original"})
+            assert ledger.queued_chunk_ids("doc") == {"c"}
+            assert not await service.topic_history._poll_draft()
+            assert not busy.done(), "ledger work waited for the ingestion executor"
+        finally:
+            release.set()
+            await busy
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.asyncio
+async def test_singleton_promotion_needs_no_writer_but_late_sources_do(ledger):
+    from tests.kg.test_issue_discovery import add, issue_of, service
+
+    svc, _ = service(ledger, lambda _: "")
+    index = svc.issues
+    _, a = add(ledger, "a", "员工自选期限。", "员工", "期限", "自选")
+    _, b = add(ledger, "b", "员工统一期限。", "员工", "期限", "统一")
+    _, c = add(ledger, "c", "员工延长期限。", "员工", "期限", "延长")
+    index.index_claims(index.pending_claims())
+    issue = issue_of(ledger, a["id"])
+    with ledger._db(write=True):
+        task = asyncio.create_task(svc.promote_issues([issue]))
+        done, _ = await asyncio.wait([task], timeout=1)
+    await task
+    assert done, "a single passage must not queue for the exclusive fence"
+    assert not ledger.topics()
+    for claim in (b, c):
+        index.apply_discovery([{"claim_ids": [claim["id"]], "issue_id": issue}])
+        await svc.promote_issues([issue, issue])
+    (topic,) = ledger.topics()
+    assert topic["member_count"] == 3
+    with pytest.raises(ValueError, match="lease"):
+        await svc.promote_issues([issue], {"job_id": 1, "token": "expired"})
+
+
+@pytest.mark.asyncio
+async def test_staging_can_progress_during_background_writer_backlog(ledger):
+    from lightrag.conflict_governance.service import ConflictGovernance
+
+    service = ConflictGovernance(SimpleNamespace(), ledger)
+    release = Event()
+    # Occupy background threads without taking a database lock. A graph
+    # publisher should wait only for real conflicts, not the entire backlog.
+    backlog = [asyncio.create_task(service.io.write(release.wait, 5)) for _ in range(8)]
+    try:
+        await asyncio.sleep(0)
+        await service.stage("doc", "file", {"c": "original"})
+        assert ledger.status()["jobs"]["staged"] == 1
+        assert not any(task.done() for task in backlog)
+    finally:
+        release.set()
+        await asyncio.gather(*backlog)
+
+
+def test_candidate_context_is_loaded_in_rank_order_without_per_hit_reads(
+    ledger, monkeypatch
+):
+    from lightrag.conflict_governance.pg_store import Session
+    from tests.kg.test_issue_discovery import add
+
+    for i in range(12):
+        add(ledger, str(i), f"员工第{i}次自选期限。", "员工", "期限", "自选")
+    index = IssueIndex(ledger)
+    index.index_claims(index.pending_claims())
+    tid = ledger.create_topic("自选期限")["id"]
+    calls = []
+    execute = Session.execute
+
+    def count(self, sql, *args):
+        calls.append(sql)
+        return execute(self, sql, *args)
+
+    monkeypatch.setattr(Session, "execute", count)
+    rows = ledger.topic_candidates(tid, ["2-0", "0-0"], "自选期限")
+    assert [r["id"] for r in rows] == [3, 1, 12, 11, 10, 9, 8, 7, 6, 5, 4, 2]
+    assert rows[0]["context"] == "员工第2次自选期限。"
+    assert len(calls) < 15
 
 
 def test_decision_publication_and_source_mask_survive_migration(tmp_path, monkeypatch):

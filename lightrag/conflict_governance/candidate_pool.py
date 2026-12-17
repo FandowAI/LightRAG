@@ -56,11 +56,21 @@ def indexed_candidates(db, topic_id, chunks, query):
             )
         )
     hits = Counter()
-    for term in issue_terms(query, limit=32):
-        postings = db.execute(
-            "SELECT claim_id FROM issue_terms WHERE term=? LIMIT 201", (term,)
-        ).fetchall()
+    terms = list(issue_terms(query, limit=32))
+    if hasattr(db, "claim_postings"):
+        groups = (ids for (ids,) in db.claim_postings(terms))
+    else:
+        groups = (
+            [
+                r[0]
+                for r in db.execute(
+                    "SELECT claim_id FROM issue_terms WHERE term=? LIMIT 201", (term,)
+                )
+            ]
+            for term in terms
+        )
+    for postings in groups:
         if len(postings) <= 200:
-            hits.update(r[0] for r in postings)
+            hits.update(postings)
     fixed.update(key for key, _ in hits.most_common(300))
     return json.dumps(sorted(fixed))

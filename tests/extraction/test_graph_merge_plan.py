@@ -417,11 +417,13 @@ async def test_vectors_overlap_slow_reducers_and_finish_before_anchors(
         prepare=noop, directions=noop, pin=nullcontext, warm_publication=warm
     )
     rows = _chunk_results()
-    for i in range(65):
+    # A small document can fill one actual embedding batch but never reach 64.
+    manager.vector_cache.batch_size = 16
+    for i in range(16):
         name = f"extra{i}"
         rows[0][0][name] = [_node_dp(name, "c1")]
     await manager.merge(rows, doc_id="prefetch", **opts)
-    assert len(warmed) >= 69
+    assert len(warmed) >= 20
     assert graph.edges["ALICE", "BOB"]["weight"] == 1
 
 

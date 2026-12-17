@@ -1,6 +1,5 @@
 """Rerank a bounded set of questions already attached to the same business object."""
 
-import asyncio
 import hashlib
 import json
 import os
@@ -13,6 +12,7 @@ import numpy as np
 from lightrag.utils import logger
 
 from .detection import match_key
+from .lifecycle import LedgerIO
 
 _CACHE = """CREATE TABLE IF NOT EXISTS issue_question_vectors(
     space TEXT NOT NULL, question_hash TEXT NOT NULL, embedding BLOB NOT NULL,
@@ -103,6 +103,7 @@ class ScopedQuestionSimilarity:
 
     def __init__(self, rag, store):
         self.store = store
+        self.io = LedgerIO(store)
         self.embed = getattr(rag, "embedding_func", None)
         if self.embed is None:
             self.embed = getattr(
@@ -168,7 +169,7 @@ class ScopedQuestionSimilarity:
         texts = list(dict.fromkeys(q for pair in pairs for q in pair[4:]))
         keys = {hashlib.sha256(q.encode("utf-8")).hexdigest(): q for q in texts}
         try:
-            vectors = await asyncio.to_thread(self._cached, keys)
+            vectors = await self.io.run(self._cached, keys)
             missing = [q for q in texts if q not in vectors]
             fresh = {}
             for offset in range(0, len(missing), self.batch_size):
@@ -191,7 +192,7 @@ class ScopedQuestionSimilarity:
                     raise ValueError("Invalid question embedding norm")
                 fresh.update(zip(batch, data / norms[:, None], strict=True))
             if fresh and self.space is not None:
-                await asyncio.to_thread(self._save, fresh, keys)
+                await self.io.write(self._save, fresh, keys)
             vectors.update(fresh)
             for _, issue, new, old, left, right in pairs:
                 score = float(np.clip(np.dot(vectors[left], vectors[right]), -1, 1))

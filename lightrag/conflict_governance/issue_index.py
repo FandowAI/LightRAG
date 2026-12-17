@@ -1242,6 +1242,31 @@ class IssueIndex(IssueReviewMixin):
                 return False
             return bool(generation_lease(db, topic_id, revision, token))
 
+    def pending_promotions(self, issue_ids, job):
+        """Skip confirmed no-ops; promote still checks the lease and all evidence."""
+        with self.store._db() as db:
+            db.execute("BEGIN")
+            self._require_lease(db, job)
+            # New topics require at least two distinct passages. Already linked
+            # topics can need just one late source, even after a withdrawal.
+            pending = {
+                row[0]
+                for row in db.execute(
+                    """SELECT i.id FROM issue_candidates i
+                       WHERE i.id IN (SELECT value FROM json_each(?))
+                         AND i.status IN ('open','promoting','promoted')
+                         AND ((i.promoted_topic IS NULL AND EXISTS (
+                             SELECT 1 FROM issue_members m WHERE m.issue_id=i.id
+                             LIMIT 1 OFFSET 1))
+                           OR (i.promoted_topic IS NOT NULL AND EXISTS (
+                             SELECT 1 FROM issue_members m WHERE m.issue_id=i.id
+                             AND NOT EXISTS (SELECT 1 FROM history_members h
+                                 WHERE h.topic_id=i.promoted_topic AND h.claim_id=m.claim_id))))""",
+                    (json.dumps(issue_ids),),
+                )
+            }
+        return [key for key in issue_ids if key in pending]
+
     def promote(self, issue_id, min_docs, job=None):
         """Publish a complete source-membership handoff in one transaction."""
         with self.store._db(write=True) as db:

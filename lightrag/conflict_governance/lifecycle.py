@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import os
+from contextvars import copy_context
 from functools import partial
 from pathlib import Path
 
@@ -13,9 +14,38 @@ class EvidenceNotReady(RuntimeError):
     """The retrieved sources still need evidence processing before QA can use them."""
 
 
-async def write_ledger(method, *args, **kwargs):
-    """Drain a short idempotent write before releasing a pipeline reservation."""
-    return await run_to_completion(partial(asyncio.to_thread, method, *args, **kwargs))
+class LedgerIO:
+    """Keep background PostgreSQL work off the ingestion executor."""
+
+    def __init__(self, store):
+        self.pg = getattr(store, "postgres", None)
+
+    async def _dispatch(self, executor, method, *args, **kwargs):
+        if executor is None:
+            return await asyncio.to_thread(method, *args, **kwargs)
+        call = partial(method, *args, **kwargs)
+        return await asyncio.get_running_loop().run_in_executor(
+            executor, copy_context().run, call
+        )
+
+    async def run(self, method, *args, **kwargs):
+        return await self._dispatch(
+            self.pg.workers if self.pg else None, method, *args, **kwargs
+        )
+
+    async def write(self, method, *args, **kwargs):
+        """Drain idempotent writes before releasing a reservation or a lease."""
+        executor = self.pg.writers if self.pg else None
+        return await run_to_completion(
+            partial(self._dispatch, executor, method, *args, **kwargs)
+        )
+
+    async def capture(self, method, *args, **kwargs):
+        """Bypass background work while the pipeline holds graph or source locks."""
+        executor = self.pg.capture if self.pg else None
+        return await run_to_completion(
+            partial(self._dispatch, executor, method, *args, **kwargs)
+        )
 
 
 def ledger_path(working_dir: str, workspace: str) -> Path:
@@ -57,4 +87,4 @@ async def withdraw_evidence(
             if store is not active and store.postgres:
                 store.postgres.close()
 
-    await write_ledger(withdraw)
+    await LedgerIO(getattr(rag, "_knowledge_rewrite_store", None)).write(withdraw)

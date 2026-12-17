@@ -40,7 +40,7 @@ from .issue_neighbors import (
     adjacent_jobs,
     signal_unread_ballot,
 )
-from .lifecycle import write_ledger
+from .lifecycle import LedgerIO
 from .llm import GovernanceCompletion, structured_options
 from .scoped_similarity import ScopedQuestionSimilarity
 
@@ -327,6 +327,7 @@ class TopicHistoryService:
     def __init__(self, rag, store):
         self.rag = rag
         self.store = store
+        self.io = LedgerIO(store)
         self.governance_model = GovernanceCompletion()
         self.wake = asyncio.Event()
         self._poll_lock = (
@@ -425,10 +426,10 @@ class TopicHistoryService:
                     break
             return output
 
-        return await asyncio.to_thread(lookup)
+        return await self.io.run(lookup)
 
     async def candidates(self, topic_id, query="", *, topic=None):
-        topic = topic or await asyncio.to_thread(self.store.topic, topic_id)
+        topic = topic or await self.io.run(self.store.topic, topic_id)
         if topic is None:
             raise KeyError(topic_id)
         term = query.strip() or topic["title"]
@@ -439,7 +440,7 @@ class TopicHistoryService:
                 "Issue search using lexical fallback (%s)", type(exc).__name__
             )
             hits = []
-        return await asyncio.to_thread(
+        return await self.io.run(
             self.store.topic_candidates,
             topic_id,
             [hit["id"] for hit in hits if hit.get("id")],
@@ -449,12 +450,12 @@ class TopicHistoryService:
     async def _scoped_topic_sources(self, topic):
         members = topic["members"]
         index = self.issues
-        groups, unresolved = await asyncio.to_thread(index.scope_groups, members)
+        groups, unresolved = await self.io.run(index.scope_groups, members)
         if not groups or unresolved:
             return None
         # Seed a bounded lookup from several documents, even for a long history.
         seeds = _diverse_claims([row for group in groups for row in group], 24)
-        recalled = await asyncio.to_thread(index.recall, seeds, limit=24, scoped=True)
+        recalled = await self.io.run(index.recall, seeds, limit=24, scoped=True)
         selected = {row["id"] for row in members}
         if not recalled["matched_source_ids"].difference(selected):
             return []
@@ -464,7 +465,7 @@ class TopicHistoryService:
                 ex for ex in issue["examples"] if ex["claim_id"] not in selected
             ]
         await self._question_similarity.attach(seeds, recalled)
-        matches, _ = await asyncio.to_thread(
+        matches, _ = await self.io.run(
             select_discovery_candidates,
             seeds,
             historical,
@@ -474,7 +475,7 @@ class TopicHistoryService:
         ids = list(
             dict.fromkeys(ex["claim_id"] for m in matches for ex in m["examples"])
         )
-        return await asyncio.to_thread(index.supplement_sources, topic["id"], ids)
+        return await self.io.run(index.supplement_sources, topic["id"], ids)
 
     def _generation_search(self, topic):
         # Supplementation and the writer's follow-up queries share one source
@@ -490,7 +491,7 @@ class TopicHistoryService:
                 return await self.candidates(topic["id"], term, topic=topic)
             if not term:
                 return scoped
-            return await asyncio.to_thread(
+            return await self.io.run(
                 _search_topic_sources, term, [*topic["members"], *scoped]
             )
 
@@ -536,7 +537,7 @@ class TopicHistoryService:
         if tokenizer is not None:
             return tokenizer
         if self._fallback_tokenizer is None:
-            self._fallback_tokenizer = await asyncio.to_thread(TiktokenTokenizer)
+            self._fallback_tokenizer = await self.io.run(TiktokenTokenizer)
         return self._fallback_tokenizer
 
     async def _generate(self, topic, token):
@@ -573,7 +574,7 @@ class TopicHistoryService:
             )
 
         async def read_old(ids):
-            rows = await asyncio.to_thread(
+            rows = await self.io.run(
                 self.store.generation_old_sources, key, rev, token, ids, 4
             )
             return await enrich(rows)
@@ -592,11 +593,11 @@ class TopicHistoryService:
                         if not windowed:
                             raise
                     else:
-                        await write_ledger(
+                        await self.io.write(
                             self.store.finish_topic_generation, key, rev, token, report
                         )
                         return
-                topic = await write_ledger(
+                topic = await self.io.write(
                     self.store.incremental_topic_generation,
                     key,
                     rev,
@@ -621,11 +622,11 @@ class TopicHistoryService:
             if not report:
                 raise ValueError("Select source evidence before generating")
             if not topic["has_more"]:
-                await write_ledger(
+                await self.io.write(
                     self.store.finish_topic_generation, key, rev, token, report
                 )
                 return
-            topic = await write_ledger(
+            topic = await self.io.write(
                 self.store.checkpoint_topic_generation,
                 key,
                 rev,
@@ -645,27 +646,27 @@ class TopicHistoryService:
             topic["title"], topic["members"], candidates, self.complete
         )
         if ids:
-            await write_ledger(self.store.offer_topic_claims, topic["id"], ids)
+            await self.io.write(self.store.offer_topic_claims, topic["id"], ids)
 
     async def consider_new_chunk(self, job):
         # This runs after the provenance transaction committed. An unavailable
         # model here must never turn a successful extraction into a failed job.
         try:
-            keys = await asyncio.to_thread(
+            keys = await self.io.run(
                 self.store.topic_ids_for_chunks, job["nearby_chunks"]
             )
             if not keys:
                 return
-            rows = await asyncio.to_thread(self.store.claims_for_job, job["id"])
+            rows = await self.io.run(self.store.claims_for_job, job["id"])
             for key in keys:
-                topic = await asyncio.to_thread(self.store.topic, key)
+                topic = await self.io.run(self.store.topic, key)
                 existing = {m["id"] for m in topic["members"]}
                 candidates = [r for r in rows if r["id"] not in existing]
                 ids = await _select_related(
                     topic["title"], topic["members"], candidates[:36], self.complete
                 )
                 if ids:
-                    await write_ledger(self.store.offer_topic_claims, key, ids)
+                    await self.io.write(self.store.offer_topic_claims, key, ids)
         except Exception as exc:  # noqa: BLE001 - inference failures must not roll back document intake
             logger.warning(
                 "Issue discovery for chunk job %s incomplete (%s)",
@@ -705,7 +706,7 @@ class TopicHistoryService:
             return len(rows)
 
         try:
-            return await asyncio.to_thread(register)
+            return await self.io.run(register)
         except Exception as exc:  # noqa: BLE001 - the restart sweep requeues unobserved jobs
             logger.warning(
                 "Issue indexing for chunk job %s deferred (%s)",
@@ -740,7 +741,7 @@ class TopicHistoryService:
             ]
             return rows, [*batches, (unresolved, adjacent, False)]
 
-        rows, batches = await asyncio.to_thread(load)
+        rows, batches = await self.io.run(load)
         signals = json.loads(job.get("recall_signals") or "{}")
         nearby = {
             cid: signals.get(cid) or {}
@@ -767,14 +768,14 @@ class TopicHistoryService:
         self, job, rows, nearby, adjacent, job_claims, *, scoped=False
     ):
         index = self.issues
-        recalled = await asyncio.to_thread(
+        recalled = await self.io.run(
             index.recall, rows, nearby, 24, discovery_evidence=True, scoped=scoped
         )
         own = [c["id"] for c in recalled["own"] if c]
         if recalled.get("truncated"):
-            await write_ledger(index.note_recall_limit, own)
+            await self.io.write(index.note_recall_limit, own)
         other = [c for c in recalled["other"] if c]
-        roles = await asyncio.to_thread(index.member_roles, [row["id"] for row in rows])
+        roles = await self.io.run(index.member_roles, [row["id"] for row in rows])
         decisive = any(role in DECISIVE_ROLES for role in roles.values())
         # One model call per chunk only when there is something to compare:
         # a related issue, several decisive claims in this chunk (a discussion
@@ -783,9 +784,7 @@ class TopicHistoryService:
         # Several contrary claims can originate in the very same chunk. They
         # have no outside neighbour and still deserve one semantic scope check.
         local_pairs = (
-            await asyncio.to_thread(
-                self.store.local_case_pairs, [row["id"] for row in rows]
-            )
+            await self.io.run(self.store.local_case_pairs, [row["id"] for row in rows])
             if len(rows) > 1
             else []
         )
@@ -801,7 +800,7 @@ class TopicHistoryService:
             )
             excluded_sources = job_claims.difference(other_pages)
         peers = (
-            await asyncio.to_thread(local_discussion_peers, rows, roles)
+            await self.io.run(local_discussion_peers, rows, roles)
             if len(rows) > 1
             else {}
         )
@@ -827,7 +826,7 @@ class TopicHistoryService:
             return own
         if scoped and any(s.get("scoped_pairs") for s in recalled["signals"].values()):
             await self._question_similarity.attach(rows, recalled)
-        groups = await asyncio.to_thread(
+        groups = await self.io.run(
             list,
             _comparison_groups(
                 rows, recalled, excluded_sources, peers, local_pairs, nearby_ballot
@@ -840,7 +839,7 @@ class TopicHistoryService:
         compared = defaultdict(set)
         other_ids = {c["id"] for c in other}
         for group, candidates, by_claim in groups:
-            packets = await asyncio.to_thread(
+            packets = await self.io.run(
                 list,
                 discovery_packets(
                     _DISCOVERY,
@@ -877,14 +876,14 @@ class TopicHistoryService:
         decisions = _agreed_assignments(replies)
         touched = set(own)
         if decisions:
-            touched.update(await write_ledger(index.apply_discovery, decisions, job))
+            touched.update(await self.io.write(index.apply_discovery, decisions, job))
         assigned = {cid for decision in decisions for cid in decision["claim_ids"]}
         unclear = defaultdict(list)
         for cid, issues in compared.items():
             if cid not in assigned and issues:
                 unclear[tuple(sorted(issues))].append(cid)
         for issues, claim_ids in unclear.items():
-            await write_ledger(
+            await self.io.write(
                 index.record_uncertain,
                 claim_ids,
                 issues,
@@ -931,8 +930,11 @@ class TopicHistoryService:
 
     async def promote_issues(self, issue_ids, job=None):
         """Each issue has one durable source handoff, including all its members."""
-        for issue_id in dict.fromkeys(issue_ids):
-            await write_ledger(
+        pending = list(dict.fromkeys(issue_ids))
+        if pending and self.store.postgres:
+            pending = await self.io.run(self.issues.pending_promotions, pending, job)
+        for issue_id in pending:
+            await self.io.write(
                 self.issues.promote, issue_id, self.promote_min_docs, job
             )
         self.wake.set()
@@ -957,7 +959,7 @@ class TopicHistoryService:
                 if backfill and loop.time() >= next_scan:
                     progressed = await self.backfill_issues()
                     next_scan = loop.time() + (0.5 if progressed else 30)
-                job = await asyncio.to_thread(self.issues.take_discovery_job)
+                job = await self.io.run(self.issues.take_discovery_job)
                 if job:
                     await self.process_discovery(job)
                     continue
@@ -973,16 +975,16 @@ class TopicHistoryService:
 
     async def backfill_issues(self):
         """Build the index for old claims and queue their jobs, in bounded batches."""
-        rows = await asyncio.to_thread(self.issues.pending_claims, 500)
+        rows = await self.io.run(self.issues.pending_claims, 500)
         if rows:
             self.backfill_state = "running"
-            await asyncio.to_thread(self.issues.index_claims, rows)
-        queued = await asyncio.to_thread(self.issues.queue_unobserved_jobs, 200)
-        indexed_scopes = await asyncio.to_thread(self.issues.backfill_scopes, 500)
+            await self.io.write(self.issues.index_claims, rows)
+        queued = await self.io.write(self.issues.queue_unobserved_jobs, 200)
+        indexed_scopes = await self.io.write(self.issues.backfill_scopes, 500)
         if queued:
             self.backfill_state = "running"
         if not rows and not queued and not indexed_scopes:
-            await asyncio.to_thread(self.issues.prune)
+            await self.io.write(self.issues.prune)
             self.backfill_state = "complete"
         return bool(rows or queued or indexed_scopes)
 
@@ -991,7 +993,7 @@ class TopicHistoryService:
             touched = await self.discover_job(job)
             if self.auto_promote:
                 await self.promote_issues(touched, job)
-            await write_ledger(self.issues.settle_discovery_job, job, "done")
+            await self.io.write(self.issues.settle_discovery_job, job, "done")
 
         task = asyncio.create_task(finish())
         try:
@@ -999,13 +1001,13 @@ class TopicHistoryService:
                 done, _ = await asyncio.wait(
                     [task], timeout=self.issues.lease_seconds / 3
                 )
-                if not done and not await asyncio.to_thread(
+                if not done and not await self.io.run(
                     self.issues.renew_discovery_job, job
                 ):
                     return
             task.result()
         except asyncio.CancelledError:
-            await asyncio.to_thread(self.issues.settle_discovery_job, job, "queued")
+            await self.io.run(self.issues.settle_discovery_job, job, "queued")
             raise
         except Exception as exc:  # noqa: BLE001 - isolate a provider failure per job
             logger.warning(
@@ -1013,7 +1015,7 @@ class TopicHistoryService:
                 job["job_id"],
                 type(exc).__name__,
             )
-            await asyncio.to_thread(
+            await self.io.run(
                 self.issues.settle_discovery_job, job, "failed", type(exc).__name__
             )
         finally:
@@ -1025,9 +1027,7 @@ class TopicHistoryService:
         from .incremental_writer import PromptBudgetExceeded, budgeted_complete
 
         tid, revision = topic["id"], topic["revision"]
-        if not await asyncio.to_thread(
-            self.issues.topic_supplement_needed, tid, revision
-        ):
+        if not await self.io.run(self.issues.topic_supplement_needed, tid, revision):
             return True
         candidates = await (search or self._generation_search(topic))()
         existing = {m["id"] for m in topic["members"]}
@@ -1053,18 +1053,18 @@ class TopicHistoryService:
                         raise
                     mid = len(page) // 2
                     pages.extend([page[mid:], page[:mid]])
-        return await write_ledger(
+        return await self.io.write(
             self.issues.complete_supplement, tid, revision, token, ids[:12]
         )
 
     async def _poll_draft(self):
-        # Coalesce a wake-up fanout before dispatching to the shared thread pool.
+        # Coalesce a wake-up fanout before dispatching to the ledger.
         async with self._poll_lock:
             loop = asyncio.get_running_loop()
             if not self.wake.is_set() and loop.time() < self._idle_until:
                 return None
             self.wake.clear()
-            job = await asyncio.to_thread(
+            job = await self.io.run(
                 self.store.take_topic_generation_window,
                 self.generation_concurrency,
                 self.rewrite_blocks,
@@ -1085,7 +1085,7 @@ class TopicHistoryService:
                             done, _ = await asyncio.wait(
                                 [task], timeout=self.store.lease_seconds / 3
                             )
-                            if not done and not await asyncio.to_thread(
+                            if not done and not await self.io.run(
                                 self.store.renew_topic_generation, key, token
                             ):
                                 break
@@ -1095,7 +1095,7 @@ class TopicHistoryService:
                         logger.warning(
                             "Issue %s draft failed (%s)", key, type(exc).__name__
                         )
-                        await write_ledger(
+                        await self.io.write(
                             self.store.fail_topic_generation,
                             key,
                             rev,

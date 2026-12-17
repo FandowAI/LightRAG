@@ -4,10 +4,11 @@ import json
 import os
 import re
 import time
-from types import SimpleNamespace
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import lru_cache
 from threading import Lock
+from types import SimpleNamespace
 
 import psycopg
 from psycopg_pool import ConnectionPool
@@ -176,7 +177,7 @@ class Session:
             ("INSERT INTO issue_terms", "INSERT INTO issue_object_terms")
         ):
             rows = list(params)
-            head, tail = sql.split("VALUES", 1)
+            head, _ = sql.split("VALUES", 1)
             for i in range(0, len(rows), 512):
                 part = rows[i : i + 512]
                 cur.execute(
@@ -198,6 +199,13 @@ class Session:
                FROM unnest(%s::text[]) t""",
                 (limit, terms),
             )
+        )
+
+    def claim_postings(self, terms):
+        return self.conn.execute(
+            """SELECT ARRAY(SELECT claim_id FROM issue_terms WHERE term=t LIMIT 201)
+               FROM unnest(%s::text[]) WITH ORDINALITY AS terms(t,pos) ORDER BY pos""",
+            (terms,),
         )
 
 
@@ -231,12 +239,22 @@ class PostgresLedger:
             kwargs=dict(kwargs, row_factory=_row_factory),
         )
         self.schema = schema
+        # Queue exclusive writers before they occupy connections. Leave room
+        # for foreground evidence capture, concurrent reads and admin requests.
+        self.workers = ThreadPoolExecutor(12, thread_name_prefix="gov-work")
+        self.writers = ThreadPoolExecutor(2, thread_name_prefix="gov-write")
+        self.capture = ThreadPoolExecutor(2, thread_name_prefix="gov-capture")
         self.lock = Lock()
         self.metrics = {}
         self.updated = time.monotonic()
-        logger.info("PostgreSQL governance ready pool=20")
+        logger.info(
+            "PostgreSQL governance ready pool=20 workers=12 writers=2 capture=2"
+        )
 
     def close(self):
+        self.workers.shutdown(wait=True)
+        self.writers.shutdown(wait=True)
+        self.capture.shutdown(wait=True)
         self.pool.close()
 
     @contextmanager

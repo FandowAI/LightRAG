@@ -17,10 +17,10 @@ from lightrag.utils import get_env_value, logger
 from lightrag.utils_pipeline import strip_lightrag_doc_prefix
 
 from .detection import extract_claims
-from .llm import structured_options
 from .graph_recall import source_neighbors
 from .issue_index import valid_cosine
-from .lifecycle import EvidenceNotReady, write_ledger
+from .lifecycle import EvidenceNotReady, LedgerIO
+from .llm import structured_options
 from .source_inventory import attach_subject_aliases
 from .store import GovernanceStore
 from .topic_service import TopicHistoryService
@@ -30,6 +30,7 @@ class ConflictGovernance:
     def __init__(self, rag, store: GovernanceStore):
         self.rag = rag
         self.store = store
+        self.io = LedgerIO(store)
         self.topic_history = TopicHistoryService(rag, store)
         self._topic_worker: asyncio.Task | None = None
         self._wake = asyncio.Event()
@@ -53,7 +54,7 @@ class ConflictGovernance:
     def start(self):
         # Establish discovery watermarks before the API can serve an export.
         # This also preserves the last settled view when discovery is paused.
-        self.topic_history.issues
+        _ = self.topic_history.issues
         self._topic_worker = asyncio.create_task(
             self.topic_history.run(), name="knowledge-topic-histories"
         )
@@ -118,10 +119,12 @@ class ConflictGovernance:
         await asyncio.gather(*tasks, return_exceptions=True)
 
     async def get_debate(self, case_id):
-        return await asyncio.to_thread(self.store.get_debate, case_id)
+        return await self.io.run(self.store.get_debate, case_id)
 
     async def request_debate(self, case_id, refresh=False):
-        debate = await write_ledger(self.store.request_debate, case_id, refresh=refresh)
+        debate = await self.io.write(
+            self.store.request_debate, case_id, refresh=refresh
+        )
         self._debate_wake.set()
         return debate
 
@@ -139,7 +142,7 @@ class ConflictGovernance:
         # Cancelling to_thread cannot interrupt a SQLite commit. Drain a claim
         # that races with shutdown and return its lease without consuming a try.
         claim = asyncio.create_task(
-            asyncio.to_thread(
+            self.io.run(
                 self.store.take_debate,
                 retry_failed=self.auto_debate,
                 max_concurrent=self.debate_concurrency,
@@ -151,7 +154,7 @@ class ConflictGovernance:
             job = await claim
             if job:
                 case, token = job
-                await write_ledger(
+                await self.io.write(
                     self.store.settle_debate, case["id"], token, "queued"
                 )
             raise
@@ -165,13 +168,13 @@ class ConflictGovernance:
                 if recover:
                     if loop.time() >= next_backlog_scan:
                         # Also pick up cases imported by a process with the worker off.
-                        await asyncio.to_thread(self.store.reconcile_topic_decisions)
+                        await self.io.run(self.store.reconcile_topic_decisions)
                         if self.auto_debate:
-                            await asyncio.to_thread(self.store.queue_missing_debates)
+                            await self.io.run(self.store.queue_missing_debates)
                         next_backlog_scan = loop.time() + 60
                     # A previous worker may have exited after saving the discussion
                     # but before applying it. This operation uses only local evidence.
-                    await asyncio.to_thread(self.store.reconcile_debates)
+                    await self.io.run(self.store.reconcile_debates)
                 job = await self._take_debate()
                 if job:
                     await self._process_debate(*job)
@@ -215,25 +218,25 @@ class ConflictGovernance:
                 done, _ = await asyncio.wait(
                     [discussion], timeout=self.store.lease_seconds / 3
                 )
-                if not done and not await asyncio.to_thread(
+                if not done and not await self.io.run(
                     self.store.renew_debate, case_id, token
                 ):
                     return
             result = discussion.result()
-            saved = await write_ledger(
+            saved = await self.io.write(
                 self.store.settle_debate, case_id, token, "completed", result
             )
             if saved:
-                await write_ledger(self.store.apply_completed_debate, case_id)
+                await self.io.write(self.store.apply_completed_debate, case_id)
         except asyncio.CancelledError:
-            await write_ledger(self.store.settle_debate, case_id, token, "queued")
+            await self.io.write(self.store.settle_debate, case_id, token, "queued")
             raise
         except Exception as exc:  # noqa: BLE001 - provider errors are isolated per debate
             # The model provider's message can contain source text or secrets.
             logger.warning(
                 "Debate for case %s failed (%s)", case_id, type(exc).__name__
             )
-            await write_ledger(
+            await self.io.write(
                 self.store.settle_debate,
                 case_id,
                 token,
@@ -251,9 +254,7 @@ class ConflictGovernance:
             raise EvidenceNotReady("Workspace evidence backfill is incomplete")
         hits = await self.rag.chunks_vdb.query(question, top_k=min(limit * 3, 100))
         chunk_ids = [row["id"] for row in hits if row.get("id")]
-        return await asyncio.to_thread(
-            self.store.effective_for_chunks, chunk_ids, limit
-        )
+        return await self.io.run(self.store.effective_for_chunks, chunk_ids, limit)
 
     async def stage_resolved(
         self, doc_id, file_path, chunks, original, resolved, decisions
@@ -264,7 +265,7 @@ class ConflictGovernance:
     async def stage(self, doc_id: str, file_path: str, chunks: dict):
         """Capture source evidence at the merge boundary; staged jobs cannot be claimed."""
         try:
-            await write_ledger(
+            await self.io.capture(
                 self.store.stage,
                 doc_id,
                 file_path,
@@ -279,7 +280,7 @@ class ConflictGovernance:
     async def record(self, doc_id: str, file_path: str, chunks: dict):
         """Make source evidence eligible only after the document commit."""
         try:
-            await write_ledger(
+            await self.io.capture(
                 self.store.enqueue,
                 doc_id,
                 file_path,
@@ -295,7 +296,7 @@ class ConflictGovernance:
             )
 
     async def _detect(self, job: dict):
-        combined = await asyncio.to_thread(self.store.joint_claims_for_job, job["id"])
+        combined = await self.io.run(self.store.joint_claims_for_job, job["id"])
         if combined is not None:
 
             async def reuse(prompt):
@@ -327,9 +328,7 @@ class ConflictGovernance:
                 job["text"], top_k=12, query_embedding=vectors.get(job["chunk_id"])
             )
             self._record_vector_hits(job, neighbours)
-            topics = await asyncio.to_thread(
-                self.store.known_topics, job["nearby_chunks"]
-            )
+            topics = await self.io.run(self.store.known_topics, job["nearby_chunks"])
             if topics:
                 prompt = (
                     "Candidate subject / property names from similar passages follow as JSON. "
@@ -369,7 +368,7 @@ class ConflictGovernance:
         # Old workspaces may still have unindexed sources. Until that history
         # is covered, keep chunk and graph recall available.
         try:
-            job["_local_issue_recall"] = await asyncio.to_thread(
+            job["_local_issue_recall"] = await self.io.run(
                 lambda: self.topic_history.issues.can_scope_subjects(job["id"], claims)
             )
         except sqlite3.DatabaseError as exc:
@@ -440,12 +439,12 @@ class ConflictGovernance:
         while True:
             self._wake.clear()
             try:
-                job = await asyncio.to_thread(self.store.take_job)
+                job = await self.io.run(self.store.take_job)
                 if job:
                     try:
                         await self._process_job(job)
                     except asyncio.CancelledError:
-                        await write_ledger(self.store.release, job)
+                        await self.io.write(self.store.release, job)
                         raise
                     except Exception as exc:  # noqa: BLE001 - isolate a provider failure to its leased job
                         # Record only the error class; providers can echo document
@@ -453,9 +452,7 @@ class ConflictGovernance:
                         logger.warning(
                             "Conflict job %s failed (%s)", job["id"], type(exc).__name__
                         )
-                        await asyncio.to_thread(
-                            self.store.fail, job, type(exc).__name__
-                        )
+                        await self.io.run(self.store.fail, job, type(exc).__name__)
                     continue
             except Exception:  # noqa: BLE001 - survive a stale lease or transient storage error
                 logger.exception("Conflict queue unavailable; will retry")
@@ -471,10 +468,10 @@ class ConflictGovernance:
                 done, _ = await asyncio.wait(
                     [detection], timeout=self.store.lease_seconds / 3
                 )
-                if not done and not await asyncio.to_thread(self.store.renew, job):
+                if not done and not await self.io.run(self.store.renew, job):
                     return
             claims = detection.result()
-            committed = await write_ledger(
+            committed = await self.io.write(
                 self.store.finish,
                 job,
                 claims,
@@ -525,7 +522,7 @@ class ConflictGovernance:
             try:
                 await self._backfill()
                 while True:
-                    gaps = await asyncio.to_thread(self.store.recovery_gaps)
+                    gaps = await self.io.run(self.store.recovery_gaps)
                     if not gaps:
                         self.backfill_state = "complete"
                         break
@@ -562,11 +559,11 @@ class ConflictGovernance:
             await self._recover_document(doc_id)
         except Exception as exc:
             logger.warning("Evidence backfill pending for %s", doc_id, exc_info=True)
-            await write_ledger(
+            await self.io.write(
                 self.store.record_recovery_gap, doc_id, type(exc).__name__
             )
         else:
-            await write_ledger(self.store.record_recovery_gap, doc_id)
+            await self.io.write(self.store.record_recovery_gap, doc_id)
 
     async def _recover_document(self, doc_id: str):
         workspace = self.rag.workspace
@@ -576,28 +573,35 @@ class ConflictGovernance:
         # This token only protects copying evidence against a destructive job.
         # Neither an LLM call nor the wait for a human ever holds it.
         try:
-            admission = await acquire_enqueue_reservation(
-                status,
-                lock,
-                token=token,
-                reject_when=(
-                    ("destructive_busy", "Document deletion or clear in progress"),
-                    ("manual_freeze_requested", "Manual retry in progress"),
-                    ("scanning_exclusive", "Source scan in progress"),
-                ),
-                kind="knowledge_backfill",
-            )
-            if not admission.acquired:
+            while True:
+                admission = await acquire_enqueue_reservation(
+                    status,
+                    lock,
+                    token=token,
+                    reject_when=(
+                        ("destructive_busy", "Document deletion or clear in progress"),
+                        ("manual_freeze_requested", "Manual retry in progress"),
+                        ("scanning_exclusive", "Source scan in progress"),
+                    ),
+                    kind="knowledge_backfill",
+                )
+                if admission.acquired:
+                    break
+                if admission.fence == "scanning_exclusive":
+                    # Pause the sweep without holding a reservation. Recheck all
+                    # fences and reload the committed manifest after classification.
+                    await asyncio.sleep(1)
+                    continue
                 raise RuntimeError(
                     "Workspace temporarily unavailable for evidence backfill"
                 )
-            fence = await asyncio.to_thread(self.store.recovery_fence, doc_id)
+            fence = await self.io.run(self.store.recovery_fence, doc_id)
             row = await self.rag.doc_status.get_by_id_strict(doc_id)
             if not row or row.get("status") != DocStatus.PROCESSED:
                 return
             ids = list(dict.fromkeys(row.get("chunks_list") or []))
             expected = row.get("chunks_count")
-            if not await write_ledger(
+            if not await self.io.write(
                 self.store.declare_document, doc_id, max(len(ids), expected or 0)
             ):
                 return
@@ -639,7 +643,7 @@ class ConflictGovernance:
                 current.get(k) != row.get(k) for k in generation_fields
             ):
                 raise ValueError("Committed document changed during recovery")
-            await write_ledger(
+            await self.io.write(
                 self.store.enqueue,
                 doc_id,
                 row.get("file_path") or "",

@@ -38,7 +38,7 @@ async def test_writing_and_debate_select_models_independently(
     rag = SimpleNamespace(
         _role_llm_states={"extract": SimpleNamespace(wrapped=extract)}
     )
-    store = Mock(lease_seconds=120)
+    store = Mock(lease_seconds=120, postgres=None)
     service = ConflictGovernance(rag, store)
     topic = service.topic_history
     topic.auto_supplement = False

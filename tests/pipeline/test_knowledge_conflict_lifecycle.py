@@ -395,6 +395,41 @@ async def test_staged_graph_aliases_are_reused_for_only_their_source_chunk(
     assert claim["subject"] == alias
 
 
+async def test_scan_classification_defers_the_same_evidence_without_a_gap(
+    tmp_path, monkeypatch
+):
+    from lightrag.conflict_governance import service
+    from lightrag.kg.shared_storage import PipelineReservationResult
+
+    rag = make_rag(tmp_path, AsyncMock(return_value="[]"), True)
+    await rag.initialize_storages()
+    try:
+        svc = rag.conflict_governance
+        await svc.stop()
+        acquire = service.acquire_enqueue_reservation
+        attempts = []
+
+        async def during_scan(*args, **kwargs):
+            attempts.append(kwargs["token"])
+            if len(attempts) == 1:
+                return PipelineReservationResult(False, fence="scanning_exclusive")
+            return await acquire(*args, **kwargs)
+
+        monkeypatch.setattr(service, "acquire_enqueue_reservation", during_scan)
+        row = {"status": DocStatus.PROCESSED, "chunks_count": 1, "chunks_list": ["c"]}
+        monkeypatch.setattr(
+            rag.doc_status, "get_by_id_strict", AsyncMock(return_value=row)
+        )
+        monkeypatch.setattr(
+            rag.text_chunks, "get_by_ids", AsyncMock(return_value=[{"content": OLD}])
+        )
+        await asyncio.wait_for(svc._recover_one("doc"), 5)
+        assert svc.store.queued_chunk_ids("doc") == {"c"}
+        assert not svc.store.recovery_gaps()
+    finally:
+        await rag.finalize_storages()
+
+
 @pytest.mark.parametrize("cid", ["a-old", "a-new"])
 async def test_recovery_reconciles_complete_revised_document_after_failed_record(
     tmp_path, monkeypatch, cid

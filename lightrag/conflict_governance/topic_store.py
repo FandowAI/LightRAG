@@ -757,10 +757,17 @@ class TopicStoreMixin(GenerationStoreMixin):
                     "pool": pool,
                 },
             )
-            return [
-                dict(db.execute(_SOURCE + "WHERE c.id=?", (r[0],)).fetchone())
-                for r in rows
-            ]
+            ranked = [r[0] for r in rows]
+            if not ranked:
+                return []
+            sources = {
+                r["id"]: dict(r)
+                for r in db.execute(
+                    _SOURCE + "WHERE c.id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(ranked),),
+                )
+            }
+            return [sources[key] for key in ranked]
 
     def request_topic_generation(self, topic_id):
         with self._db(write=True) as db:

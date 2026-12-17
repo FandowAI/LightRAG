@@ -230,6 +230,9 @@ class _VectorPrefetch:
         self.timings = timings
         self.pending = {}
         self.task = None
+        # Start as soon as a provider batch is ready. A fixed 64-text gate
+        # delayed most short documents until after the last edge reducer.
+        self.threshold = min(64, max(1, getattr(cache, "batch_size", 64)))
 
     def offer(self, delta):
         for vectors in (delta.entity_vectors, delta.relation_vectors):
@@ -240,7 +243,7 @@ class _VectorPrefetch:
         if self.task and self.task.done():
             self.task.result()
             self.task = None
-        if len(self.pending) >= 64 and self.task is None:
+        if len(self.pending) >= self.threshold and self.task is None:
             self.task = asyncio.create_task(self._run())
 
     async def _run(self):
@@ -253,7 +256,7 @@ class _VectorPrefetch:
             self.warmed.update(rows)
             for text in rows:
                 self.pending.pop(text, None)
-            if len(self.pending) < 64:
+            if len(self.pending) < self.threshold:
                 break
 
     async def drain(self):
