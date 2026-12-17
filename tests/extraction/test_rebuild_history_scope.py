@@ -117,6 +117,33 @@ async def _boom_parse(**_kwargs):
 
 
 @pytest.mark.asyncio
+async def test_cached_json_rebuild_allows_heartbeat_before_last_chunk(monkeypatch):
+    chunks = [f"c{i}" for i in range(64)]
+    cache = {cid: [('{"entities":[],"relationships":[]}', 1)] for cid in chunks}
+
+    async def cached(*args, **kwargs):
+        return cache, {cid: {} for cid in chunks}
+
+    seen = []
+    heartbeat = []
+    parse = operate._rebuild_from_extraction_result
+
+    async def observe(**kwargs):
+        if not seen:
+            asyncio.get_running_loop().call_soon(lambda: heartbeat.append(len(seen)))
+        seen.append(kwargs["chunk_id"])
+        return await parse(**kwargs)
+
+    monkeypatch.setattr(operate, "_get_cached_extraction_results", cached)
+    monkeypatch.setattr(operate, "_rebuild_from_extraction_result", observe)
+    await rebuild_knowledge_from_chunks(
+        **_rebuild_kwargs(entities_to_rebuild={"ALICE": chunks})
+    )
+    assert seen == chunks
+    assert 0 < heartbeat[0] < len(chunks)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("case", "overrides", "failure_fragment"),
     [

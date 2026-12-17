@@ -1227,7 +1227,10 @@ async def rebuild_knowledge_from_chunks(
     chunk_entities = {}  # chunk_id -> {entity_name: [entity_data]}
     chunk_relationships = {}  # chunk_id -> {(src, tgt): [relationship_data]}
 
-    for chunk_id, results in cached_results.items():
+    for i, (chunk_id, results) in enumerate(cached_results.items()):
+        # A cached JSON parse with prefetched chunk data has no suspension
+        # point. Let worker heartbeats and lease renewals run during recovery.
+        await _cooperative_yield(i, every=8)
         try:
             # Handle multiple extraction results per chunk
             chunk_entities[chunk_id] = defaultdict(list)
