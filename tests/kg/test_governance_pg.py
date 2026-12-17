@@ -120,6 +120,44 @@ async def test_staging_can_progress_during_background_writer_backlog(ledger):
         await asyncio.gather(*backlog)
 
 
+def test_scoped_recall_round_trips_do_not_grow_per_issue(ledger, monkeypatch):
+    from psycopg import Connection
+
+    from tests.kg.test_scoped_issue_discovery import add_claim, identity, scoped_row
+
+    index = IssueIndex(ledger)
+    for i in range(13):
+        _, row, _ = add_claim(
+            ledger,
+            str(i),
+            f"曙光电站负责人为甲{i}。",
+            "曙光电站",
+            "负责人",
+            f"甲{i}",
+            payload=identity("曙光电站", f"甲{i}"),
+        )
+    index.index_claims(index.pending_claims())
+    query = scoped_row(index, row["id"])
+    calls = []
+    execute = Connection.execute
+
+    def count(conn, sql, *args, **kwargs):
+        calls.append(sql)
+        return execute(conn, sql, *args, **kwargs)
+
+    monkeypatch.setattr(Connection, "execute", count)
+    short = index.recall([query], {}, 1, scoped=True)
+    baseline = len(calls)
+    calls.clear()
+    full = index.recall([query], {}, 24, scoped=True)
+    assert short["other"] == full["other"][:1]
+    assert [i["examples"][0]["claim_id"] for i in full["other"]] == list(
+        range(12, 0, -1)
+    )
+    assert all(i["docs"] == i["members"] == 1 for i in full["other"])
+    assert len(calls) == baseline
+
+
 def test_candidate_context_is_loaded_in_rank_order_without_per_hit_reads(
     ledger, monkeypatch
 ):

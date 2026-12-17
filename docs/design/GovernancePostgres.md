@@ -60,6 +60,12 @@ exclusive fence. During a manual retry freeze or scan classification the
 evidence sweep waits without a reservation, then reacquires admission before
 reading that document. A scan can trigger both phases in sequence.
 
+Scoped recall fetches counts for all selected issues in one query and the
+matched examples in a second. Counts cover full membership. Examples must
+still belong to the same issue as in the initial shortlist, even if the
+issue was edited between statements. The original per-issue order and
+descending claim IDs are retained.
+
 The dialect adapter only handles the repository's static SQL. Changes to
 ledger schemas, triggers, SQLite-specific functions, JSON predicates or
 generated IDs must be checked on both backends. Existing PostgreSQL schemas

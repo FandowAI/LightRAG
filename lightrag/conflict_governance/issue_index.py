@@ -571,9 +571,7 @@ class IssueIndex(IssueReviewMixin):
         other = [i for i in _interleave_unique(by_claim.values()) if i not in own]
         cap = max(limit, 2 * len(current))
         selected = own + other[:cap]
-        summaries = {
-            i: self._summary(db, i, [], scoped_sources=sources[i]) for i in selected
-        }
+        summaries = self._scoped_summaries(db, selected, sources)
         return {
             "own": [summaries[i] for i in own],
             "other": [summaries[i] for i in other[:cap]],
@@ -593,7 +591,57 @@ class IssueIndex(IssueReviewMixin):
             )
 
     @staticmethod
-    def _summary(db, issue_id, exact=None, terms=(), *, scoped_sources=None):
+    def _scoped_summaries(db, selected, sources):
+        if not selected:
+            return {}
+        # Count every member, but fetch original passages only for the
+        # matched claims. Never transfer a hit if its membership changed.
+        summaries = dict.fromkeys(selected)
+        for row in db.execute(
+            """SELECT i.id,i.title,i.kind,i.status,i.promoted_topic,
+                      count(j.id) AS members,count(DISTINCT j.doc_id) AS docs
+               FROM json_each(?) ids JOIN issue_candidates i ON i.id=ids.value
+               LEFT JOIN issue_members m ON m.issue_id=i.id
+               LEFT JOIN claims c ON c.id=m.claim_id LEFT JOIN jobs j ON j.id=c.job_id
+               GROUP BY i.id,i.title,i.kind,i.status,i.promoted_topic""",
+            (json.dumps(selected),),
+        ):
+            summaries[row["id"]] = dict(row, examples=[])
+        claims = [cid for issue in selected for cid in sources[issue]]
+        for row in db.execute(
+            """SELECT m.issue_id,c.id,c.subject,c.predicate,c.value,c.scope,c.quote,j.file_path,
+                      CASE WHEN o.confirmed=1 THEN o.object_id END AS canonical_subject
+               FROM json_each(?) ids JOIN claims c ON c.id=ids.value
+               JOIN issue_members m ON m.claim_id=c.id JOIN jobs j ON j.id=c.job_id
+               JOIN issue_claim_objects o ON o.claim_id=c.id ORDER BY c.id DESC""",
+            (json.dumps(claims),),
+        ):
+            issue = row["issue_id"]
+            summary = summaries.get(issue)
+            if summary is not None and row["id"] in sources[issue]:
+                summary["examples"].append(
+                    IssueIndex._example(row, True, row["canonical_subject"])
+                )
+        return summaries
+
+    @staticmethod
+    def _example(row, include_value, canonical_subject=None):
+        example = {
+            "claim_id": row["id"],
+            "quote": _clip(row["quote"], MAX_EXAMPLE_QUOTE),
+            "subject": _clip(row["subject"], MAX_EXAMPLE_FIELD),
+            "predicate": _clip(row["predicate"], MAX_EXAMPLE_FIELD),
+            "scope": _clip(row["scope"], 140),
+            "file": _clip(row["file_path"], 140),
+        }
+        if canonical_subject:
+            example["_canonical_subject"] = canonical_subject
+        if include_value:
+            example["value"] = _clip(row["value"], 160)
+        return example
+
+    @staticmethod
+    def _summary(db, issue_id, exact=None, terms=()):
         row = db.execute(
             "SELECT id,title,kind,status,promoted_topic FROM issue_candidates WHERE id=?",
             (issue_id,),
@@ -610,21 +658,10 @@ class IssueIndex(IssueReviewMixin):
         source_sql = """SELECT c.id,c.subject,c.predicate,c.value,c.scope,c.quote,j.doc_id,j.file_path
             FROM issue_members m JOIN claims c ON c.id=m.claim_id
                JOIN jobs j ON j.id=c.job_id WHERE m.issue_id=?"""
-        if scoped_sources is not None:
-            sources = db.execute(
-                """SELECT c.id,c.subject,c.predicate,c.value,c.scope,c.quote,j.doc_id,j.file_path,
-                          CASE WHEN o.confirmed=1 THEN o.object_id END AS canonical_subject
-                   FROM json_each(?) ids JOIN claims c ON c.id=ids.value
-                   JOIN issue_members m ON m.claim_id=c.id AND m.issue_id=?
-                   JOIN jobs j ON j.id=c.job_id
-                   JOIN issue_claim_objects o ON o.claim_id=c.id ORDER BY c.id DESC""",
-                (json.dumps(list(scoped_sources)), issue_id),
-            ).fetchall()
-        else:
-            sources = db.execute(
-                source_sql + " ORDER BY m.claim_id DESC LIMIT 8", (issue_id,)
-            ).fetchall()
-        if scoped_sources is None and exact is not None and members > 8:
+        sources = db.execute(
+            source_sql + " ORDER BY m.claim_id DESC LIMIT 8", (issue_id,)
+        ).fetchall()
+        if exact is not None and members > 8:
             # Preserve the original proposal as well as later decisions. Also
             # look up the actual matching member, even in a long-lived issue.
             matches = db.execute(
@@ -651,26 +688,7 @@ class IssueIndex(IssueReviewMixin):
                 continue
             seen_claims.add(example["id"])
             seen_docs.add(example["doc_id"])
-            examples.append(
-                {
-                    "claim_id": example["id"],
-                    "quote": _clip(example["quote"], MAX_EXAMPLE_QUOTE),
-                    "subject": _clip(example["subject"], MAX_EXAMPLE_FIELD),
-                    "predicate": _clip(example["predicate"], MAX_EXAMPLE_FIELD),
-                    "scope": _clip(example["scope"], 140),
-                    "file": _clip(example["file_path"], 140),
-                    **(
-                        {"_canonical_subject": example["canonical_subject"]}
-                        if scoped_sources is not None and example["canonical_subject"]
-                        else {}
-                    ),
-                    **(
-                        {"value": _clip(example["value"], 160)}
-                        if exact is not None
-                        else {}
-                    ),
-                }
-            )
+            examples.append(IssueIndex._example(example, exact is not None))
             if exact is None and len(examples) == MAX_EXAMPLES:
                 break
         return {
