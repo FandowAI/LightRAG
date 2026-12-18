@@ -16,7 +16,7 @@ from lightrag.utils import get_env_value, logger
 _LIMITERS = WeakValueDictionary()
 LOCAL_BASE = "http://127.0.0.1:29733/v1"
 LOCAL_MODEL = "qwen38-flash-next-29733"
-PROBE_INTERVAL = 15
+PROBE_INTERVAL = 300
 _thinking = ContextVar("governance_thinking", default=False)
 _stage = ContextVar("governance_stage", default="rewrite")
 stage_metrics = ContextVar("governance_stage_metrics", default=None)
@@ -289,6 +289,9 @@ class GovernanceCompletion:
             self._probe_lock = asyncio.Lock()
             self._available = False
             self._epoch = 0
+            self._health_until = 0.0
+            self._retry_at = 0.0
+            self._last_outage = -1
             self._request = self._local_request
             logger.info("Local hybrid governance ready: 29733, initial=96 maximum=128")
             return
@@ -366,6 +369,9 @@ class GovernanceCompletion:
 
         async with self._probe_lock:
             while not self._available:
+                delay = self._retry_at - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
                 try:
                     async with self._slots.reserve(False):
                         await asyncio.wait_for(probe_local(), 45)
@@ -377,16 +383,58 @@ class GovernanceCompletion:
                     IndexError,
                     TypeError,
                 ) as exc:
+                    self._last_outage = self._epoch
+                    self._retry_at = time.monotonic() + PROBE_INTERVAL
                     logger.warning(
-                        "Local governance waiting on 29733 (%s)", type(exc).__name__
+                        "Local governance waiting on 29733 (%s); retry in %ss",
+                        type(exc).__name__,
+                        PROBE_INTERVAL,
                     )
-                    await asyncio.sleep(PROBE_INTERVAL)
                 else:
                     self._epoch += 1
                     self._available = True
                     logger.info(
                         "Local governance inference verified; resuming on 29733"
                     )
+
+    async def _check_failure(self, client, epoch, exc):
+        """A slow generation alone is not evidence that the service went away."""
+        import httpx
+
+        status = (
+            exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        )
+        async with self._probe_lock:
+            if epoch != self._epoch or not self._available:
+                return
+            # Coalesce bursts of slow requests, but never mask a refused
+            # connection or a missing endpoint with a previous health result.
+            hard_failure = isinstance(exc, httpx.ConnectError) or status in (
+                404,
+                502,
+                503,
+            )
+            if not hard_failure and time.monotonic() < self._health_until:
+                return
+            self._slots.observe(False)
+            if not hard_failure:
+                self._health_until = time.monotonic() + 10
+                if status == 429:
+                    return
+                try:
+                    health = await client.get(
+                        "http://127.0.0.1:29733/health", timeout=5
+                    )
+                    health.raise_for_status()
+                except httpx.HTTPError:
+                    pass
+                else:
+                    return
+            self._available = False
+            self._health_until = 0.0
+            logger.warning(
+                "Local governance checking 29733 after %s", type(exc).__name__
+            )
 
     async def _local_request(self, prompt, *, thinking, max_tokens, timeout):
         import httpx
@@ -437,15 +485,11 @@ class GovernanceCompletion:
                         and exc.response.status_code not in (404, 429)
                     ):
                         raise
-                    # Late errors from the old service must not close a new epoch.
-                    if epoch == self._epoch and self._available:
-                        self._available = False
-                        self._slots.observe(False)
-                        logger.warning(
-                            "Local governance paused on transport failure (%s)",
-                            type(exc).__name__,
-                        )
+                    await self._check_failure(client, epoch, exc)
                     await self.wait_ready()
+                    if epoch <= self._last_outage:
+                        # Downtime must not consume the job's retry budget.
+                        continue
                     if attempt == 3:
                         raise
                     await asyncio.sleep(2**attempt)

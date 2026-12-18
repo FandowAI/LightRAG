@@ -11,6 +11,62 @@ pytestmark = pytest.mark.offline
 
 
 @pytest.mark.asyncio
+async def test_offline_probe_is_shared_and_waits_five_minutes(monkeypatch):
+    monkeypatch.setenv("KNOWLEDGE_LOCAL_GOVERNANCE", "true")
+    model = llm.GovernanceCompletion()
+    delays = []
+    probe = AsyncMock(
+        side_effect=[httpx.ConnectError("down"), httpx.ConnectError("down"), None]
+    )
+    monkeypatch.setattr(llm, "probe_local", probe)
+
+    async def sleep(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    await asyncio.gather(*(model.wait_ready() for _ in range(20)))
+    assert delays == pytest.approx([300, 300], abs=0.1)
+    assert probe.await_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 500, "slow"])
+async def test_busy_server_does_not_pause_other_jobs(monkeypatch, status):
+    monkeypatch.setenv("KNOWLEDGE_LOCAL_GOVERNANCE", "true")
+    model = llm.GovernanceCompletion()
+    probe = AsyncMock()
+    monkeypatch.setattr(llm, "probe_local", probe)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+    async def get(self, url, **kwargs):
+        return httpx.Response(
+            200,
+            request=httpx.Request("GET", url),
+            json={"data": [{"id": llm.LOCAL_MODEL}]},
+        )
+
+    attempts = []
+
+    async def post(self, url, **kwargs):
+        attempts.append(1)
+        if len(attempts) == 1 and status == "slow":
+            raise httpx.ReadTimeout("long generation")
+        return httpx.Response(
+            status if len(attempts) == 1 else 200,
+            request=httpx.Request("POST", url),
+            json={
+                "choices": [{"finish_reason": "stop", "message": {"content": "done"}}]
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    assert await model.complete("job") == "done"
+    assert probe.await_count == 1
+    assert len(attempts) == 2
+
+
+@pytest.mark.asyncio
 async def test_local_gate_recovers_after_checkpoint_swap_only_after_real_inference(
     monkeypatch,
 ):
