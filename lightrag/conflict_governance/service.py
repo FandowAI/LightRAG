@@ -20,7 +20,7 @@ from .detection import extract_claims
 from .graph_recall import source_neighbors
 from .issue_index import valid_cosine
 from .lifecycle import EvidenceNotReady, LedgerIO
-from .llm import structured_options
+from .llm import measured, structured_options
 from .source_inventory import attach_subject_aliases
 from .store import GovernanceStore
 from .topic_service import TopicHistoryService
@@ -179,6 +179,7 @@ class ConflictGovernance:
                     # A previous worker may have exited after saving the discussion
                     # but before applying it. This operation uses only local evidence.
                     await self.io.run(self.store.reconcile_debates)
+                await self.topic_history.governance_model.wait_ready()
                 job = await self._take_debate()
                 if job:
                     await self._process_debate(*job)
@@ -220,7 +221,7 @@ class ConflictGovernance:
             from functools import partial
 
             complete = partial(model.complete, thinking=True)
-        discussion = asyncio.create_task(run_debate(case, complete))
+        discussion = asyncio.create_task(measured("debate")(run_debate)(case, complete))
         try:
             while not discussion.done():
                 done, _ = await asyncio.wait(
@@ -450,6 +451,7 @@ class ConflictGovernance:
         while True:
             self._wake.clear()
             try:
+                await self.topic_history.governance_model.wait_ready()
                 job = await self.io.run(self.store.take_job)
                 if job:
                     try:
@@ -472,6 +474,7 @@ class ConflictGovernance:
             except asyncio.TimeoutError:
                 pass
 
+    @measured("claims")
     async def _process_job(self, job):
         detection = asyncio.create_task(self._detect(job))
         try:

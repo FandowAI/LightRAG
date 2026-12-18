@@ -3,11 +3,14 @@
 import asyncio
 import hashlib
 import os
+import time
 from contextvars import copy_context
 from functools import partial
 from pathlib import Path
 
 from lightrag.kg.shared_storage import run_to_completion
+
+from .llm import stage_metrics
 
 
 class EvidenceNotReady(RuntimeError):
@@ -21,9 +24,38 @@ class LedgerIO:
         self.pg = getattr(store, "postgres", None)
 
     async def _dispatch(self, executor, method, *args, **kwargs):
-        if executor is None:
-            return await asyncio.to_thread(method, *args, **kwargs)
         call = partial(method, *args, **kwargs)
+        stats = stage_metrics.get()
+        if stats is None:
+            return await self._submit(executor, call)
+        queued = time.monotonic()
+        timings = []
+
+        def timed():
+            timings.append(time.monotonic())
+            try:
+                return call()
+            finally:
+                timings.append(time.monotonic())
+
+        try:
+            return await self._submit(executor, timed)
+        except Exception as exc:
+            stats["ledger_errors"][type(exc).__name__] += 1
+            raise
+        finally:
+            # Aggregate only on the event loop. Cancelled reads can outlive
+            # their caller, in which case we don't have a complete timing.
+            if len(timings) == 2:
+                start, end = timings
+                stats["ledger_calls"] += 1
+                stats["ledger_wait_ms"] += round((start - queued) * 1000, 2)
+                stats["ledger_work_ms"] += round((end - start) * 1000, 2)
+
+    @staticmethod
+    async def _submit(executor, call):
+        if executor is None:
+            return await asyncio.to_thread(call)
         return await asyncio.get_running_loop().run_in_executor(
             executor, copy_context().run, call
         )
