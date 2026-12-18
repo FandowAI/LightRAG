@@ -10,6 +10,7 @@ from typing import Callable
 
 import numpy as np
 from openai import APIConnectionError, InternalServerError
+from tenacity import RetryError
 
 from lightrag.utils import EmbeddingFunc, logger
 
@@ -125,17 +126,22 @@ class EmbeddingPool:
                 return vectors
             except Exception as exc:
                 server.failures += 1
+                # openai_embed wraps exhausted provider retries in RetryError.
+                # Classify only its final failure; preserve the original traceback.
+                failure = exc
+                if isinstance(exc, RetryError) and exc.last_attempt.failed:
+                    failure = exc.last_attempt.exception()
                 # Local quota refusals, bad inputs and corrupt vectors must
                 # surface to the caller, never be replayed on another server.
                 if not isinstance(
-                    exc, (APIConnectionError, InternalServerError, TimeoutError)
+                    failure, (APIConnectionError, InternalServerError, TimeoutError)
                 ):
                     raise
                 server.retry_at = monotonic() + 30
                 logger.warning(
                     "Embedding %s temporarily unavailable: %s",
                     server.name,
-                    type(exc).__name__,
+                    type(failure).__name__,
                 )
                 if failed is not None:
                     raise

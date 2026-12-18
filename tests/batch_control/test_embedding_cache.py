@@ -284,6 +284,82 @@ async def test_transient_outage_retries_only_the_failed_batch_and_skips_unhealth
     assert pool.stats()["replica"]["completed"] == 2
 
 
+async def test_exhausted_openai_502_replays_batch_on_replica_and_cools_primary(
+    monkeypatch,
+):
+    import httpx
+    from tenacity import wait_none
+
+    from lightrag.batch_control.embedding_pool import EmbeddingPool
+    from lightrag.llm.openai import openai_embed
+
+    async def bad_gateway(client, request):
+        return httpx.Response(502, request=request, text="<html>Bad Gateway</html>")
+
+    monkeypatch.setattr(httpx.AsyncClient, "_send_single_request", bad_gateway)
+    embed = openai_embed.func.retry_with(wait=wait_none())
+
+    async def primary(texts, **kwargs):
+        return await embed(
+            texts, api_key="test", base_url="http://primary.test/v1", **kwargs
+        )
+
+    async def replica(texts, context):
+        return [[ord(t), int(context == "query")] for t in texts]
+
+    pool = EmbeddingPool(primary, replica, 1, 1, 2)
+    result = await pool.embed(["B", "A"], context="query")
+    assert result.tolist() == [[66, 1], [65, 1]]
+    assert pool.stats()["primary"]["cooling_down"]
+    await pool.embed(["C"], context="document")
+    await pool.embed(["D"], context="document")
+    assert pool.stats()["primary"]["failures"] == 1
+    assert pool.stats()["replica"]["completed"] == 3
+
+
+async def test_exhausted_quota_error_does_not_switch_embedding_routes():
+    import httpx
+    from openai import RateLimitError
+    from tenacity import RetryError, retry, stop_after_attempt
+
+    from lightrag.batch_control.embedding_pool import EmbeddingPool
+
+    @retry(stop=stop_after_attempt(1))
+    async def limited(texts):
+        request = httpx.Request("POST", "http://primary.test/v1/embeddings")
+        raise RateLimitError(
+            "quota", response=httpx.Response(429, request=request), body=None
+        )
+
+    async def replica(texts):
+        return [[1, 2]]
+
+    pool = EmbeddingPool(limited, replica, 1, 1, 2)
+    with pytest.raises(RetryError) as error:
+        await pool.embed(["A"])
+    assert isinstance(error.value.last_attempt.exception(), RateLimitError)
+    assert not pool.stats()["primary"]["cooling_down"]
+    assert pool.stats()["replica"]["completed"] == 0
+
+
+async def test_both_embedding_routes_exhausted_propagates_second_error():
+    from tenacity import RetryError, retry, stop_after_attempt
+
+    from lightrag.batch_control.embedding_pool import EmbeddingPool
+
+    @retry(stop=stop_after_attempt(1))
+    async def timeout(texts):
+        raise TimeoutError
+
+    pool = EmbeddingPool(timeout, timeout, 1, 1, 2)
+    with pytest.raises(RetryError):
+        await asyncio.wait_for(pool.embed(["A"]), 2)
+    for server in pool.stats().values():
+        assert server["failures"] == 1
+        assert server["cooling_down"]
+        assert server["running"] == 0
+
+
 @pytest.mark.parametrize("vectors", [[[1]], [[float("nan"), 1]], [[0, 1]]])
 async def test_pool_refuses_incompatible_space_even_with_matching_dimensions(vectors):
     from lightrag.batch_control.embedding_pool import EmbeddingPool
