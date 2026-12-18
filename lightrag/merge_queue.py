@@ -39,7 +39,6 @@ class MergeQueue(asyncio.Queue):
     def __init__(self, capacity, *, rolling=False):
         super().__init__(maxsize=capacity)
         self.active = Counter()
-        self.demand = Counter()
         self.large_active = 0
         self.hot = Counter()
         self.high = max(1, capacity * 3 // 5) if rolling else capacity
@@ -67,29 +66,21 @@ class MergeQueue(asyncio.Queue):
             except asyncio.TimeoutError:
                 pass
 
-    def _put(self, item):
-        super()._put(item)
-        self.demand.update(item.names)
-
     def _get(self):
         oldest = self._queue[0]
         if self.active and oldest.bypassed < 8:
-            # Leave the oldest ticket a clear path as its blockers finish.
-            # Otherwise even a disjoint bypass can introduce a new blocker
-            # just before the fairness limit forces it into the running set.
-            protected = oldest.names if oldest.bypassed else frozenset()
+            now = time.monotonic()
 
             def cost(ticket):
                 risk = sum(
-                    self.active[n] * (self.demand[n].bit_length() + self.hot[n])
+                    self.active[n] * (1 + self.hot[n])
                     for n in ticket.names
                     if n in self.active
                 )
-                extend = ticket is not oldest and not protected.isdisjoint(ticket.names)
                 # A soft share: fill up to two long slots, then lend either
                 # class all spare capacity. Age breaks ties within a class.
                 mismatch = ticket.large != (self.large_active < 2)
-                return risk, extend, mismatch, ticket.queued
+                return risk, mismatch, -(now - ticket.queued)
 
             best = min(self._queue, key=cost)
             if best is not oldest:
@@ -97,10 +88,6 @@ class MergeQueue(asyncio.Queue):
                 self._queue.remove(best)
                 self._queue.appendleft(best)
         item = super()._get()
-        for name in item.names:
-            self.demand[name] -= 1
-            if not self.demand[name]:
-                del self.demand[name]
         if self.qsize() <= self.low:
             self.room.set()
         self.large_active += item.large

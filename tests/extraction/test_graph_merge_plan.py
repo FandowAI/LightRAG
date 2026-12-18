@@ -388,7 +388,7 @@ async def test_sparse_retry_schedules_only_dirty_dependencies(worker, monkeypatc
 
 
 @pytest.mark.parametrize("refed", [False, True])
-async def test_keep_hotspot_rebases_only_fresh_sources(worker, refed):
+async def test_keep_hotspot_revalidates_concurrent_tracking_changes(worker, refed):
     import json
 
     manager, graph, opts = worker
@@ -423,7 +423,7 @@ async def test_keep_hotspot_rebases_only_fresh_sources(worker, refed):
     assert json.loads(node["entity_resolution_aliases"])[0]["name"] == "Al"
     assert ("new evidence" in node["description"]) is refed
     assert graph.edges["ALICE", "BOB"]["source_id"] == "edge"
-    assert validations == (3 if refed else 2)
+    assert validations == 3
 
 
 async def test_hot_followers_refresh_in_turn_instead_of_racing(worker, monkeypatch):
@@ -467,7 +467,7 @@ async def test_hot_followers_refresh_in_turn_instead_of_racing(worker, monkeypat
     assert not manager._preparing
 
 
-async def test_identical_summary_is_shared_and_survives_one_cancelled_merge(
+async def test_identical_summary_cancellation_is_local_to_one_document(
     worker, monkeypatch
 ):
     manager, graph, opts = worker
@@ -509,7 +509,7 @@ async def test_identical_summary_is_shared_and_survives_one_cancelled_merge(
     finally:
         release.set()
         await asyncio.wait_for(second, 2)
-    assert len(calls) == 1
+    assert len(calls) == 2
     assert graph.nodes["A"]["description"] == "combined"
     assert opts["entity_chunks_storage"].data["A"]["chunk_ids"] == ["original", "kept"]
 
@@ -586,6 +586,42 @@ async def test_reserved_name_waits_but_independent_reducer_runs(worker, monkeypa
         await asyncio.gather(first, second)
     assert sorted(seen) == ["HOT", "HOT2"]
     assert opts["entity_chunks_storage"].data["HOT"]["chunk_ids"] == ["first", "second"]
+
+
+async def test_slow_peer_does_not_hold_first_or_retry_for_a_model_round(
+    worker, monkeypatch
+):
+    from lightrag import graph_merge_plan
+
+    manager, graph, opts = worker
+    manager.reserve_plans = True
+    clock = 0
+    validations = 0
+
+    async def resolve(rows):
+        nonlocal validations
+        validations += 1
+        if validations == 2:
+            graph.nodes["A"] = {**_node_dp("A", "peer"), "entity_id": "A"}
+        return rows, []
+
+    async def advance_clock(_):
+        nonlocal clock
+        clock += 21
+
+    manager.resolve = resolve
+    monkeypatch.setattr(graph_merge_plan, "perf_counter", lambda: clock)
+    monkeypatch.setattr(manager, "_check_cancel", advance_clock)
+    async with graph_merge_plan._planning_names(manager) as reserve:
+        reserve(["A"])
+        result = await asyncio.wait_for(
+            manager.merge(
+                [({"A": [_node_dp("A", "next")]}, {})], doc_id="next", **opts
+            ),
+            3.5,
+        )
+    assert result["timings_seconds"]["peer_timeouts"] == 2
+    assert opts["entity_chunks_storage"].data["A"]["chunk_ids"] == ["peer", "next"]
 
 
 async def test_vectors_overlap_slow_reducers_and_finish_before_anchors(

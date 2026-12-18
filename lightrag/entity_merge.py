@@ -101,7 +101,6 @@ class EntityMergeManager:
         self._identity_changed = asyncio.Condition()
         self._publishing = {}
         self._preparing = {}
-        self._summary_flights = {}
         self._candidate_limit = asyncio.Semaphore(4)
         self._candidate_view = ContextVar("name_candidates", default=None)
         self._candidate_epoch = 0
