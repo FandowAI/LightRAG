@@ -983,6 +983,7 @@ class TopicHistoryService:
                         await asyncio.sleep(1)
                         continue
                 self.discovery_wake.clear()
+                await self.governance_model.wait_ready()
                 if backfill and loop.time() >= next_scan:
                     progressed = await self.backfill_issues()
                     next_scan = loop.time() + (0.5 if progressed else 30)
@@ -1104,6 +1105,7 @@ class TopicHistoryService:
     async def run(self):
         while True:
             try:
+                await self.governance_model.wait_ready()
                 job = await self._poll_draft()
                 if job:
                     topic, token = job

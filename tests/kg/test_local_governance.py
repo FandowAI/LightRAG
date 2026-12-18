@@ -1,11 +1,86 @@
 import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import pytest
+import httpx
 
 from lightrag.conflict_governance import llm
 
 pytestmark = pytest.mark.offline
+
+
+@pytest.mark.asyncio
+async def test_local_gate_recovers_after_checkpoint_swap_only_after_real_inference(
+    monkeypatch,
+):
+    monkeypatch.setenv("KNOWLEDGE_LOCAL_GOVERNANCE", "true")
+    model = llm.GovernanceCompletion()
+    alias = "qwen38-flash-next-29733"
+    probes = []
+    business = []
+
+    async def get(self, url):
+        assert url == "http://127.0.0.1:29733/v1/models"
+        return httpx.Response(
+            200,
+            request=httpx.Request("GET", url),
+            json={"data": [{"id": alias, "root": "/new/checkpoint"}]},
+        )
+
+    async def post(self, url, *, json, headers):
+        assert (
+            url == "http://127.0.0.1:29733/v1/chat/completions"
+            and json["model"] == alias
+        )
+        if json["messages"][0]["content"] == "job":
+            business.append(len(probes))
+            if len(business) == 1:
+                raise httpx.ConnectError("offline")
+            content = "done"
+        else:
+            probes.append(1)
+            content = "bad" if len(probes) == 2 else "OK"
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", url),
+            json={
+                "choices": [{"finish_reason": "stop", "message": {"content": content}}]
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(llm, "PROBE_INTERVAL", 0.01)
+    await asyncio.gather(*(model.wait_ready() for _ in range(24)))
+    assert len(probes) == 1
+    assert await asyncio.wait_for(model.complete("job"), 3) == "done"
+    assert business == [1, 3] and not sum(model._slots.active)
+
+
+@pytest.mark.asyncio
+async def test_wrong_alias_blocks_leasing_and_wait_is_cancellable(monkeypatch):
+    monkeypatch.setenv("KNOWLEDGE_LOCAL_GOVERNANCE", "true")
+    model = llm.GovernanceCompletion()
+    checked = asyncio.Event()
+
+    async def get(self, url):
+        checked.set()
+        return httpx.Response(
+            200, request=httpx.Request("GET", url), json={"data": [{"id": "other"}]}
+        )
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("wrong alias must not receive a request")
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    monkeypatch.setattr(httpx.AsyncClient, "post", unexpected)
+    task = asyncio.create_task(model.wait_ready())
+    await asyncio.wait_for(checked.wait(), 1)
+    assert not task.done()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
 
 @pytest.mark.asyncio
@@ -66,7 +141,7 @@ async def test_slots_release_on_cancellation():
 
 @pytest.mark.asyncio
 async def test_local_never_returns_truncated_content_or_reasoning(monkeypatch):
-    import httpx
+    monkeypatch.setattr(llm, "probe_local", AsyncMock())
 
     monkeypatch.setenv("KNOWLEDGE_LOCAL_GOVERNANCE", "true")
     calls = []
@@ -127,7 +202,7 @@ async def test_borrowed_slots_return_to_underrepresented_stage_without_preemptio
 
 @pytest.mark.asyncio
 async def test_stage_metrics_keep_retry_usage_separate_and_redact(monkeypatch):
-    import httpx
+    monkeypatch.setattr(llm, "probe_local", AsyncMock())
 
     monkeypatch.setenv("KNOWLEDGE_LOCAL_GOVERNANCE", "true")
     records = []

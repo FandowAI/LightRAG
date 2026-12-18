@@ -14,6 +14,9 @@ from weakref import WeakValueDictionary
 from lightrag.utils import get_env_value, logger
 
 _LIMITERS = WeakValueDictionary()
+LOCAL_BASE = "http://127.0.0.1:29733/v1"
+LOCAL_MODEL = "qwen38-flash-next-29733"
+PROBE_INTERVAL = 15
 _thinking = ContextVar("governance_thinking", default=False)
 _stage = ContextVar("governance_stage", default="rewrite")
 stage_metrics = ContextVar("governance_stage_metrics", default=None)
@@ -234,6 +237,35 @@ class _BailianSlots:
         return delay
 
 
+async def probe_local():
+    """Verify the serving contract without depending on the checkpoint path."""
+    import httpx
+
+    async with httpx.AsyncClient(trust_env=False, timeout=30) as client:
+        models = await client.get(LOCAL_BASE + "/models")
+        models.raise_for_status()
+        if not any(m["id"] == LOCAL_MODEL for m in models.json()["data"]):
+            raise ValueError("Local alias unavailable")
+        response = await client.post(
+            LOCAL_BASE + "/chat/completions",
+            headers={"Authorization": "Bearer EMPTY"},
+            json={
+                "model": LOCAL_MODEL,
+                "messages": [{"role": "user", "content": "Reply only OK"}],
+                "temperature": 0,
+                "max_tokens": 12,
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+        )
+        response.raise_for_status()
+        choice = response.json()["choices"][0]
+        if (
+            choice["finish_reason"] != "stop"
+            or str(choice["message"]["content"]).strip() != "OK"
+        ):
+            raise ValueError("Local inference check failed")
+
+
 class GovernanceCompletion:
     def __init__(self):
         self.local = get_env_value("KNOWLEDGE_LOCAL_GOVERNANCE", False, bool)
@@ -254,6 +286,9 @@ class GovernanceCompletion:
                 return
             self.concurrency = 128
             self._slots = LocalSlots()
+            self._probe_lock = asyncio.Lock()
+            self._available = False
+            self._epoch = 0
             self._request = self._local_request
             logger.info("Local hybrid governance ready: 29733, initial=96 maximum=128")
             return
@@ -323,11 +358,41 @@ class GovernanceCompletion:
         finally:
             _thinking.reset(token)
 
+    async def wait_ready(self):
+        """One cancellable probe loop shared by all background consumers."""
+        if not self.local or self.paused or self._available:
+            return
+        import httpx
+
+        async with self._probe_lock:
+            while not self._available:
+                try:
+                    async with self._slots.reserve(False):
+                        await asyncio.wait_for(probe_local(), 45)
+                except (
+                    httpx.HTTPError,
+                    asyncio.TimeoutError,
+                    ValueError,
+                    KeyError,
+                    IndexError,
+                    TypeError,
+                ) as exc:
+                    logger.warning(
+                        "Local governance waiting on 29733 (%s)", type(exc).__name__
+                    )
+                    await asyncio.sleep(PROBE_INTERVAL)
+                else:
+                    self._epoch += 1
+                    self._available = True
+                    logger.info(
+                        "Local governance inference verified; resuming on 29733"
+                    )
+
     async def _local_request(self, prompt, *, thinking, max_tokens, timeout):
         import httpx
 
         payload = dict(
-            model="qwen38-flash-next-29733",
+            model=LOCAL_MODEL,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.6,
             top_p=0.95,
@@ -335,10 +400,15 @@ class GovernanceCompletion:
             chat_template_kwargs={"enable_thinking": thinking},
         )
         async with httpx.AsyncClient(trust_env=False, timeout=timeout) as client:
-            for attempt in range(4):
+            attempt = 0
+            while True:
+                await self.wait_ready()
                 try:
                     start = time.monotonic()
                     async with self._slots.reserve(thinking, _stage.get()):
+                        if not self._available:
+                            continue
+                        epoch = self._epoch
                         with _metric(
                             "call",
                             thinking=thinking,
@@ -349,7 +419,7 @@ class GovernanceCompletion:
                             waiting=len(self._slots.waiting),
                         ) as stats:
                             response = await client.post(
-                                "http://127.0.0.1:29733/v1/chat/completions",
+                                LOCAL_BASE + "/chat/completions",
                                 json=payload,
                                 headers={"Authorization": "Bearer EMPTY"},
                             )
@@ -364,13 +434,22 @@ class GovernanceCompletion:
                     if (
                         isinstance(exc, httpx.HTTPStatusError)
                         and exc.response.status_code < 500
-                        and exc.response.status_code != 429
+                        and exc.response.status_code not in (404, 429)
                     ):
                         raise
-                    self._slots.observe(False)
+                    # Late errors from the old service must not close a new epoch.
+                    if epoch == self._epoch and self._available:
+                        self._available = False
+                        self._slots.observe(False)
+                        logger.warning(
+                            "Local governance paused on transport failure (%s)",
+                            type(exc).__name__,
+                        )
+                    await self.wait_ready()
                     if attempt == 3:
                         raise
                     await asyncio.sleep(2**attempt)
+                    attempt += 1
 
     def _local_content(self, obj, stats):
         usage = obj.get("usage") or {}

@@ -1,5 +1,16 @@
 # Local governance throughput
 
+The local route is bound to `http://127.0.0.1:29733/v1` and the serving
+alias `qwen38-flash-next-29733`, not the checkpoint directory. At startup
+and after a transport error, 404, 429 or server failure, one consumer
+checks the alias and makes a short non-thinking inference. A failed check
+is retried after 15 seconds. Other consumers wait before taking more
+leases; in-flight background jobs continue renewing while waiting for
+recovery. A late failure from a previous service epoch cannot close a
+freshly verified route. No provider credentials or paid backup are used.
+The explicit operator flag `local_paused` still disables the workers;
+leave it false for automatic recovery.
+
 Only `KNOWLEDGE_LOCAL_GOVERNANCE` enables the local scheduler and stage logs.
 The PostgreSQL topic pipeline uses up to twice the configured `topic_workers`
 (maximum 160 leases) to overlap retrieval and publication with generation.

@@ -179,6 +179,7 @@ class ConflictGovernance:
                     # A previous worker may have exited after saving the discussion
                     # but before applying it. This operation uses only local evidence.
                     await self.io.run(self.store.reconcile_debates)
+                await self.topic_history.governance_model.wait_ready()
                 job = await self._take_debate()
                 if job:
                     await self._process_debate(*job)
@@ -450,6 +451,7 @@ class ConflictGovernance:
         while True:
             self._wake.clear()
             try:
+                await self.topic_history.governance_model.wait_ready()
                 job = await self.io.run(self.store.take_job)
                 if job:
                     try:
