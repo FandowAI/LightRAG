@@ -31,6 +31,7 @@ from lightrag.operate import (
 from lightrag.utils import compute_mdhash_id, logger
 
 _GRAPH_READ_BATCH_SIZE = 512
+_RETRY_GRACE_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -206,51 +207,86 @@ class EntityMergeManager:
                 yield
 
     @asynccontextmanager
-    async def publication_turn(self, names, timings, options=None):
+    async def publication_turn(self, names, timings, options=None, *, preparing=None):
         """Serialize overlapping publications, never unrelated preparations.
 
         Grant the oldest runnable sets atomically, before taking any writer
         lock. A ticket waiting for A lends B to up to eight later publishers
-        before reserving its own keys to guarantee progress.
+        before reserving its own keys to guarantee progress. A slow retry
+        can lend stable keys during preparation. Await the yielded function
+        before taking writer locks to reclaim the full publication set.
         """
-        started = perf_counter()
-        ticket = asyncio.get_running_loop().create_future()
+        ticket = asyncio.Event()
+        full = frozenset(names)
+        contested = full.intersection(preparing) if preparing else full
+        timer = None
         turns = self._publication_turns
 
         def grant_ready():
             busy = set()
-            for future, (keys, _) in turns.items():
-                if future.done():
+            for event, (keys, _) in turns.items():
+                if event.is_set():
                     busy.update(keys)
             waiting = []
-            for future, (keys, passes) in turns.items():
-                if future.done():
+            for event, (keys, passes) in turns.items():
+                if event.is_set():
                     continue
                 if not busy.isdisjoint(keys):
                     if passes >= 8:
                         busy.update(keys)
                     else:
-                        waiting.append(future)
+                        waiting.append(event)
                     continue
                 busy.update(keys)
-                future.set_result(None)
+                event.set()
                 for older in waiting:
-                    names, count = turns[older]
-                    if not keys.isdisjoint(names):
-                        turns[older] = (names, count + 1)
+                    older_keys, count = turns[older]
+                    if not keys.isdisjoint(older_keys):
+                        turns[older] = (older_keys, count + 1)
                         if count + 1 >= 8:
-                            busy.update(names)
+                            busy.update(older_keys)
 
-        turns[ticket] = (frozenset(names), 0)
-        try:
+        async def claim():
+            started = perf_counter()
+            # Replace the partial grant in place, retaining queue order. Never
+            # wait for B while holding A: another retry may need A and hold B.
+            ticket.clear()
+            turns[ticket] = (full, 0)
             grant_ready()
-            while not ticket.done():
-                await asyncio.wait({ticket}, timeout=1)
+            while not ticket.is_set():
+                try:
+                    await asyncio.wait_for(ticket.wait(), 1)
+                except asyncio.TimeoutError:
+                    pass
                 if options:
                     await self._check_cancel(options)
             timings["turn_wait"] += perf_counter() - started
-            yield
+
+        def lend_stable():
+            turns[ticket] = (contested, 0)
+            timings["lent_names"] = (
+                timings.get("lent_names", 0) + len(full) - len(contested)
+            )
+            grant_ready()
+
+        async def claim_all():
+            if timer:
+                timer.cancel()
+            if turns[ticket][0] != full:
+                await claim()
+
+        try:
+            await claim()
+            # Allow fast repairs to finish without another snapshot race.
+            # Start the grace period on admission, not while waiting in line.
+            if contested and contested != full:
+                timer = asyncio.get_running_loop().call_later(
+                    _RETRY_GRACE_SECONDS, lend_stable
+                )
+            yield claim_all
         finally:
+            if timer:
+                timer.cancel()
             del turns[ticket]
             grant_ready()
 

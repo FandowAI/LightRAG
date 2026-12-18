@@ -127,6 +127,23 @@ class Snapshot:
     entities: dict
     relations: dict
 
+    def changed_endpoints(self, latest, pairs, timings):
+        """Count drift and identify both endpoints of changed relation inputs."""
+
+        def changed(old, new, metric):
+            keys = {k for k in old.keys() | new.keys() if old.get(k) != new.get(k)}
+            timings[metric] += len(keys)
+            return keys
+
+        names = changed(self.nodes, latest.nodes, "changed_nodes")
+        names.update(changed(self.entities, latest.entities, "changed_entity_sources"))
+        edges = changed(self.edges, latest.edges, "changed_edges")
+        sources = changed(self.relations, latest.relations, "changed_relation_sources")
+        for pair in pairs:
+            if pair in edges or (sources and make_relation_chunk_key(*pair) in sources):
+                names.update(pair)
+        return names
+
     @classmethod
     async def read(cls, names, pairs, stores):
         graph = stores["knowledge_graph_inst"]
@@ -597,6 +614,7 @@ async def commit_batch(manager, original, options, timings):
     raw_names, _ = operate.collect_kg_merge_candidates(original)
     previous = {}
     retry_snapshot = None
+    contested = set()
     warmed = set()
     timings.update(
         plan_resolve=0.0,
@@ -615,6 +633,7 @@ async def commit_batch(manager, original, options, timings):
         refreshed_names=0,
         turn_wait=0.0,
         scoped_retries=0,
+        lent_names=0,
         snapshot_repairs=0,
         repair_time=0.0,
         changed_nodes=0,
@@ -637,8 +656,9 @@ async def commit_batch(manager, original, options, timings):
             started = perf_counter()
             # Locked validation produced a newer, complete speculative input.
             # Always re-resolve and re-read again before publication. Protected
-            # retries take an early turn only for their resolved endpoints.
+            # retries may lend stable endpoints during slow preparation.
             protected = attempt >= 2
+            narrow = protected and attempt < 4 and retry_snapshot is not None
             if retry_snapshot is not None and not protected:
                 resolved, snapshot = retry_snapshot
                 timings["snapshot_reuse"] += 1
@@ -655,8 +675,13 @@ async def commit_batch(manager, original, options, timings):
             timings["plan_resolve"] += stamp - started
             if protected:
                 timings["scoped_retries"] += 1
-                await turn.enter_async_context(
-                    manager.publication_turn(plan.names, timings, options)
+                claim_all = await turn.enter_async_context(
+                    manager.publication_turn(
+                        plan.names,
+                        timings,
+                        options,
+                        preparing=contested if narrow else None,
+                    )
                 )
                 await manager._check_cancel(options)
                 started += perf_counter() - stamp
@@ -692,7 +717,9 @@ async def commit_batch(manager, original, options, timings):
                 reservation = await _reservation(manager, plan, original, names)
             timings["reservation"] += perf_counter() - stamp
             timings["prepare"] += perf_counter() - started
-            if not protected:
+            if protected:
+                await claim_all()
+            else:
                 await turn.enter_async_context(
                     manager.publication_turn(plan.names, timings, options)
                 )
@@ -721,17 +748,9 @@ async def commit_batch(manager, original, options, timings):
                     timings["validation_read"] += perf_counter() - stamp
                     if plan.base != latest:
                         stamp = perf_counter()
-                        for field, metric in (
-                            ("nodes", "changed_nodes"),
-                            ("edges", "changed_edges"),
-                            ("entities", "changed_entity_sources"),
-                            ("relations", "changed_relation_sources"),
-                        ):
-                            old, new = getattr(plan.base, field), getattr(latest, field)
-                            timings[metric] += sum(
-                                old.get(k) != new.get(k)
-                                for k in old.keys() | new.keys()
-                            )
+                        contested.update(
+                            plan.base.changed_endpoints(latest, plan.pairs, timings)
+                        )
                         repaired = None
                         if (
                             manager.reserve_plans

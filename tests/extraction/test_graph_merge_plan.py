@@ -417,7 +417,11 @@ async def test_tracking_drift_replays_both_endpoints_without_another_plan(worker
     assert result["timings_seconds"]["snapshot_repairs"] == 1
 
 
-async def test_repeated_summary_conflict_never_stops_unrelated_publication(worker):
+@pytest.mark.parametrize("conflicts", [2, 4])
+async def test_repeated_summary_conflict_never_stops_unrelated_publication(
+    worker, conflicts, monkeypatch
+):
+    monkeypatch.setattr("lightrag.entity_merge._RETRY_GRACE_SECONDS", 0.05)
     manager, graph, opts = worker
     manager.reserve_plans = True
     manager.configure_planners(3)
@@ -433,7 +437,7 @@ async def test_repeated_summary_conflict_never_stops_unrelated_publication(worke
 
     async def model(prompt, **kwargs):
         prompts.append(prompt)
-        if len(prompts) <= 4:
+        if len(prompts) <= conflicts:
             graph.nodes["HOT"]["description"] = f"version {len(prompts)}"
         else:
             entered.set()
@@ -443,21 +447,81 @@ async def test_repeated_summary_conflict_never_stops_unrelated_publication(worke
     opts["global_config"]["role_llm_funcs"] = {"extract": model}
 
     async def merge(name, doc):
-        return await manager.merge(
-            [({name: [_node_dp(name, doc)]}, {})], doc_id=doc, **opts
-        )
+        nodes = {name: [_node_dp(name, doc)]}
+        if doc == "hot" and conflicts == 2:
+            # A stable co-occurrence must not be fenced during the HOT summary.
+            nodes["COLD"] = [_node_dp("COLD", doc)]
+        return await manager.merge([(nodes, {})], doc_id=doc, **opts)
 
     hot = asyncio.create_task(merge("HOT", "hot"))
     try:
         await asyncio.wait_for(entered.wait(), 2)
-        assert "version 4" in prompts[-1]
-        await asyncio.wait_for(merge("COLD", "cold"), 1)
+        assert f"version {conflicts}" in prompts[-1]
+        await asyncio.wait_for(merge("COLD", "cold"), 3)
         assert "COLD" in graph.nodes and "hot" not in opts["full_entities_storage"].data
     finally:
         release.set()
         await asyncio.wait_for(hot, 3)
     assert graph.nodes["HOT"]["description"] == "combined"
     assert opts["entity_chunks_storage"].data["HOT"]["chunk_ids"] == ["base", "hot"]
+    if conflicts == 2:
+        assert opts["entity_chunks_storage"].data["COLD"]["chunk_ids"] == [
+            "cold",
+            "hot",
+        ]
+
+
+async def test_short_preparation_keeps_its_turn_then_lends_only_stable_keys(
+    worker, monkeypatch
+):
+    monkeypatch.setattr("lightrag.entity_merge._RETRY_GRACE_SECONDS", 0.05)
+    manager, _, _ = worker
+    times = {"turn_wait": 0.0}
+    entered = []
+
+    async def follow(key):
+        async with manager.publication_turn([key], times):
+            entered.append(key)
+
+    async with manager.publication_turn(
+        ["A", "B"], times, preparing={"A"}
+    ) as claim_all:
+        hot = asyncio.create_task(follow("A"))
+        stable = asyncio.create_task(follow("B"))
+        await asyncio.sleep(0)
+        assert not entered
+        await asyncio.wait_for(stable, 3)
+        assert entered == ["B"]
+        await claim_all()
+        assert not hot.done()
+    await asyncio.wait_for(hot, 1)
+    assert entered == ["B", "A"]
+    assert not manager._publication_turns
+
+
+async def test_crossing_retries_release_partial_turn_before_waiting(
+    worker, monkeypatch
+):
+    monkeypatch.setattr("lightrag.entity_merge._RETRY_GRACE_SECONDS", 0.05)
+    manager, _, _ = worker
+    ready = {key: asyncio.Event() for key in ("A", "B")}
+    published = []
+    times = {"turn_wait": 0.0}
+
+    async def publish(key, pair):
+        async with manager.publication_turn(pair, times, preparing={key}) as claim_all:
+            ready[key].set()
+            await ready["B" if key == "A" else "A"].wait()
+            await claim_all()
+            published.append(key)
+            await asyncio.sleep(0)
+            assert published[-1] == key
+
+    await asyncio.wait_for(
+        asyncio.gather(publish("A", ["A", "B"]), publish("B", ["B", "C"])), 3
+    )
+    assert sorted(published) == ["A", "B"]
+    assert not manager._publication_turns
 
 
 async def test_waiting_publisher_does_not_block_an_uncontended_endpoint(worker):

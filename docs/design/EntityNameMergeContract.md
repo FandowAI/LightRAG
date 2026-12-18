@@ -81,8 +81,9 @@ to scalar merging; the storage format and collections are the same.
   tracking rows, including absence. A mismatch requires a new preparation
   outside writer locks unless the locked snapshot supports a bounded
   model-free rebuild (see `PipelineConcurrencyContract.md`). After two
-  conflicts, reserve the resolved endpoints for preparation without stopping
-  unrelated planners. Six unstable attempts fail the document before staging.
+  conflicts, protect contested endpoints during preparation, expanding to
+  all resolved endpoints before publication. Six unstable attempts fail
+  the document before staging.
   No write failure is retried as a snapshot conflict.
 * Only validated decisions stage conflict evidence. Phase 0 flushes both
   anchors and advances the mutation marker before tracking, batched nodes,

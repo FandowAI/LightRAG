@@ -81,12 +81,22 @@ snapshot under writer locks. A retry can reuse a reducer only when its
 resolved input, graph and tracking rows (including endpoint effects from
 earlier reducers in this plan) match. Replay includes vector tombstones,
 tracking, graph deltas and truncations. Never replay a partially published
-plan. After two conflicts take a publication turn on resolved names and
-endpoints before reading the next snapshot, never all planning slots.
-Other plans take their turn after preparation. Grant disjoint sets together;
+plan. After two conflicts, take the document's publication turn before
+preparation. On attempts three and four following snapshot drift, keep
+the full grant for five seconds from admission to let quick repairs finish.
+Then retain only the endpoints whose graph or tracking inputs changed
+on earlier attempts, including both endpoints of changed relations. Lend
+stable keys until preparation ends. Replace this grant with the full publication
+request in the same queue position, relinquishing the subset before waiting
+so crossed requests cannot deadlock. Revalidate every row after the handoff.
+After identity drift, an empty intersection, or four conflicts, take the
+whole document's turn before preparation, never all planning slots.
+The first two attempts take their turn after preparation. Grant disjoint sets together;
 a blocked ticket lends its free keys for up to eight overlapping grants.
 Release on every exit, including cancellation. Turns precede identity
-and graph locks and never replace them. Inspect `turn_wait`, `scoped_retries`,
+and graph locks and never replace them. `lent_names` counts endpoints
+released during slow protected attempts.
+Inspect `turn_wait`, `scoped_retries`,
 `reused`, `reducers`, `identity_conflicts`, `snapshot_conflicts` and
 `Merge dequeued` wait/depth alongside actual PROCESSED transitions.
 
