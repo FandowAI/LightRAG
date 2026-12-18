@@ -193,6 +193,63 @@ async def test_pg_governance_worker_budget_requires_dedicated_pool(monkeypatch):
     assert os.environ["KNOWLEDGE_REQUIRE_PG"] == "1"
 
 
+async def test_paused_bailian_keeps_evidence_without_running_governance(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    import os
+    from unittest.mock import AsyncMock
+
+    from lightrag.batch_control.runtime_worker import configure_split_ingestion
+    from lightrag.conflict_governance.service import ConflictGovernance
+    from lightrag.conflict_governance.store import GovernanceStore
+
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setenv("KNOWLEDGE_BAILIAN_GOVERNANCE", "true")
+    monkeypatch.setenv("KNOWLEDGE_REWRITE_LLM_ENABLED", "true")
+    monkeypatch.delenv("KNOWLEDGE_GOVERNANCE_LLM_API_KEY", raising=False)
+    settings = {
+        "batch_graph_merge": True,
+        "claim_workers": 2,
+        "draft_retry_tokens": 8192,
+        "bailian_governance": True,
+        "bailian_paused": True,
+    }
+    configure_split_ingestion(settings, 1, "neo4j_milvus")
+    store = GovernanceStore(tmp_path / "ledger.sqlite3")
+    extract = AsyncMock(return_value="[]")
+    rag = SimpleNamespace(
+        _role_llm_states={"extract": SimpleNamespace(wrapped=extract)}
+    )
+    service = ConflictGovernance(rag, store)
+    chunks = {"c": {"content": "source text"}}
+    await service.stage("doc", "d.md", chunks)
+    await service.record("doc", "d.md", chunks)
+    recovered = asyncio.Event()
+
+    async def backfill():
+        recovered.set()
+
+    monkeypatch.setattr(service, "_backfill", backfill)
+    service.start()
+    try:
+        await asyncio.wait_for(recovered.wait(), 2)
+        assert service.issue_backfill_state == "paused"
+        with pytest.raises(RuntimeError, match="paused"):
+            await service.topic_history.complete("discover")
+        with pytest.raises(RuntimeError, match="paused"):
+            await service.topic_history.governance_model.complete("draft")
+    finally:
+        await service.stop()
+    extract.assert_not_awaited()
+    with store._db() as db:
+        assert tuple(db.execute("SELECT text,state,attempts FROM jobs").fetchone()) == (
+            "source text",
+            "queued",
+            0,
+        )
+
+
 async def test_invalid_claim_retry_changes_prompt_and_preserves_evidence_checks(
     tmp_path,
 ):

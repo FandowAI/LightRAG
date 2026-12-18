@@ -184,6 +184,9 @@ def configure_split_ingestion(settings, workers, storage_mode):
     discovery = int(settings.get("discovery_workers", 1))
     base = int(settings.get("discovery_base", discovery))
     dedicated = settings.get("bailian_governance") is True
+    paused = settings.get("bailian_paused", False)
+    if not isinstance(paused, bool) or (paused and not dedicated):
+        raise ValueError("Bailian pause requires a dedicated governance pool")
     pg = settings.get("pg_governance") is True
     topics = int(settings.get("topic_workers", 60))
     if dedicated:
@@ -200,6 +203,7 @@ def configure_split_ingestion(settings, workers, storage_mode):
         os.environ.update(KNOWLEDGE_REQUIRE_PG="1", KNOWLEDGE_TOPIC_WORKERS=str(topics))
     os.environ.update(
         LIGHTRAG_MANAGED_SQLITE_LLM_CACHE="1",
+        KNOWLEDGE_BAILIAN_PAUSED=str(paused),
         KNOWLEDGE_CLAIM_WORKERS=str(claims),
         KNOWLEDGE_DISCOVERY_WORKERS=str(discovery),
         KNOWLEDGE_DISCOVERY_BASE=str(base),

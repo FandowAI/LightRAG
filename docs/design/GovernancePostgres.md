@@ -35,6 +35,16 @@ the credential **path**, not a DSN. Other workspaces still use SQLite.
    After that point the SQLite copy is historical only. Keep PostgreSQL as
    the authority; use its backups and transaction log for recovery.
 
+## Pause the dedicated provider
+
+With `bailian_governance: true`, set `bailian_paused: true` in the batch's
+revision-pinned worker settings before starting the worker. Keep the provider
+binding in place: removing it could route governance to the ingestion model.
+Evidence capture and recovery continue. Claims, issue discovery, debates and
+topic drafts stay in the ledger without workers taking new leases. Direct
+provider calls are refused. Resume only after restoring the intended provider
+and explicitly clearing the pause on a subsequent worker start.
+
 ## Concurrency
 
 The synchronous ledger API runs in worker threads over a bounded psycopg

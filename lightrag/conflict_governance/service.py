@@ -55,6 +55,12 @@ class ConflictGovernance:
         # Establish discovery watermarks before the API can serve an export.
         # This also preserves the last settled view when discovery is paused.
         _ = self.topic_history.issues
+        self._scanner = asyncio.create_task(self._recover(), name="knowledge-backfill")
+        self._rescan.set()
+        if self.topic_history.governance_model.paused:
+            self.topic_history.backfill_state = "paused"
+            logger.info("Bailian governance paused; evidence capture remains active")
+            return
         self._topic_worker = asyncio.create_task(
             self.topic_history.run(), name="knowledge-topic-histories"
         )
@@ -74,7 +80,6 @@ class ConflictGovernance:
                     self.topic_history.run(), name=f"knowledge-writer-{i}"
                 )
             )
-        self._scanner = asyncio.create_task(self._recover(), name="knowledge-backfill")
         self._debater = asyncio.create_task(
             self._debate_loop(), name="knowledge-debates"
         )
@@ -98,7 +103,6 @@ class ConflictGovernance:
                     name=f"knowledge-issue-discovery-{i}",
                 )
             )
-        self._rescan.set()
 
     async def stop(self):
         tasks = [

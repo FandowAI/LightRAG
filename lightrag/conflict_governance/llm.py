@@ -77,8 +77,14 @@ class _BailianSlots:
 class GovernanceCompletion:
     def __init__(self):
         self.bailian = get_env_value("KNOWLEDGE_BAILIAN_GOVERNANCE", False, bool)
+        self.paused = get_env_value("KNOWLEDGE_BAILIAN_PAUSED", False, bool)
         self.rewrite = get_env_value("KNOWLEDGE_REWRITE_LLM_ENABLED", False, bool)
         self.debate = get_env_value("KNOWLEDGE_DEBATE_LLM_ENABLED", False, bool)
+        if self.paused:
+            if not self.bailian:
+                raise ValueError("Cannot pause an unconfigured Bailian route")
+            self.concurrency = 0
+            return
         if not (self.rewrite or self.debate or self.bailian):
             return
 
@@ -116,6 +122,8 @@ class GovernanceCompletion:
         return value
 
     async def complete(self, prompt, *, max_tokens=None):
+        if self.paused:
+            raise RuntimeError("Bailian governance is paused")
         # Each API worker runs one event loop. Workspaces using the same
         # endpoint on that worker share slots; idle loops are not retained.
         if self.bailian:
