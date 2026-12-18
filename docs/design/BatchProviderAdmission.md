@@ -106,9 +106,23 @@ embedding uses. With the example limits and 16 texts per request, up to 8
 requests per server can run simultaneously, subject to provider admission.
 The least occupied server takes the next batch; ties alternate. A transient
 connection, timeout or server error that escapes the provider marks that server
-unavailable for 30 seconds and permits one attempt on the other server. Invalid
+unavailable and permits one attempt on the other verified server. After 30
+seconds the worker sends uncached document and query probes, even if ingestion
+is idle. Only passing both comparisons against the verified replica baseline
+restores dispatch. Failed probes wait another 30 seconds. Probe calls go
+through provider admission but do not populate caches or count as work. Invalid
 responses and quota refusals propagate. `/health` exposes per-server counts
 under `embedding_pool` and the combined queue under `embedding_queue_status`.
+
+For startup during a primary outage, an operator may provision a private
+`embedding-reference.json` beside `embedding-cache.json`. It must match the
+approved `batch`, `revision`, `space` and `embedding_replica` exactly. Its
+`vectors` contain the uncached replica probe matrices keyed by `document` and
+`query`, captured after independent verification against the existing index.
+Workers never create or refresh this trust anchor. Both fresh replica probes
+must match it at cosine >= 0.999 per row, including in mixed mode. Only a
+transient primary failure permits replica-only startup. Without the reference
+the two live routes are required. Remove the reference before changing routes.
 
 ## Requests, streams and unknown outcomes
 

@@ -360,6 +360,121 @@ async def test_both_embedding_routes_exhausted_propagates_second_error():
         assert server["running"] == 0
 
 
+async def test_embedding_reference_is_private_and_pinned_to_the_exact_route(tmp_path):
+    from lightrag.batch_control.runtime_process import atomic_json
+    from lightrag.batch_control.runtime_worker import embedding_reference
+
+    cache = {
+        "batch": "a",
+        "revision": "r",
+        "space": "s",
+        "embedding_replica": {"url": "b"},
+    }
+    spec = {"attempt_directory": str(tmp_path / "generation-2")}
+    assert embedding_reference(spec, cache) is None
+    path = tmp_path / "embedding-reference.json"
+    vectors = {"document": [[1, 2]], "query": [[2, 1]]}
+    atomic_json(path, dict(cache, vectors=vectors))
+    assert embedding_reference(spec, cache) == vectors
+    for key in cache:
+        with pytest.raises(ValueError):
+            embedding_reference(spec, {**cache, key: "changed"})
+    path.chmod(0o644)
+    with pytest.raises(ValueError):
+        embedding_reference(spec, cache)
+
+
+async def test_pinned_replica_serves_until_primary_passes_both_live_probes(monkeypatch):
+    from lightrag.batch_control import embedding_pool
+
+    state = "down"
+    probes = []
+
+    async def primary(texts, context):
+        if state == "down":
+            raise TimeoutError
+        if len(texts) == 1:
+            return [[2, 0]]
+        probes.append(context)
+        if state == "wrong query" and context == "query":
+            return [[0, 1]] * len(texts)
+        return [[1, 0]] * len(texts)
+
+    async def replica(texts, context):
+        return [[1, 0]] * len(texts)
+
+    pool = embedding_pool.EmbeddingPool(primary, replica, 1, 1, 2)
+    with pytest.raises(TimeoutError):
+        await pool.verify()
+    pin = {key: [[1, 0], [1, 0]] for key in ("document", "query")}
+    await pool.verify(replica_reference=pin)
+    now = embedding_pool.monotonic()
+    monkeypatch.setattr(embedding_pool, "monotonic", lambda: now)
+    now += 31
+    state = "wrong query"
+    assert (await pool.embed(["a"], context="document")).tolist() == [[1, 0]]
+    await asyncio.gather(pool.recover(), pool.recover())
+    assert probes == ["document", "query"]
+    assert pool.stats()["primary"]["cooling_down"]
+    assert (await pool.embed(["b"], context="query")).tolist() == [[1, 0]]
+    state = "healthy"
+    now += 31
+    await pool.recover()
+    assert (await pool.embed(["c"], context="document")).tolist() == [[2, 0]]
+    assert pool.stats()["primary"]["completed"] == 1
+    assert pool.stats()["replica"]["completed"] == 2
+
+
+async def test_degraded_boot_refuses_changed_replica_or_non_transient_primary():
+    from lightrag.batch_control.embedding_pool import EmbeddingPool
+
+    async def primary(texts, context):
+        raise error
+
+    async def replica(texts, context):
+        return [[1, 0]] * len(texts)
+
+    pool = EmbeddingPool(primary, replica, 1, 1, 2, qwen_gguf=True)
+    pin = {key: [[1, 0]] * 5 for key in ("document", "query")}
+    error = ValueError("quota or bad input")
+    with pytest.raises(ValueError, match="quota"):
+        await pool.verify(replica_reference=pin)
+    error = TimeoutError()
+    pin["query"] = [[1, 0.2]] * 5
+    with pytest.raises(ValueError, match="vector-space"):
+        await pool.verify(replica_reference=pin)
+
+
+async def test_runtime_outage_rechecks_space_before_rejoining(monkeypatch):
+    from lightrag.batch_control import embedding_pool
+
+    state = "healthy"
+
+    async def primary(texts, **kwargs):
+        if state == "down":
+            raise TimeoutError
+        return [[0, 1] if state == "wrong" else [2, 0]] * len(texts)
+
+    async def replica(texts, **kwargs):
+        return [[1, 0]] * len(texts)
+
+    pool = embedding_pool.EmbeddingPool(primary, replica, 1, 1, 2)
+    await pool.verify()
+    state = "down"
+    assert (await pool.embed(["a"])).tolist() == [[1, 0]]
+    state = "wrong"
+    now = embedding_pool.monotonic() + 31
+    monkeypatch.setattr(embedding_pool, "monotonic", lambda: now)
+    assert (await pool.embed(["b"])).tolist() == [[1, 0]]
+    await pool.recover()
+    assert (await pool.embed(["c"])).tolist() == [[1, 0]]
+    state = "down"
+    pool.servers[1].provider = primary
+    with pytest.raises(TimeoutError):
+        await pool.embed(["d"])
+    assert pool.stats()["replica"]["failures"] == 1
+
+
 @pytest.mark.parametrize("vectors", [[[1]], [[float("nan"), 1]], [[0, 1]]])
 async def test_pool_refuses_incompatible_space_even_with_matching_dimensions(vectors):
     from lightrag.batch_control.embedding_pool import EmbeddingPool

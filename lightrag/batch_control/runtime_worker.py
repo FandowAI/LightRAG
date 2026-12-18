@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -128,6 +129,20 @@ def cache_settings(spec):
     return pinned_embedding_settings(
         path, spec["data_batch_id"], spec["config_revision_id"]
     )
+
+
+def embedding_reference(spec: dict, cache: dict) -> dict | None:
+    """Read only the operator-approved probes for this batch's exact cache space."""
+    path = Path(spec["attempt_directory"]).parent / "embedding-reference.json"
+    if not path.exists():
+        return None
+    if path.resolve() != path or not path.is_file() or path.stat().st_mode & 0o077:
+        raise ValueError("Expected private, non-symlink embedding reference")
+    pin = json.loads(path.read_text(encoding="utf-8"))
+    for key in ("batch", "revision", "space", "embedding_replica"):
+        if pin[key] != cache[key]:
+            raise ValueError("Embedding reference does not match pinned route")
+    return pin["vectors"]
 
 
 def configure_embedding_runtime(spec: dict) -> dict | None:
@@ -288,6 +303,7 @@ async def run(spec):
     # this per-generation key. Routes can retain their normal write-auth checks.
     args.key = spec["capability"]
     app = create_app(args)
+    recovery = nullcontext()
     if cache:
         from .embedding_cache import install_cache
 
@@ -296,9 +312,12 @@ async def run(spec):
         ):
             raise RuntimeError("Embedding queue did not adopt the private worker limit")
         if args.embedding_replica:
+            pool = app.state.embedding_pool
             await asyncio.wait_for(
-                app.state.embedding_pool.verify(), args.embedding_timeout
+                pool.verify(replica_reference=embedding_reference(spec, cache)),
+                args.embedding_timeout,
             )
+            recovery = pool.monitor()
         install_cache(app.state.rag, cache)
         if cache.get("batch_graph_merge") is True:
             from lightrag.utils import logger
@@ -406,7 +425,7 @@ async def run(spec):
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
-    async with app.router.lifespan_context(app):
+    async with app.router.lifespan_context(app), recovery:
         from .task_runner import TaskRunner
         from .http_worker import HttpRunner, business_activity
         from .index_rebuild.worker import CaptureRunner

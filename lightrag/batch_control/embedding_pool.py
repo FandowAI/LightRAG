@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import wraps
 from time import monotonic
-from typing import Callable
 
 import numpy as np
 from openai import APIConnectionError, InternalServerError
 from tenacity import RetryError
 
 from lightrag.utils import EmbeddingFunc, logger
+
+
+def _transient(exc: Exception) -> bool:
+    # openai_embed wraps exhausted provider retries. Never replay quota
+    # refusals, bad inputs or corrupt vectors on the other route.
+    if isinstance(exc, RetryError) and exc.last_attempt.failed:
+        exc = exc.last_attempt.exception()
+    return isinstance(exc, (APIConnectionError, InternalServerError, TimeoutError))
 
 
 @dataclass
@@ -24,6 +33,7 @@ class _Server:
     completed: int = 0
     failures: int = 0
     retry_at: float = 0
+    reference: dict[str, np.ndarray] | None = None
 
 
 class EmbeddingPool:
@@ -52,13 +62,13 @@ class EmbeddingPool:
 
     def stats(self) -> dict:
         return {
-            s.name: dict(
-                max_async=s.limit,
-                running=s.running,
-                completed=s.completed,
-                failures=s.failures,
-                cooling_down=s.retry_at > monotonic(),
-            )
+            s.name: {
+                "max_async": s.limit,
+                "running": s.running,
+                "completed": s.completed,
+                "failures": s.failures,
+                "cooling_down": bool(s.retry_at),
+            }
             for s in self.servers
         }
 
@@ -68,33 +78,103 @@ class EmbeddingPool:
             raise ValueError(f"Invalid embedding response from {server.name}")
         return vectors
 
-    async def verify(self) -> None:
-        """Compare uncached probe vectors before allowing either route to populate the cache."""
+    async def _probe(self, server: _Server) -> dict[str, np.ndarray]:
         texts = ["Project milestones and delivery dates", "会议纪要：本季度销售目标"]
-        threshold = 0.999
         if self.qwen_gguf:
-            threshold = 0.97
             texts.extend(["上海", "项目经理", "测试向量检索。" * 380])
-        for context in ("document", "query"):
-            a, b = await asyncio.gather(
-                *(self._request(s, texts, context=context) for s in self.servers)
-            )
+        return {
+            context: await self._request(server, texts, context=context)
+            for context in ("document", "query")
+        }
+
+    def _compare(self, live: dict, reference: dict, *, same_route: bool = False):
+        threshold = 0.97 if self.qwen_gguf and not same_route else 0.999
+        for context, a in live.items():
+            b = np.asarray(reference[context], dtype=np.float32)
+            if a.shape != b.shape or not np.isfinite(b).all():
+                raise ValueError("Invalid embedding probe reference")
             norms = np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1)
-            if not np.all((norms > 0) & (np.sum(a * b, axis=1) >= threshold * norms)):
+            dots = np.sum(a * b, axis=1)
+            if not np.all(
+                np.isfinite(norms) & (norms > 0) & (dots >= threshold * norms)
+            ):
                 raise ValueError("Embedding replica failed the vector-space comparison")
             logger.info(
                 "Embedding replica verified context=%s min_cosine=%.5f",
                 context,
-                np.min(np.sum(a * b, axis=1) / norms),
+                np.min(dots / norms),
             )
+
+    async def verify(self, *, replica_reference: dict | None = None) -> None:
+        """Require live comparison or a pinned, independently verified replica."""
+        primary, replica = self.servers
+        vectors = await self._probe(replica)
+        if replica_reference is not None:
+            self._compare(vectors, replica_reference, same_route=True)
+        try:
+            live = await asyncio.wait_for(
+                self._probe(primary), 15 if replica_reference is not None else None
+            )
+        except Exception as exc:
+            if replica_reference is None or not _transient(exc):
+                raise
+            primary.retry_at = monotonic() + 30
+            logger.warning("Embedding primary unavailable; using verified replica")
+        else:
+            self._compare(live, vectors)
+            primary.retry_at = 0
+        primary.reference = vectors
+        replica.reference = (
+            replica_reference if replica_reference is not None else vectors
+        )
+
+    async def recover(self) -> None:
+        """Probe quarantined servers without spending a business request on them."""
+        for server in self.servers:
+            if not server.retry_at or server.retry_at > monotonic() or server.running:
+                continue
+            server.running += 1
+            try:
+                live = await asyncio.wait_for(self._probe(server), 15)
+                self._compare(
+                    live, server.reference, same_route=server is self.servers[1]
+                )
+            except Exception as exc:  # noqa: BLE001 - a failed probe must stay isolated
+                server.retry_at = monotonic() + 30
+                logger.warning(
+                    "Embedding %s probe failed: %s; retry in 30s",
+                    server.name,
+                    type(exc).__name__,
+                )
+            else:
+                server.retry_at = 0
+                logger.info("Embedding %s verified; resuming traffic", server.name)
+            finally:
+                server.running -= 1
+                self.changed.set()
+
+    @asynccontextmanager
+    async def monitor(self):
+        """Run on the owning worker's event loop, independently of ingestion."""
+
+        async def watch():
+            while True:
+                await self.recover()
+                await asyncio.sleep(1)
+
+        task = asyncio.create_task(watch(), name="embedding-recovery")
+        try:
+            yield
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def _acquire(self, exclude: _Server | None) -> _Server:
         while True:
-            now = monotonic()
             available = [
                 s
                 for s in self.servers
-                if s is not exclude and s.running < s.limit and s.retry_at <= now
+                if s is not exclude and s.running < s.limit and not s.retry_at
             ]
             if available:
                 # No await between selection and reservation. Break ties in
@@ -105,16 +185,10 @@ class EmbeddingPool:
                 server.running += 1
                 self.last = server
                 return server
+            if all(s is exclude or s.retry_at for s in self.servers):
+                raise RuntimeError("No verified embedding server available")
             self.changed.clear()
-            delays = [
-                s.retry_at - now
-                for s in self.servers
-                if s is not exclude and s.retry_at > now
-            ]
-            try:
-                await asyncio.wait_for(self.changed.wait(), min(delays, default=None))
-            except asyncio.TimeoutError:
-                continue
+            await self.changed.wait()
 
     async def embed(self, texts, **kwargs) -> np.ndarray:
         failed = None
@@ -126,24 +200,15 @@ class EmbeddingPool:
                 return vectors
             except Exception as exc:
                 server.failures += 1
-                # openai_embed wraps exhausted provider retries in RetryError.
-                # Classify only its final failure; preserve the original traceback.
-                failure = exc
-                if isinstance(exc, RetryError) and exc.last_attempt.failed:
-                    failure = exc.last_attempt.exception()
-                # Local quota refusals, bad inputs and corrupt vectors must
-                # surface to the caller, never be replayed on another server.
-                if not isinstance(
-                    failure, (APIConnectionError, InternalServerError, TimeoutError)
-                ):
+                if not _transient(exc):
                     raise
                 server.retry_at = monotonic() + 30
                 logger.warning(
                     "Embedding %s temporarily unavailable: %s",
                     server.name,
-                    type(failure).__name__,
+                    type(exc).__name__,
                 )
-                if failed is not None:
+                if failed is not None or all(s.retry_at for s in self.servers):
                     raise
                 failed = server
             finally:
