@@ -14,6 +14,10 @@ _LIMITERS = WeakValueDictionary()
 _thinking = ContextVar("governance_thinking", default=False)
 
 
+class _OutputLimit(ValueError):
+    pass
+
+
 def complex_topic(title, rows):
     if re.search(
         r"冲突|矛盾|争议|版本|新旧|沿革|变更|生效|废止|最终决|执行口径|先后", title
@@ -264,6 +268,8 @@ class GovernanceCompletion:
         )
         self._slots.observe(True)
         text = choice["message"].get("content")
+        if choice["finish_reason"] == "length":
+            raise _OutputLimit("Local governance token limit reached")
         if (
             choice["finish_reason"] != "stop"
             or not text
@@ -277,12 +283,21 @@ class GovernanceCompletion:
         if self.local:
             thinking = thinking or _thinking.get()
             async with self._slots.reserve(thinking):
-                return await self._request(
-                    prompt,
+                options = dict(
                     thinking=thinking,
                     max_tokens=8192 if thinking else 4096,
                     timeout=300 if thinking else 180,
                 )
+                try:
+                    return await self._request(prompt, **options)
+                except _OutputLimit:
+                    if not thinking:
+                        raise
+                    return await self._request(
+                        "上次输出超长。请精简分析，保持全部证据和规定结构，直接给出紧凑的完整 JSON。\n"
+                        + prompt,
+                        **options,
+                    )
         if self.paused:
             raise RuntimeError("Bailian governance is paused")
         # Each API worker runs one event loop. Workspaces using the same

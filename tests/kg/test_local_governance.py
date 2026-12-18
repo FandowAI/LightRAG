@@ -61,3 +61,35 @@ async def test_slots_release_on_cancellation():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert sum(slots.active) == 0
+
+
+@pytest.mark.asyncio
+async def test_local_never_returns_truncated_content_or_reasoning(monkeypatch):
+    import httpx
+
+    monkeypatch.setenv("KNOWLEDGE_LOCAL_GOVERNANCE", "true")
+    calls = []
+
+    async def post(self, url, *, json, headers):
+        calls.append(json)
+        assert url == "http://127.0.0.1:29733/v1/chat/completions"
+        assert json["chat_template_kwargs"]["enable_thinking"]
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", url),
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "reasoning": "private",
+                            "content": "broken" if len(calls) == 1 else "[]",
+                        },
+                        "finish_reason": "length" if len(calls) == 1 else "stop",
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    answer = await llm.GovernanceCompletion().complete("extract", thinking=True)
+    assert answer == "[]" and len(calls) == 2
