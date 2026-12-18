@@ -374,7 +374,7 @@ class TopicHistoryService:
 
     async def complete(self, prompt, **kwargs):
         dedicated = getattr(self, "governance_model", None)
-        if dedicated is not None and dedicated.bailian:
+        if dedicated is not None and dedicated.dedicated:
             return await dedicated.complete(prompt, **kwargs)
         model = self.rag._role_llm_states["extract"].wrapped
         return await model(
@@ -548,6 +548,7 @@ class TopicHistoryService:
             update_topic_report,
         )
         from .topic_writer import generate_topic_report
+        from .llm import complex_topic
 
         key, rev = topic["id"], topic["revision"]
         limits = {
@@ -581,13 +582,23 @@ class TopicHistoryService:
 
         while topic is not None:
             members = await enrich(topic["members"])
+            thinking = bool(topic.get("previous_error")) or complex_topic(
+                topic["title"], members
+            )
             if not topic.get("incremental"):
                 # Older callers may already hold a legacy all-members lease.
                 windowed = "incremental" in topic
                 if not windowed or fits_topic_report(topic["title"], members, **limits):
                     try:
-                        report = await generate_topic_report(
-                            topic["title"], members, complete, search=search
+                        report = await self.governance_model.validated(
+                            partial(
+                                generate_topic_report,
+                                topic["title"],
+                                members,
+                                complete,
+                                search=search,
+                            ),
+                            thinking=thinking,
                         )
                     except PromptBudgetExceeded:
                         if not windowed:
@@ -608,7 +619,8 @@ class TopicHistoryService:
 
             report = topic["base_report"]
             if members:
-                report = await update_topic_report(
+                write = partial(
+                    update_topic_report,
                     topic["title"],
                     report,
                     members,
@@ -619,6 +631,7 @@ class TopicHistoryService:
                     search=self._generation_search(topic),
                     **limits,
                 )
+                report = await self.governance_model.validated(write, thinking=thinking)
             if not report:
                 raise ValueError("Select source evidence before generating")
             if not topic["has_more"]:
@@ -893,6 +906,11 @@ class TopicHistoryService:
         return sorted(touched)
 
     async def _review_discovery(self, rows, candidates, adjacent):
+        return await self.governance_model.validated(
+            partial(self._discovery_result, rows, candidates, adjacent)
+        )
+
+    async def _discovery_result(self, rows, candidates, adjacent):
         response = await self.complete(
             discovery_prompt(_DISCOVERY, rows, candidates, adjacent)
         )

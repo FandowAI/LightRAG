@@ -679,6 +679,20 @@ def compile_startup(
             "embedding-cache.json",
         )
         settings = pinned_embedding_settings(path, batch["id"], revision)
+        if settings and settings.get("local_governance") is True:
+            if settings.get("bailian_governance") or settings.get("bailian_paused"):
+                raise ValueError("Conflicting governance routes")
+            secrets.pop("KNOWLEDGE_GOVERNANCE_LLM_API_KEY", None)
+            environment.update(
+                ENABLE_KNOWLEDGE_CONFLICTS="true",
+                KNOWLEDGE_LOCAL_GOVERNANCE="true",
+                KNOWLEDGE_GOVERNANCE_LLM_BASE_URL="http://127.0.0.1:29733/v1",
+                KNOWLEDGE_GOVERNANCE_LLM_MODEL="qwen38-flash-next-29733",
+                KNOWLEDGE_GOVERNANCE_LLM_MAX_ASYNC="128",
+                KNOWLEDGE_REWRITE_CONTEXT_TOKENS="32768",
+                KNOWLEDGE_REWRITE_LLM_ENABLED="true",
+                KNOWLEDGE_DEBATE_LLM_ENABLED="true",
+            )
         if settings and settings.get("bailian_governance") is True:
             _bailian_governance(path.parent, environment, secrets)
         replica = embedding_replica(settings, environment)

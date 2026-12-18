@@ -67,7 +67,7 @@ class ConflictGovernance:
         self._worker = asyncio.create_task(self._work(), name="knowledge-conflicts")
         cap = (
             32
-            if self.store.postgres and self.topic_history.governance_model.bailian
+            if self.store.postgres and self.topic_history.governance_model.dedicated
             else 16
         )
         for i in range(1, min(cap, get_env_value("KNOWLEDGE_CLAIM_WORKERS", 2, int))):
@@ -88,12 +88,12 @@ class ConflictGovernance:
         )
         model = self.topic_history.governance_model
         workers = min(
-            model.concurrency if model.bailian else 8,
+            model.concurrency if model.dedicated else 8,
             get_env_value("KNOWLEDGE_DISCOVERY_WORKERS", 1, int),
         )
         base = (
             workers
-            if model.bailian
+            if model.dedicated
             else get_env_value("KNOWLEDGE_DISCOVERY_BASE", workers, int)
         )
         for i in range(1, workers):
@@ -216,6 +216,10 @@ class ConflictGovernance:
 
         model = self.topic_history.governance_model
         complete = model.complete if model.debate else self.topic_history.complete
+        if model.local:
+            from functools import partial
+
+            complete = partial(model.complete, thinking=True)
         discussion = asyncio.create_task(run_debate(case, complete))
         try:
             while not discussion.done():
@@ -350,7 +354,7 @@ class ConflictGovernance:
                     "supported claims. Return the complete array without commentary.\n\n"
                     + prompt
                 )
-            if self.topic_history.governance_model.bailian:
+            if self.topic_history.governance_model.dedicated:
                 return await self.topic_history.governance_model.complete(
                     prompt, max_tokens=8192
                 )
@@ -361,7 +365,10 @@ class ConflictGovernance:
                 **structured_options(),
             )
 
-        claims = await extract_claims(job["text"], complete)
+        claims = await self.topic_history.governance_model.validated(
+            lambda: extract_claims(job["text"], complete),
+            thinking=bool(job.get("previous_error")),
+        )
         if claims:
             await self._use_local_discovery(job, claims)
         return claims

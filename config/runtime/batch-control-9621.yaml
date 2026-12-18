@@ -5,6 +5,9 @@ workspace_profile_file: /root/MasterRAG/LightRAG/config/runtime/workspace-profil
 provider_limits:
   endpoints:
     # Independent credential pools for ingestion and opted-in governance.
+    http://127.0.0.1:29733/v1:
+      max_concurrent: 128
+      default_output_tokens: 4096
     https://tokenhub.tencentmaas.com/v1:
       max_concurrent: 120
     https://dashscope.aliyuncs.com/compatible-mode/v1:

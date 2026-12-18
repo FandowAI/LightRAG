@@ -2,12 +2,79 @@
 
 import asyncio
 import os
+import re
 import time
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from weakref import WeakValueDictionary
 
 from lightrag.utils import get_env_value, logger
 
 _LIMITERS = WeakValueDictionary()
+_thinking = ContextVar("governance_thinking", default=False)
+
+
+def complex_topic(title, rows):
+    if re.search(
+        r"冲突|矛盾|争议|版本|新旧|沿革|变更|生效|废止|最终决|执行口径|先后", title
+    ):
+        return True
+    if len({r["subject"] for r in rows if r.get("subject")}) > 1:
+        return True
+    if len(rows) >= 8 and len({r.get("file_path") for r in rows}) > 1:
+        return True
+    values = {str(r.get("value") or r.get("quote") or "") for r in rows}
+    numbers = {tuple(re.findall(r"\d+(?:\.\d+)?%?", v)) for v in values}
+    return len(numbers - {()}) > 1 or (
+        len(values) > 1
+        and any(re.search(r"禁止|不得|取消|不再|无须|无需|未通过", v) for v in values)
+    )
+
+
+class LocalSlots:
+    """One admission controller shared by the private batch's governance roles."""
+
+    def __init__(self):
+        self.condition = asyncio.Condition()
+        self.active = [0, 0]
+        self.limit = 96
+        self.successes = 0
+        self.next_raise = 0
+
+    @asynccontextmanager
+    async def reserve(self, thinking):
+        async with self.condition:
+            await self.condition.wait_for(
+                lambda: (
+                    sum(self.active) < self.limit
+                    and self.active[thinking]
+                    < (
+                        min(64, self.limit - 64)
+                        if thinking
+                        else min(96, self.limit - 32)
+                    )
+                )
+            )
+            self.active[thinking] += 1
+        try:
+            yield
+        finally:
+            async with self.condition:
+                self.active[thinking] -= 1
+                self.condition.notify_all()
+
+    def observe(self, success):
+        now = time.monotonic()
+        if not success:
+            self.limit = max(72, int(self.limit * 0.75))
+            self.next_raise = now + 60
+            self.successes = 0
+        elif now >= self.next_raise and self.limit < 128:
+            self.successes += 1
+            if self.successes >= self.limit:
+                self.limit = min(128, self.limit + 8)
+                self.successes = 0
+                self.next_raise = now + 30
 
 
 def structured_options():
@@ -76,10 +143,20 @@ class _BailianSlots:
 
 class GovernanceCompletion:
     def __init__(self):
+        self.local = get_env_value("KNOWLEDGE_LOCAL_GOVERNANCE", False, bool)
         self.bailian = get_env_value("KNOWLEDGE_BAILIAN_GOVERNANCE", False, bool)
         self.paused = get_env_value("KNOWLEDGE_BAILIAN_PAUSED", False, bool)
         self.rewrite = get_env_value("KNOWLEDGE_REWRITE_LLM_ENABLED", False, bool)
         self.debate = get_env_value("KNOWLEDGE_DEBATE_LLM_ENABLED", False, bool)
+        if self.local:
+            if self.bailian or self.paused:
+                raise ValueError("Conflicting governance routes")
+            self.rewrite = self.debate = True
+            self.concurrency = 128
+            self._slots = LocalSlots()
+            self._request = self._local_request
+            logger.info("Local hybrid governance ready: 29733, initial=96 maximum=128")
+            return
         if self.paused:
             if not self.bailian:
                 raise ValueError("Cannot pause an unconfigured Bailian route")
@@ -121,7 +198,91 @@ class GovernanceCompletion:
             raise ValueError(f"{name} is required when the governance model is enabled")
         return value
 
-    async def complete(self, prompt, *, max_tokens=None):
+    @property
+    def dedicated(self):
+        return self.local or self.bailian
+
+    async def validated(self, operation, *, thinking=False):
+        """Upgrade a pure generation operation once, before persistence."""
+        if not self.local:
+            return await operation()
+        token = _thinking.set(thinking)
+        try:
+            try:
+                return await operation()
+            except ValueError as exc:
+                from .incremental_writer import PromptBudgetExceeded
+
+                if thinking or isinstance(exc, PromptBudgetExceeded):
+                    raise
+                logger.info("Local governance validation retry with thinking")
+                _thinking.set(True)
+                return await operation()
+        finally:
+            _thinking.reset(token)
+
+    async def _local_request(self, prompt, *, thinking, max_tokens, timeout):
+        import httpx
+
+        payload = dict(
+            model="qwen38-flash-next-29733",
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.6,
+            top_p=0.95,
+            max_tokens=max_tokens,
+            chat_template_kwargs={"enable_thinking": thinking},
+        )
+        async with httpx.AsyncClient(trust_env=False, timeout=timeout) as client:
+            for attempt in range(4):
+                try:
+                    response = await client.post(
+                        "http://127.0.0.1:29733/v1/chat/completions",
+                        json=payload,
+                        headers={"Authorization": "Bearer EMPTY"},
+                    )
+                    response.raise_for_status()
+                    break
+                except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                    if (
+                        isinstance(exc, httpx.HTTPStatusError)
+                        and exc.response.status_code < 500
+                        and exc.response.status_code != 429
+                    ):
+                        raise
+                    self._slots.observe(False)
+                    if attempt == 3:
+                        raise
+                    await asyncio.sleep(2**attempt)
+        obj = response.json()
+        choice = obj["choices"][0]
+        logger.info(
+            "Local governance thinking=%s limit=%d finish=%s tokens=%s",
+            thinking,
+            self._slots.limit,
+            choice["finish_reason"],
+            obj.get("usage", {}).get("completion_tokens"),
+        )
+        self._slots.observe(True)
+        text = choice["message"].get("content")
+        if (
+            choice["finish_reason"] != "stop"
+            or not text
+            or "<think>" in text
+            or "</think>" in text
+        ):
+            raise ValueError("Incomplete local governance response")
+        return text
+
+    async def complete(self, prompt, *, max_tokens=None, thinking=False):
+        if self.local:
+            thinking = thinking or _thinking.get()
+            async with self._slots.reserve(thinking):
+                return await self._request(
+                    prompt,
+                    thinking=thinking,
+                    max_tokens=8192 if thinking else 4096,
+                    timeout=300 if thinking else 180,
+                )
         if self.paused:
             raise RuntimeError("Bailian governance is paused")
         # Each API worker runs one event loop. Workspaces using the same

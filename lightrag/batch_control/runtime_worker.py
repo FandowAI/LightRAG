@@ -141,6 +141,22 @@ def configure_embedding_runtime(spec: dict) -> dict | None:
             "Embedding replica changed after provider admission was compiled"
         )
     bailian = (settings or {}).get("bailian_governance") is True
+    local = (settings or {}).get("local_governance") is True
+    if local != (environment.get("KNOWLEDGE_LOCAL_GOVERNANCE") == "true"):
+        raise ValueError(
+            "Local governance route changed after provider admission was compiled"
+        )
+    if local:
+        from .provider_quota.core import QuotaStore
+
+        admission = startup["provider_admission"]
+        url = "http://127.0.0.1:29733/v1"
+        if (
+            bailian
+            or url not in admission["endpoints"]
+            or QuotaStore(admission["registry"]).limits(url).max_concurrent != 128
+        ):
+            raise ValueError("Missing local governance quota or conflicting route")
     if bailian != (environment.get("KNOWLEDGE_BAILIAN_GOVERNANCE") == "true"):
         raise ValueError(
             "Governance route changed after provider admission was compiled"
@@ -183,7 +199,10 @@ def configure_split_ingestion(settings, workers, storage_mode):
     claims = int(settings["claim_workers"])
     discovery = int(settings.get("discovery_workers", 1))
     base = int(settings.get("discovery_base", discovery))
-    dedicated = settings.get("bailian_governance") is True
+    dedicated = (
+        settings.get("bailian_governance") is True
+        or settings.get("local_governance") is True
+    )
     paused = settings.get("bailian_paused", False)
     if not isinstance(paused, bool) or (paused and not dedicated):
         raise ValueError("Bailian pause requires a dedicated governance pool")

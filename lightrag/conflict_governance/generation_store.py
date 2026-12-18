@@ -180,12 +180,13 @@ def _page(db, topic_id):
             "SELECT report FROM history_publications WHERE topic_id=? AND revision=? AND valid=1",
             (topic_id, g["base_revision"]),
         ).fetchone()[0]
-    title = db.execute(
-        "SELECT title FROM history_topics WHERE id=?", (topic_id,)
-    ).fetchone()[0]
+    title, error = db.execute(
+        "SELECT title,error FROM history_topics WHERE id=?", (topic_id,)
+    ).fetchone()
     return {
         "id": topic_id,
         "title": title,
+        "previous_error": bool(error),
         "revision": g["revision"],
         "members": [by_id[cid] for cid in ids],
         "base_report": json.loads(base) if base else None,
