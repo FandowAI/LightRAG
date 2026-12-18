@@ -41,8 +41,6 @@ class MergeQueue(asyncio.Queue):
         self.active = Counter()
         self.large_active = 0
         self.hot = Counter()
-        self.high = max(1, capacity * 3 // 5) if rolling else capacity
-        self.low = self.high // 3 if rolling else capacity - 1
         self.room = asyncio.Event()
         self.room.set()
 
@@ -55,7 +53,7 @@ class MergeQueue(asyncio.Queue):
             chunks >= 30 or len(names) + relations >= 350,
         )
         await self.put(ticket)
-        if self.qsize() >= self.high:
+        if self.full():
             self.room.clear()
         logger.info("Extraction queued doc_id=%s depth=%d", doc_id, self.qsize())
 
@@ -88,8 +86,9 @@ class MergeQueue(asyncio.Queue):
                 self._queue.remove(best)
                 self._queue.appendleft(best)
         item = super()._get()
-        if self.qsize() <= self.low:
-            self.room.set()
+        # Resume both page reads and extraction on the first free place.
+        # Concurrent producers still pass through the bounded put() above.
+        self.room.set()
         self.large_active += item.large
         # Remember recent collisions only. These are hints, never identities.
         self.hot.update(item.names.intersection(self.active))
@@ -154,7 +153,7 @@ class ExtractionJournal:
     def __init__(
         self, path: Path, revision: str, *, workers=6, capacity=500, workspace=""
     ):
-        if not 1 <= workers <= 8 or not 1 <= capacity <= 500:
+        if not 1 <= workers <= 16 or not 1 <= capacity <= 500:
             raise ValueError("Invalid merge queue limits")
         self.path = path
         self.revision = revision

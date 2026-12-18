@@ -57,8 +57,9 @@ deduplication; mailbox notifications stay with the supervisor until drain.
 Cancellation and sticky manual requests preempt the next page. The bounded
 priority recovery page still drains separately. A failed page read re-arms
 rescan and lets earlier publications finish before surfacing the error.
-At 60% of merge capacity, stop new extractions and refills, then resume
-at 20%. Already active producers may finish; the hard queue limit remains.
+Stop new extractions and refills only at the queue limit (at most 500);
+resume on the first departure. Concurrent producers still await a bounded
+put. Up to 16 merge workers can consume tickets in the same managed writer.
 Large documents have two soft slots. Rank by active collisions and recent
 contention, then by slot class and age. Queued demand does not count as
 active contention. Scheduling hints never grant permission to publish.
@@ -80,14 +81,19 @@ snapshot under writer locks. A retry can reuse a reducer only when its
 resolved input, graph and tracking rows (including endpoint effects from
 earlier reducers in this plan) match. Replay includes vector tombstones,
 tracking, graph deltas and truncations. Never replay a partially published
-plan. After four conflicts take all planning slots for progress. Inspect
+plan. After two conflicts take a publication turn on resolved names and
+endpoints before reading the next snapshot, never all planning slots.
+Other plans take their turn after preparation. Grant disjoint sets together;
+a blocked ticket lends its free keys for up to eight overlapping grants.
+Release on every exit, including cancellation. Turns precede identity
+and graph locks and never replace them. Inspect `turn_wait`, `scoped_retries`,
 `reused`, `reducers`, `identity_conflicts`, `snapshot_conflicts` and
 `Merge dequeued` wait/depth alongside actual PROCESSED transitions.
 
 Rolling planners reserve resolved names for one attempt, atomically joining
 the tail for each name. Each ticket waits only on older tickets, never
 under a real writer lock. Independent reducers proceed while shared names
-wait up to 20 seconds per attempt before refreshing affected rows.
+wait up to one second per attempt before refreshing affected rows.
 A timeout falls back to optimistic validation. The locked conflict snapshot
 can seed the next speculative attempt but never replaces its final
 validation. `vector_warm` overlaps
@@ -101,8 +107,15 @@ the document's retries. The prompt, extract callable, model identity and
 cache must match. In-flight calls belong to their originating document.
 Truncation reporting and evidence writes remain local to each reducer.
 
-Saturated KEEP names skip the advisory wait. Any change to graph or tracking
-inputs, even an append beyond the visible cap, requires the normal retry.
+Saturated KEEP names skip the advisory wait. Even an append beyond the
+visible cap invalidates the original snapshot. Rolling plans may rebuild
+a fresh overlay from the locked snapshot in dependency order, recomputing
+up to 32 changed reducers. A new model prompt, unwarmed vector text with
+prefetch enabled, changed node membership or expanded identity domain
+requires a new attempt outside the locks. Count successful rebuilds as
+`snapshot_repairs` and retries as `snapshot_conflicts`; sum both to measure
+raw snapshot drift. `changed_nodes`, `changed_edges`, `changed_entity_sources`
+and `changed_relation_sources` count differing rows across all attempts.
 
 The managed LLM cache imports flat JSON into `llm_response_cache.sqlite3`
 once in a WAL transaction. Its schema version marks a successful import;

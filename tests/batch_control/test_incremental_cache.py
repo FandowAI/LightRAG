@@ -193,8 +193,9 @@ async def test_pg_governance_worker_budget_requires_dedicated_pool(monkeypatch):
     assert os.environ["KNOWLEDGE_REQUIRE_PG"] == "1"
 
 
-async def test_paused_bailian_keeps_evidence_without_running_governance(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("provider", ["bailian", "local"])
+async def test_paused_provider_keeps_evidence_without_running_governance(
+    tmp_path, monkeypatch, provider
 ):
     import asyncio
     import os
@@ -205,15 +206,15 @@ async def test_paused_bailian_keeps_evidence_without_running_governance(
     from lightrag.conflict_governance.store import GovernanceStore
 
     monkeypatch.setattr(os, "environ", os.environ.copy())
-    monkeypatch.setenv("KNOWLEDGE_BAILIAN_GOVERNANCE", "true")
+    monkeypatch.setenv(f"KNOWLEDGE_{provider.upper()}_GOVERNANCE", "true")
     monkeypatch.setenv("KNOWLEDGE_REWRITE_LLM_ENABLED", "true")
     monkeypatch.delenv("KNOWLEDGE_GOVERNANCE_LLM_API_KEY", raising=False)
     settings = {
         "batch_graph_merge": True,
         "claim_workers": 2,
         "draft_retry_tokens": 8192,
-        "bailian_governance": True,
-        "bailian_paused": True,
+        f"{provider}_governance": True,
+        f"{provider}_paused": True,
     }
     configure_split_ingestion(settings, 1, "neo4j_milvus")
     store = GovernanceStore(tmp_path / "ledger.sqlite3")
@@ -222,6 +223,7 @@ async def test_paused_bailian_keeps_evidence_without_running_governance(
         _role_llm_states={"extract": SimpleNamespace(wrapped=extract)}
     )
     service = ConflictGovernance(rag, store)
+    assert service.topic_history.governance_model.paused
     chunks = {"c": {"content": "source text"}}
     await service.stage("doc", "d.md", chunks)
     await service.record("doc", "d.md", chunks)

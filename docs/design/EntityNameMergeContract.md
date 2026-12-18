@@ -78,10 +78,12 @@ to scalar merging; the storage format and collections are the same.
   types are included. Stripe collisions only reduce concurrency. Custom
   journals and resume purges that may touch the graph take all stripes.
 * Resolve again and compare the rewritten fragments, graph rows and full
-  tracking rows, including absence. A mismatch releases all writer locks and
-  prepares again. Three preparations may overlap; after two conflicts a
-  planner drains its peers before retrying. Four unstable attempts fail the
-  document before staging. No write failure is retried as a snapshot conflict.
+  tracking rows, including absence. A mismatch requires a new preparation
+  outside writer locks unless the locked snapshot supports a bounded
+  model-free rebuild (see `PipelineConcurrencyContract.md`). After two
+  conflicts, reserve the resolved endpoints for preparation without stopping
+  unrelated planners. Six unstable attempts fail the document before staging.
+  No write failure is retried as a snapshot conflict.
 * Only validated decisions stage conflict evidence. Phase 0 flushes both
   anchors and advances the mutation marker before tracking, batched nodes,
   batched edges, vector buffering and name/alias publication. Each Neo4j

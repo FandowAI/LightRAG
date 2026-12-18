@@ -59,7 +59,7 @@ class ConflictGovernance:
         self._rescan.set()
         if self.topic_history.governance_model.paused:
             self.topic_history.backfill_state = "paused"
-            logger.info("Bailian governance paused; evidence capture remains active")
+            logger.info("Dedicated governance paused; evidence capture remains active")
             return
         self._topic_worker = asyncio.create_task(
             self.topic_history.run(), name="knowledge-topic-histories"

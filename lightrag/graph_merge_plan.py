@@ -8,7 +8,7 @@ escapes until identity, graph and tracking inputs validate under writer locks.
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from time import perf_counter
 from zlib import crc32
@@ -19,7 +19,7 @@ from lightrag import operate
 from lightrag.constants import SOURCE_IDS_LIMIT_METHOD_KEEP
 from lightrag.enterprise_identity import normalize_name
 from lightrag.enterprise_knowledge import alias_rows
-from lightrag.kg.shared_storage import get_storage_keyed_lock
+from lightrag.kg.shared_storage import PipelineStatusLogger, get_storage_keyed_lock
 from lightrag.utils import (
     TokenLimitTruncationTally,
     is_truncated_response,
@@ -57,9 +57,7 @@ class _Reservation:
         return False
 
 
-async def _reservation(manager, plan, original, names):
-    snapshot = manager.snapshot()
-    settings = snapshot["settings"]
+def _identity_labels(plan, original, names):
     labels = {normalize_name(n) for n in names}
     for nodes, _ in original:
         for rows in nodes.values():
@@ -75,6 +73,13 @@ async def _reservation(manager, plan, original, names):
                 normalize_name(a["name"]) for a in alias_rows(node) if a.get("name")
             )
     labels.discard("")
+    return labels
+
+
+async def _reservation(manager, plan, original, names):
+    snapshot = manager.snapshot()
+    settings = snapshot["settings"]
+    labels = _identity_labels(plan, original, names)
     vectors = None
     if names and len(names) <= 512:
         vectors = await manager.vector_cache.directions(names)
@@ -231,17 +236,24 @@ async def _planning_names(manager):
         ticket.set_result(None)
 
 
+class _NeedsPreparation(Exception):
+    """Locked replay encountered a new model input."""
+
+
 class _SummaryRequests:
     """Reuse only completed, non-truncated summaries within one document."""
 
-    def __init__(self, timings):
+    def __init__(self, timings, *, cache_only=None):
         self.timings = timings
-        self.completed = {}
+        self.completed = {} if cache_only is None else cache_only
+        self.cache_only = cache_only is not None
 
     async def run(self, key, request):
         if key in self.completed:
             self.timings["summary_reused"] += 1
             return self.completed[key]
+        if self.cache_only:
+            raise _NeedsPreparation
         result = await request()
         if not is_truncated_response(result[0]):
             self.completed[key] = result
@@ -366,7 +378,7 @@ class GraphMergePlan(Overlay):
             started = perf_counter()
             pending = {p for line in self.peers.values() for p in line}
             # Bound the whole advisory wait, including on retries.
-            while pending and (left := 20 - (perf_counter() - started)) > 0:
+            while pending and (left := 1 - (perf_counter() - started)) > 0:
                 _, pending = await asyncio.wait(pending, timeout=min(1, left))
                 await self.manager._check_cancel(self.stores)
             self.timings["peer_wait"] += perf_counter() - started
@@ -430,7 +442,7 @@ class GraphMergePlan(Overlay):
                 await asyncio.sleep(0)
         return pending
 
-    async def reduce(self, names, rows, status_logger):
+    async def reduce(self, names, rows, status_logger, *, repair=False):
         """Run under private endpoint locks. Match every input, including absence."""
         if self.peers and any(name in self.peers for name in names):
             await self._refresh_shared()
@@ -440,6 +452,8 @@ class GraphMergePlan(Overlay):
             _, delta, result = old
             self.reused += 1
         else:
+            if repair and len(self.reducers) - self.reused >= 32:
+                raise _NeedsPreparation
             delta = Overlay(inputs)
             common = dict(
                 knowledge_graph_inst=delta,
@@ -479,6 +493,42 @@ class GraphMergePlan(Overlay):
         await delta.relation_vectors.apply(self.relation_vectors)
         if self.prefetch:
             self.prefetch.offer(delta)
+
+    async def repair(self, latest, summaries, warmed):
+        """Recompute from locked rows on a fresh overlay, never patch stale writes.
+
+        The reducer log is in dependency order: nodes precede edges, and
+        edges touching the same endpoint were serialized. Re-evaluate exact
+        inputs including both endpoints after every replay. A cache miss
+        abandons this private copy before any real mutation.
+        """
+        fresh = GraphMergePlan(self.resolved, self.stores, self.manager)
+        Overlay.__init__(fresh, latest)
+        fresh.previous = self.reducers
+        fresh.peers = {}
+        fresh.prefetch = None
+        fresh.config = dict(
+            self.config,
+            _merge_summaries=_SummaryRequests(
+                self.timings, cache_only=summaries.completed
+            ),
+        )
+        status = PipelineStatusLogger(self.stores.get("pipeline_status"))
+        for i, (names, (rows, _, _)) in enumerate(self.reducers.items()):
+            if i % 128 == 0:
+                await self.manager._check_cancel(self.stores)
+                await asyncio.sleep(0)
+            try:
+                await fresh.reduce(names, rows, status, repair=True)
+            except _NeedsPreparation:
+                return None
+        if self.prefetch and any(
+            row["content"] not in warmed
+            for vectors in (fresh.entity_vectors, fresh.relation_vectors)
+            for row in vectors.updates.values()
+        ):
+            return None
+        return fresh
 
     def domains(self, manager, original):
         raw_names, _ = operate.collect_kg_merge_candidates(original)
@@ -563,6 +613,14 @@ async def commit_batch(manager, original, options, timings):
         unscheduled=0,
         summary_reused=0,
         refreshed_names=0,
+        turn_wait=0.0,
+        scoped_retries=0,
+        snapshot_repairs=0,
+        repair_time=0.0,
+        changed_nodes=0,
+        changed_edges=0,
+        changed_entity_sources=0,
+        changed_relation_sources=0,
     )
     summaries = _SummaryRequests(timings)
     timings.update(reused=0, reducers=0, identity_conflicts=0, snapshot_conflicts=0)
@@ -570,16 +628,18 @@ async def commit_batch(manager, original, options, timings):
         timings["retries"] = attempt
         queued = perf_counter()
         async with (
-            manager.planning_slot(exclusive=attempt >= 4),
+            manager._planning_slots,
             _planning_names(manager) as reserve,
+            AsyncExitStack() as turn,
         ):
             timings["admission"] += perf_counter() - queued
             await manager._check_cancel(options)
             started = perf_counter()
             # Locked validation produced a newer, complete speculative input.
-            # Always re-resolve and re-read again before publication. Exclusive
-            # fallback starts fresh after waiting for all peers to finish.
-            if retry_snapshot is not None and attempt < 4:
+            # Always re-resolve and re-read again before publication. Protected
+            # retries take an early turn only for their resolved endpoints.
+            protected = attempt >= 2
+            if retry_snapshot is not None and not protected:
                 resolved, snapshot = retry_snapshot
                 timings["snapshot_reuse"] += 1
             else:
@@ -587,12 +647,20 @@ async def commit_batch(manager, original, options, timings):
                 snapshot = None
             retry_snapshot = None
             plan = GraphMergePlan(resolved, options, manager)
-            peers = reserve(plan.names)
+            peers = {} if protected else reserve(plan.names)
             cache = getattr(manager, "vector_cache", None)
             if cache and (extra := set(plan.names) - raw_names):
                 await cache.prepare(extra, lambda: manager._check_cancel(options))
             stamp = perf_counter()
             timings["plan_resolve"] += stamp - started
+            if protected:
+                timings["scoped_retries"] += 1
+                await turn.enter_async_context(
+                    manager.publication_turn(plan.names, timings, options)
+                )
+                await manager._check_cancel(options)
+                started += perf_counter() - stamp
+                stamp = perf_counter()
             if snapshot is None:
                 snapshot = await Snapshot.read(plan.names, plan.pairs, options)
             timings["snapshot_read"] += perf_counter() - stamp
@@ -624,6 +692,10 @@ async def commit_batch(manager, original, options, timings):
                 reservation = await _reservation(manager, plan, original, names)
             timings["reservation"] += perf_counter() - stamp
             timings["prepare"] += perf_counter() - started
+            if not protected:
+                await turn.enter_async_context(
+                    manager.publication_turn(plan.names, timings, options)
+                )
             waiting = perf_counter()
             async with (
                 _identity_lock(manager, stripes, reservation),
@@ -648,9 +720,39 @@ async def commit_batch(manager, original, options, timings):
                     latest = await Snapshot.read(plan.names, plan.pairs, options)
                     timings["validation_read"] += perf_counter() - stamp
                     if plan.base != latest:
-                        timings["snapshot_conflicts"] += 1
-                        retry_snapshot = (current, latest)
-                        continue
+                        stamp = perf_counter()
+                        for field, metric in (
+                            ("nodes", "changed_nodes"),
+                            ("edges", "changed_edges"),
+                            ("entities", "changed_entity_sources"),
+                            ("relations", "changed_relation_sources"),
+                        ):
+                            old, new = getattr(plan.base, field), getattr(latest, field)
+                            timings[metric] += sum(
+                                old.get(k) != new.get(k)
+                                for k in old.keys() | new.keys()
+                            )
+                        repaired = None
+                        if (
+                            manager.reserve_plans
+                            and plan.base.nodes.keys() == latest.nodes.keys()
+                        ):
+                            repaired = await plan.repair(latest, summaries, warmed)
+                        timings["repair_time"] += perf_counter() - stamp
+                        if (
+                            repaired is None
+                            or repaired.domains(manager, original) != (stripes, names)
+                            or (
+                                reservation
+                                and not _identity_labels(repaired, original, names)
+                                <= reservation.labels
+                            )
+                        ):
+                            timings["snapshot_conflicts"] += 1
+                            retry_snapshot = (current, latest)
+                            continue
+                        plan = repaired
+                        timings["snapshot_repairs"] += 1
                     await manager._check_cancel(options)
                     if hook:
                         await hook(original, resolved, decisions)

@@ -14,13 +14,7 @@ import math
 import sqlite3
 from collections import defaultdict
 from contextvars import ContextVar
-from contextlib import (
-    AsyncExitStack,
-    asynccontextmanager,
-    closing,
-    contextmanager,
-    nullcontext,
-)
+from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import perf_counter
@@ -97,7 +91,7 @@ class EntityMergeManager:
         """Set before starting the first pipeline in this worker."""
         self._max_plans = count
         self._planning_slots = asyncio.Semaphore(count)
-        self._admission = asyncio.Lock()
+        self._publication_turns = {}
         self._identity_changed = asyncio.Condition()
         self._publishing = {}
         self._preparing = {}
@@ -212,15 +206,53 @@ class EntityMergeManager:
                 yield
 
     @asynccontextmanager
-    async def planning_slot(self, *, exclusive):
-        # Hot entities can invalidate a slow plan repeatedly. After contention
-        # let the other planners finish, then run one preparation alone. Never
-        # upgrade a held slot or hold a writer lock while waiting for capacity.
-        async with AsyncExitStack() as stack:
-            async with self._admission:
-                for _ in range(self._max_plans if exclusive else 1):
-                    await stack.enter_async_context(self._planning_slots)
+    async def publication_turn(self, names, timings, options=None):
+        """Serialize overlapping publications, never unrelated preparations.
+
+        Grant the oldest runnable sets atomically, before taking any writer
+        lock. A ticket waiting for A lends B to up to eight later publishers
+        before reserving its own keys to guarantee progress.
+        """
+        started = perf_counter()
+        ticket = asyncio.get_running_loop().create_future()
+        turns = self._publication_turns
+
+        def grant_ready():
+            busy = set()
+            for future, (keys, _) in turns.items():
+                if future.done():
+                    busy.update(keys)
+            waiting = []
+            for future, (keys, passes) in turns.items():
+                if future.done():
+                    continue
+                if not busy.isdisjoint(keys):
+                    if passes >= 8:
+                        busy.update(keys)
+                    else:
+                        waiting.append(future)
+                    continue
+                busy.update(keys)
+                future.set_result(None)
+                for older in waiting:
+                    names, count = turns[older]
+                    if not keys.isdisjoint(names):
+                        turns[older] = (names, count + 1)
+                        if count + 1 >= 8:
+                            busy.update(names)
+
+        turns[ticket] = (frozenset(names), 0)
+        try:
+            grant_ready()
+            while not ticket.done():
+                await asyncio.wait({ticket}, timeout=1)
+                if options:
+                    await self._check_cancel(options)
+            timings["turn_wait"] += perf_counter() - started
             yield
+        finally:
+            del turns[ticket]
+            grant_ready()
 
     async def initialize(self) -> None:
         await self.name_vdb.initialize()

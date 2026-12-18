@@ -150,12 +150,19 @@ class GovernanceCompletion:
         self.local = get_env_value("KNOWLEDGE_LOCAL_GOVERNANCE", False, bool)
         self.bailian = get_env_value("KNOWLEDGE_BAILIAN_GOVERNANCE", False, bool)
         self.paused = get_env_value("KNOWLEDGE_BAILIAN_PAUSED", False, bool)
+        local_paused = get_env_value("KNOWLEDGE_LOCAL_PAUSED", False, bool)
+        if local_paused and not self.local:
+            raise ValueError("Cannot pause an unconfigured local route")
         self.rewrite = get_env_value("KNOWLEDGE_REWRITE_LLM_ENABLED", False, bool)
         self.debate = get_env_value("KNOWLEDGE_DEBATE_LLM_ENABLED", False, bool)
         if self.local:
             if self.bailian or self.paused:
                 raise ValueError("Conflicting governance routes")
             self.rewrite = self.debate = True
+            if local_paused:
+                self.paused = True
+                self.concurrency = 0
+                return
             self.concurrency = 128
             self._slots = LocalSlots()
             self._request = self._local_request
@@ -280,6 +287,8 @@ class GovernanceCompletion:
         return text
 
     async def complete(self, prompt, *, max_tokens=None, thinking=False):
+        if self.paused:
+            raise RuntimeError("Dedicated governance is paused")
         if self.local:
             thinking = thinking or _thinking.get()
             async with self._slots.reserve(thinking):
@@ -298,8 +307,6 @@ class GovernanceCompletion:
                         + prompt,
                         **options,
                     )
-        if self.paused:
-            raise RuntimeError("Bailian governance is paused")
         # Each API worker runs one event loop. Workspaces using the same
         # endpoint on that worker share slots; idle loops are not retained.
         if self.bailian:

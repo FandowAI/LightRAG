@@ -204,8 +204,15 @@ def configure_split_ingestion(settings, workers, storage_mode):
         or settings.get("local_governance") is True
     )
     paused = settings.get("bailian_paused", False)
-    if not isinstance(paused, bool) or (paused and not dedicated):
+    if not isinstance(paused, bool) or (
+        paused and settings.get("bailian_governance") is not True
+    ):
         raise ValueError("Bailian pause requires a dedicated governance pool")
+    local_paused = settings.get("local_paused", False)
+    if not isinstance(local_paused, bool) or (
+        local_paused and settings.get("local_governance") is not True
+    ):
+        raise ValueError("Local pause requires a local governance pool")
     pg = settings.get("pg_governance") is True
     topics = int(settings.get("topic_workers", 60))
     if dedicated:
@@ -223,6 +230,7 @@ def configure_split_ingestion(settings, workers, storage_mode):
     os.environ.update(
         LIGHTRAG_MANAGED_SQLITE_LLM_CACHE="1",
         KNOWLEDGE_BAILIAN_PAUSED=str(paused),
+        KNOWLEDGE_LOCAL_PAUSED=str(local_paused),
         KNOWLEDGE_CLAIM_WORKERS=str(claims),
         KNOWLEDGE_DISCOVERY_WORKERS=str(discovery),
         KNOWLEDGE_DISCOVERY_BASE=str(base),

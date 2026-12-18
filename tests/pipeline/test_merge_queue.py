@@ -12,6 +12,34 @@ from lightrag.utils import compute_mdhash_id
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
 
 
+async def test_rolling_queue_resumes_after_one_departure_at_capacity():
+    from lightrag.merge_queue import MergeQueue
+
+    queue = MergeQueue(5, rolling=True)
+    ctx = SimpleNamespace(pipeline_cancel_event=asyncio.Event())
+    for i in range(5):
+        await asyncio.wait_for(queue.wait_for_room(ctx), 0.5)
+        await queue.submit(str(i), {str(i)}, None)
+    waiting = asyncio.create_task(queue.wait_for_room(ctx))
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    queue.finish(await queue.get())
+    await asyncio.wait_for(waiting, 0.5)
+    assert queue.qsize() == 4
+
+
+async def test_wider_merge_pool_keeps_durable_results_on_restart(tmp_path):
+    from lightrag.merge_queue import ExtractionJournal
+
+    path = tmp_path / "journal.sqlite3"
+    original = ExtractionJournal(path, "rev", workers=8)
+    await original.save("d", "sig", {}, [({}, {})], {}, {})
+    wider = ExtractionJournal(path, "rev", workers=16)
+    assert await wider.load("d", "sig") == ({}, [({}, {})], {}, {})
+    with pytest.raises(ValueError):
+        ExtractionJournal(path, "rev", workers=17)
+
+
 async def test_rolling_sweep_extracts_across_pages_before_first_commit(tmp_path):
     from lightrag.merge_queue import ExtractionJournal
 

@@ -387,6 +387,128 @@ async def test_sparse_retry_schedules_only_dirty_dependencies(worker, monkeypatc
     assert opts["full_entities_storage"].data["retry"]["count"] == 4
 
 
+async def test_tracking_drift_replays_both_endpoints_without_another_plan(worker):
+    manager, graph, opts = worker
+    manager.reserve_plans = True
+    await manager.merge(_chunk_results("base"), doc_id="base", **opts)
+    tracking = opts["entity_chunks_storage"].data
+    relations = opts["relation_chunks_storage"].data
+    key = next(iter(relations))
+    calls = 0
+
+    async def resolve(rows):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            for store, name in (
+                (tracking, "ALICE"),
+                (tracking, "BOB"),
+                (relations, key),
+            ):
+                store[name] = {"chunk_ids": ["base", "peer"], "count": 2}
+        return rows, []
+
+    manager.resolve = resolve
+    result = await manager.merge(_chunk_results("next"), doc_id="next", **opts)
+    for record in (tracking["ALICE"], tracking["BOB"], relations[key]):
+        assert record["chunk_ids"] == ["base", "peer", "next"]
+    assert graph.edges["ALICE", "BOB"]["weight"] >= 3
+    assert result["timings_seconds"]["retries"] == 0
+    assert result["timings_seconds"]["snapshot_repairs"] == 1
+
+
+async def test_repeated_summary_conflict_never_stops_unrelated_publication(worker):
+    manager, graph, opts = worker
+    manager.reserve_plans = True
+    manager.configure_planners(3)
+    opts["global_config"].update(
+        force_llm_summary_on_merge=2, summary_length_recommended=100
+    )
+    opts["global_config"]["tokenizer"].truncate_by_token_limit = lambda text, limit: (
+        SimpleNamespace(end=len(text))
+    )
+    graph.nodes["HOT"] = {**_node_dp("HOT", "base"), "description": "version 0"}
+    entered, release = asyncio.Event(), asyncio.Event()
+    prompts = []
+
+    async def model(prompt, **kwargs):
+        prompts.append(prompt)
+        if len(prompts) <= 4:
+            graph.nodes["HOT"]["description"] = f"version {len(prompts)}"
+        else:
+            entered.set()
+            await release.wait()
+        return "combined"
+
+    opts["global_config"]["role_llm_funcs"] = {"extract": model}
+
+    async def merge(name, doc):
+        return await manager.merge(
+            [({name: [_node_dp(name, doc)]}, {})], doc_id=doc, **opts
+        )
+
+    hot = asyncio.create_task(merge("HOT", "hot"))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert "version 4" in prompts[-1]
+        await asyncio.wait_for(merge("COLD", "cold"), 1)
+        assert "COLD" in graph.nodes and "hot" not in opts["full_entities_storage"].data
+    finally:
+        release.set()
+        await asyncio.wait_for(hot, 3)
+    assert graph.nodes["HOT"]["description"] == "combined"
+    assert opts["entity_chunks_storage"].data["HOT"]["chunk_ids"] == ["base", "hot"]
+
+
+async def test_waiting_publisher_does_not_block_an_uncontended_endpoint(worker):
+    manager, _, opts = worker
+    entered = asyncio.Event()
+    timings = {"turn_wait": 0.0}
+
+    async def publish():
+        async with manager.publication_turn(["A", "B"], timings):
+            entered.set()
+
+    async with manager.publication_turn(["A"], timings):
+        pending = asyncio.create_task(publish())
+        try:
+            await asyncio.sleep(0)
+            assert not entered.is_set()
+            await asyncio.wait_for(
+                manager.merge([({"B": [_node_dp("B", "b")]}, {})], doc_id="b", **opts),
+                1,
+            )
+            assert not entered.is_set()
+        finally:
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+    assert not manager._publication_turns
+    await asyncio.wait_for(publish(), 1)
+    assert entered.is_set()
+
+
+async def test_overlapping_publishers_cannot_starve_an_older_pair(worker):
+    manager, _, _ = worker
+    times = {"turn_wait": 0.0}
+    order = []
+
+    async def publish(*names):
+        async with manager.publication_turn(names, times):
+            order.append(names)
+
+    async with manager.publication_turn(["A"], times):
+        pair = asyncio.create_task(publish("A", "B"))
+        await asyncio.sleep(0)
+        for _ in range(8):
+            await asyncio.wait_for(publish("B"), 1)
+        late = asyncio.create_task(publish("B"))
+        await asyncio.sleep(0)
+        await asyncio.wait_for(publish("C"), 1)
+    await asyncio.wait_for(asyncio.gather(pair, late), 1)
+    assert order[-3:] == [("C",), ("A", "B"), ("B",)]
+
+
 @pytest.mark.parametrize("refed", [False, True])
 async def test_keep_hotspot_revalidates_concurrent_tracking_changes(worker, refed):
     import json
@@ -415,7 +537,7 @@ async def test_keep_hotspot_revalidates_concurrent_tracking_changes(worker, refe
     rows[0][0]["ALICE"][0]["aliases"] = ["Al"]
     rows[0][0]["ALICE"][0]["description"] = "new evidence"
     rows[0][1]["ALICE", "BOB"][0]["source_id"] = "edge"
-    await manager.merge(rows, doc_id="append", **opts)
+    result = await manager.merge(rows, doc_id="append", **opts)
     assert tracking["ALICE"]["chunk_ids"] == ["base", "peer", "c1", "edge"]
     assert graph.nodes["ALICE"]["source_id"] == "base"
     node = graph.nodes["ALICE"]
@@ -423,7 +545,10 @@ async def test_keep_hotspot_revalidates_concurrent_tracking_changes(worker, refe
     assert json.loads(node["entity_resolution_aliases"])[0]["name"] == "Al"
     assert ("new evidence" in node["description"]) is refed
     assert graph.edges["ALICE", "BOB"]["source_id"] == "edge"
-    assert validations == 3
+    assert validations == 2
+    timing = result["timings_seconds"]
+    assert timing["changed_nodes"] == timing["changed_entity_sources"] == 1
+    assert timing["snapshot_repairs"] == 1
 
 
 async def test_hot_followers_refresh_in_turn_instead_of_racing(worker, monkeypatch):
