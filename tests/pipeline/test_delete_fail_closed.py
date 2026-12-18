@@ -804,6 +804,82 @@ async def test_resume_purge_does_not_falsely_mark_a_pre_graph_document(tmp_path)
 
 
 @pytest.mark.asyncio
+async def test_retry_after_resume_interrupted_before_new_graph_merge(
+    tmp_path, monkeypatch
+):
+    """A second retry must still have proof after the first purge retired its journal."""
+    rag = await _build_rag(tmp_path, f"dfc-{uuid4().hex[:8]}")
+    try:
+        doc_id = await _ingest(rag)
+        chunks = await _chunk_ids(rag, doc_id)
+        await rag.doc_status.update_doc_status_fields(
+            doc_id, {"status": DocStatus.PENDING}
+        )
+        await rag.doc_status.index_done_callback()
+
+        async def interrupted(**kwargs):
+            raise RuntimeError("interrupted before publication")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(pipeline_module, "merge_nodes_and_edges", interrupted)
+            await rag.apipeline_process_enqueue_documents()
+
+        row = await rag.doc_status.get_by_id(doc_id)
+        assert row["status"] == DocStatus.FAILED
+        assert "interrupted before publication" in row["error_msg"]
+        assert await _chunk_ids(rag, doc_id) == chunks
+        assert KG_PURGE_METADATA_KEY not in row["metadata"]
+        assert row["metadata"][KG_WRITE_STATE_METADATA_KEY] == (
+            KG_WRITE_STATE_GRAPH_MUTATION_STARTED
+        )
+        assert await rag.chunk_entity_relation_graph.get_node("ALICE") is None
+
+        await request_failed_retry(rag)
+        await rag.apipeline_process_enqueue_documents()
+        assert (await rag.doc_status.get_by_id(doc_id))["status"] == DocStatus.PROCESSED
+        assert await rag.chunk_entity_relation_graph.has_edge("ACME", "ALICE")
+        assert (await rag.adelete_by_doc_id(doc_id)).status == "success"
+        assert await rag.chunk_entity_relation_graph.get_node("ALICE") is None
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_resume_anchor_write_failure_keeps_purge_proof_for_retry(
+    tmp_path, monkeypatch
+):
+    rag = await _build_rag(tmp_path, f"dfc-{uuid4().hex[:8]}")
+    try:
+        doc_id = await _ingest(rag)
+        await rag.doc_status.update_doc_status_fields(
+            doc_id, {"status": DocStatus.PENDING}
+        )
+        await rag.doc_status.index_done_callback()
+
+        async def unavailable(data):
+            raise RuntimeError("relation anchor unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(rag.full_relations, "upsert", unavailable)
+            await rag.apipeline_process_enqueue_documents()
+        row = await rag.doc_status.get_by_id(doc_id)
+        assert row["status"] == DocStatus.FAILED
+        assert "relation anchor unavailable" in row["error_msg"]
+        assert (
+            row["metadata"][KG_PURGE_METADATA_KEY]["phase"] == KG_PURGE_PHASE_COMPLETED
+        )
+
+        await request_failed_retry(rag)
+        await rag.apipeline_process_enqueue_documents()
+        row = await rag.doc_status.get_by_id(doc_id)
+        assert row["status"] == DocStatus.PROCESSED
+        assert KG_PURGE_METADATA_KEY not in row["metadata"]
+        assert await rag.chunk_entity_relation_graph.has_edge("ACME", "ALICE")
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
 async def test_reprocess_clears_stale_chunk_list_after_purge(tmp_path):
     """A successful resume purge must persist the emptied chunk list.
 

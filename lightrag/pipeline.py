@@ -144,6 +144,7 @@ from lightrag.utils_pipeline import (
     compute_text_content_hash,
     doc_status_custom_chunk_patch,
     doc_status_field,
+    doc_status_kg_purge_journal,
     doc_status_parse_failure_fields,
     doc_status_transition_metadata,
     get_duplicate_doc_by_content_hash,
@@ -5978,6 +5979,16 @@ class _PipelineMixin:
                 pending_tasks = first_stage_tasks + (
                     [entity_relation_task] if entity_relation_task else []
                 )
+                # A failed resume may already have removed the old anchors.
+                # FAILED replaces metadata, so carry the durable purge phase,
+                # not the snapshot from before the purge began.
+                if status_doc.chunks_list and not first_stage_tasks:
+                    stored = await require_doc_status_record(
+                        self.doc_status, doc_id, purpose="preserve resume purge proof"
+                    )
+                    purge = doc_status_kg_purge_journal(stored)
+                    if purge is not None:
+                        extraction_meta[KG_PURGE_METADATA_KEY] = purge
                 await self._finalize_doc_failure(
                     ctx=ctx,
                     doc_id=doc_id,
@@ -6278,12 +6289,10 @@ class _PipelineMixin:
         # A journalled rebuild reads and then replaces shared graph rows. It
         # must not straddle the validation/publication of an optimistic merge.
         manager = getattr(self, "entity_merge", None)
+        write_state = (status_doc.metadata or {}).get(KG_WRITE_STATE_METADATA_KEY)
+        pre_graph = write_state == KG_WRITE_STATE_PRE_GRAPH
         async with AsyncExitStack() as stack:
-            if (
-                getattr(manager, "batch_merge", False) is True
-                and (status_doc.metadata or {}).get(KG_WRITE_STATE_METADATA_KEY)
-                != KG_WRITE_STATE_PRE_GRAPH
-            ):
+            if getattr(manager, "batch_merge", False) is True and not pre_graph:
                 await stack.enter_async_context(manager.lock())
             await self._purge_doc_chunks_and_kg(
                 doc_id,
@@ -6291,6 +6300,17 @@ class _PipelineMixin:
                 pipeline_status=pipeline_status,
                 pipeline_status_lock=pipeline_status_lock,
             )
+            if not pre_graph:
+                # Only a successful whole-document purge proves this empty
+                # contribution set. Keep that proof across cancellation after
+                # new chunks are staged but before Phase 0 replaces both rows.
+                await self.full_entities.upsert(
+                    {doc_id: {"entity_names": [], "count": 0}}
+                )
+                await self.full_relations.upsert(
+                    {doc_id: {"relation_pairs": [], "count": 0}}
+                )
+                await self._flush_storages([self.full_entities, self.full_relations])
         # The status_doc carries chunks_list / chunks_count from the prior
         # run; clear them so subsequent state-machine upserts don't write
         # back stale IDs.
@@ -6310,6 +6330,8 @@ class _PipelineMixin:
         )
         status_doc.chunks_list = []
         status_doc.chunks_count = 0
+        if status_doc.metadata:
+            status_doc.metadata.pop(KG_PURGE_METADATA_KEY, None)
 
     async def _mark_graph_mutation_started(
         self, doc_id: str, status_doc: DocProcessingStatus | None = None
