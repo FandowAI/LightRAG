@@ -193,6 +193,78 @@ async def test_pg_governance_worker_budget_requires_dedicated_pool(monkeypatch):
     assert os.environ["KNOWLEDGE_REQUIRE_PG"] == "1"
 
 
+async def test_post_import_writers_can_fill_the_shared_tokenhub_quota(
+    monkeypatch, tmp_path
+):
+    import os
+    from unittest.mock import AsyncMock
+
+    from lightrag.batch_control.provider_quota.core import QuotaStore
+    from lightrag.batch_control.runtime_process import atomic_json
+    from lightrag.batch_control.runtime_worker import (
+        configure_embedding_runtime,
+        configure_split_ingestion,
+    )
+    from lightrag.conflict_governance.llm import GovernanceCompletion
+
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    url = "https://tokenhub.tencentmaas.com/v1"
+    monkeypatch.setenv("EXTRACT_LLM_BINDING_HOST", url)
+    monkeypatch.setenv("EXTRACT_LLM_MODEL", "Model")
+    monkeypatch.setenv("KNOWLEDGE_REWRITE_LLM_ENABLED", "true")
+    monkeypatch.setenv("KNOWLEDGE_GOVERNANCE_LLM_MODEL", "model")
+    monkeypatch.setenv("KNOWLEDGE_GOVERNANCE_LLM_BASE_URL", url)
+    monkeypatch.setenv("KNOWLEDGE_GOVERNANCE_LLM_API_KEY", "test")
+    monkeypatch.setenv("KNOWLEDGE_GOVERNANCE_LLM_MAX_ASYNC", "60")
+    settings = {
+        "batch": "a",
+        "revision": "r",
+        "merge_workers": 16,
+        "batch_graph_merge": True,
+        "post_import_tokenhub": True,
+        "claim_workers": 24,
+        "discovery_workers": 48,
+        "topic_workers": 120,
+        "draft_retry_tokens": 8192,
+        "pg_governance": True,
+    }
+    path = tmp_path / "quota.sqlite3"
+    store = QuotaStore(path)
+    store.configure({"endpoints": {url: {"max_concurrent": 60}}})
+    spec = {
+        "attempt_directory": str(tmp_path / "generation-2"),
+        "data_batch_id": "a",
+        "config_revision_id": "r",
+        "startup": {
+            "purpose": "rag",
+            "environment": {"KNOWLEDGE_GOVERNANCE_LLM_BASE_URL": url},
+            "provider_admission": {"endpoints": [url], "registry": str(path)},
+        },
+    }
+    atomic_json(tmp_path / "embedding-cache.json", settings)
+    with pytest.raises(ValueError, match="shared quota"):
+        configure_embedding_runtime(spec)
+    store.configure({"endpoints": {url: {"max_concurrent": 120}}})
+    assert configure_embedding_runtime(spec) == settings
+    for changed in ({"local_governance": True}, {"bailian_governance": True}):
+        with pytest.raises(ValueError):
+            configure_split_ingestion({**settings, **changed}, 1, "neo4j_milvus")
+    with monkeypatch.context() as patch:
+        patch.setenv("KNOWLEDGE_GOVERNANCE_LLM_BASE_URL", "https://other.test/v1")
+        with pytest.raises(ValueError):
+            configure_split_ingestion(settings, 1, "neo4j_milvus")
+    configure_split_ingestion(settings, 1, "neo4j_milvus")
+    writer = GovernanceCompletion()
+    assert writer.concurrency == 120
+    assert int(os.environ["KNOWLEDGE_TOPIC_WORKERS"]) == 120
+    assert writer.dedicated and not writer.paused
+    topic = object.__new__(TopicHistoryService)
+    topic.governance_model = writer
+    writer._request = AsyncMock(return_value="[]")
+    assert await topic.complete("discover") == "[]"
+    assert writer._request.await_args.kwargs["base_url"] == url
+
+
 @pytest.mark.parametrize("provider", ["bailian", "local"])
 async def test_paused_provider_keeps_evidence_without_running_governance(
     tmp_path, monkeypatch, provider

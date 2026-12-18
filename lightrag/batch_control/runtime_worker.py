@@ -157,6 +157,20 @@ def configure_embedding_runtime(spec: dict) -> dict | None:
         )
     bailian = (settings or {}).get("bailian_governance") is True
     local = (settings or {}).get("local_governance") is True
+    if settings and settings.get("post_import_tokenhub") is True:
+        from .provider_quota.core import QuotaStore
+
+        admission = startup["provider_admission"]
+        url = environment.get("KNOWLEDGE_GOVERNANCE_LLM_BASE_URL")
+        if (
+            local
+            or bailian
+            or "merge_workers" not in settings
+            or url not in admission["endpoints"]
+            or QuotaStore(admission["registry"]).limits(url).max_concurrent
+            != settings.get("topic_workers")
+        ):
+            raise ValueError("TokenHub handoff requires the admitted shared quota")
     if local != (environment.get("KNOWLEDGE_LOCAL_GOVERNANCE") == "true"):
         raise ValueError(
             "Local governance route changed after provider admission was compiled"
@@ -230,6 +244,22 @@ def configure_split_ingestion(settings, workers, storage_mode):
         raise ValueError("Local pause requires a local governance pool")
     pg = settings.get("pg_governance") is True
     topics = int(settings.get("topic_workers", 60))
+    tokenhub = settings.get("post_import_tokenhub") is True
+    if tokenhub:
+        url = "https://tokenhub.tencentmaas.com/v1"
+        model = os.getenv("EXTRACT_LLM_MODEL", "")
+        if (
+            dedicated
+            or not pg
+            or os.getenv("EXTRACT_LLM_BINDING_HOST") != url
+            or os.getenv("KNOWLEDGE_GOVERNANCE_LLM_BASE_URL") != url
+            or not model
+            or os.getenv("KNOWLEDGE_GOVERNANCE_LLM_MODEL", "").lower() != model.lower()
+            or os.getenv("KNOWLEDGE_REWRITE_LLM_ENABLED") != "true"
+            or not os.getenv("KNOWLEDGE_GOVERNANCE_LLM_API_KEY")
+        ):
+            raise ValueError("Post-import governance must use the same TokenHub model")
+        dedicated = True
     if dedicated:
         base = discovery
     budget = int(settings["draft_retry_tokens"])
@@ -242,8 +272,11 @@ def configure_split_ingestion(settings, workers, storage_mode):
         raise ValueError("Invalid claim worker count or draft budget")
     if pg:
         os.environ.update(KNOWLEDGE_REQUIRE_PG="1", KNOWLEDGE_TOPIC_WORKERS=str(topics))
+    if tokenhub:
+        os.environ["KNOWLEDGE_GOVERNANCE_LLM_MAX_ASYNC"] = str(topics)
     os.environ.update(
         LIGHTRAG_MANAGED_SQLITE_LLM_CACHE="1",
+        KNOWLEDGE_POST_IMPORT_TOKENHUB=str(tokenhub),
         KNOWLEDGE_BAILIAN_PAUSED=str(paused),
         KNOWLEDGE_LOCAL_PAUSED=str(local_paused),
         KNOWLEDGE_CLAIM_WORKERS=str(claims),

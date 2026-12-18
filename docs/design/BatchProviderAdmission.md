@@ -124,6 +124,19 @@ must match it at cosine >= 0.999 per row, including in mixed mode. Only a
 transient primary failure permits replica-only startup. Without the reference
 the two live routes are required. Remove the reference before changing routes.
 
+## Post-import TokenHub handoff
+
+`post_import_tokenhub` is a private worker activation flag, not a timer. Only
+set it after the operator has confirmed that the batch is fully ingested,
+no input or checkpoint remains, and the writer is stopped under the batch and
+workspace locks. Keep it absent during ingestion. Disable the local and Bailian
+routes and their pause flags at handoff. Set `topic_workers` to the existing
+TokenHub concurrent request limit, not a new quota. The managed worker verifies
+the admitted route and matching extraction model. Claims, discovery and drafts
+then share that limit through the governance client and provider admission.
+No global profile or other batch changes. Before another import, restore the
+previous private settings while stopped.
+
 ## Requests, streams and unknown outcomes
 
 Each HTTP attempt gets a durable FIFO request identity. Waiting/cancelled calls

@@ -270,12 +270,15 @@ class GovernanceCompletion:
     def __init__(self):
         self.local = get_env_value("KNOWLEDGE_LOCAL_GOVERNANCE", False, bool)
         self.bailian = get_env_value("KNOWLEDGE_BAILIAN_GOVERNANCE", False, bool)
+        self.tokenhub = get_env_value("KNOWLEDGE_POST_IMPORT_TOKENHUB", False, bool)
         self.paused = get_env_value("KNOWLEDGE_BAILIAN_PAUSED", False, bool)
         local_paused = get_env_value("KNOWLEDGE_LOCAL_PAUSED", False, bool)
         if local_paused and not self.local:
             raise ValueError("Cannot pause an unconfigured local route")
         self.rewrite = get_env_value("KNOWLEDGE_REWRITE_LLM_ENABLED", False, bool)
         self.debate = get_env_value("KNOWLEDGE_DEBATE_LLM_ENABLED", False, bool)
+        if self.tokenhub and (self.local or self.bailian or not self.rewrite):
+            raise ValueError("Invalid post-import TokenHub governance route")
         if self.local:
             if self.bailian or self.paused:
                 raise ValueError("Conflicting governance routes")
@@ -338,7 +341,7 @@ class GovernanceCompletion:
 
     @property
     def dedicated(self):
-        return self.local or self.bailian
+        return self.local or self.bailian or self.tokenhub
 
     async def validated(self, operation, *, thinking=False):
         """Upgrade a pure generation operation once, before persistence."""
