@@ -1,17 +1,85 @@
 """Optional OpenAI-compatible completion for governance writing and debate."""
 
 import asyncio
+import json
 import os
 import re
 import time
-from contextlib import asynccontextmanager
+from collections import Counter
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from functools import wraps
 from weakref import WeakValueDictionary
 
 from lightrag.utils import get_env_value, logger
 
 _LIMITERS = WeakValueDictionary()
 _thinking = ContextVar("governance_thinking", default=False)
+_stage = ContextVar("governance_stage", default="rewrite")
+stage_metrics = ContextVar("governance_stage_metrics", default=None)
+
+
+@contextmanager
+def _metric(kind, **fields):
+    start = time.monotonic()
+    error = None
+    try:
+        yield fields
+    except BaseException as exc:
+        error = type(exc).__name__
+        raise
+    finally:
+        logger.info(
+            "GovernancePerf %s",
+            json.dumps(
+                dict(
+                    ts=time.time(),
+                    stage=_stage.get(),
+                    kind=kind,
+                    elapsed_ms=round((time.monotonic() - start) * 1000, 2),
+                    error=error,
+                    **fields,
+                ),
+                separators=(",", ":"),
+            ),
+        )
+
+
+@contextmanager
+def stage(name):
+    token = _stage.set(name)
+    try:
+        with _metric(
+            "stage",
+            ledger_calls=0,
+            ledger_wait_ms=0,
+            ledger_work_ms=0,
+            ledger_errors=Counter(),
+        ) as fields:
+            previous = stage_metrics.set(fields)
+            try:
+                yield fields
+            finally:
+                stage_metrics.reset(previous)
+    finally:
+        _stage.reset(token)
+
+
+def measured(name):
+    def decorate(fn):
+        @wraps(fn)
+        async def wrapped(*args, **kwargs):
+            if not get_env_value("KNOWLEDGE_LOCAL_GOVERNANCE", False, bool):
+                return await fn(*args, **kwargs)
+            with stage(name) as fields:
+                result = await fn(*args, **kwargs)
+                if isinstance(result, bool):
+                    fields["result"] = result
+                return result
+
+        return wrapped
+
+    return decorate
 
 
 class _OutputLimit(ValueError):
@@ -38,34 +106,55 @@ def complex_topic(title, rows):
 class LocalSlots:
     """One admission controller shared by the private batch's governance roles."""
 
+    weights = {"claims": 16, "discovery": 24, "rewrite": 88}
+
     def __init__(self):
-        self.condition = asyncio.Condition()
         self.active = [0, 0]
+        self.by_stage = Counter()
+        self.waiting = {}
         self.limit = 96
         self.successes = 0
         self.next_raise = 0
 
-    @asynccontextmanager
-    async def reserve(self, thinking):
-        async with self.condition:
-            await self.condition.wait_for(
-                lambda: (
-                    sum(self.active) < self.limit
-                    and self.active[thinking]
-                    < (
-                        min(64, self.limit - 64)
-                        if thinking
-                        else min(96, self.limit - 32)
-                    )
-                )
+    def _dispatch(self):
+        # One event loop; no await between choosing a waiter and booking its slot.
+        # FIFO for ties. An idle stage never holds capacity away from other work.
+        while self.waiting and sum(self.active) < self.limit:
+            eligible = (
+                future
+                for future, (_, mode) in self.waiting.items()
+                if not future.done() and self.active[mode] < (64 if mode else 96)
             )
-            self.active[thinking] += 1
+
+            def load(future):
+                lane, mode = self.waiting[future]
+                return (
+                    self.by_stage[lane] / self.weights[lane],
+                    self.active[mode] / (32 if mode else 64),
+                )
+
+            future = min(eligible, key=load, default=None)
+            if future is None:
+                return
+            lane, mode = self.waiting.pop(future)
+            self.active[mode] += 1
+            self.by_stage[lane] += 1
+            future.set_result(None)
+
+    @asynccontextmanager
+    async def reserve(self, thinking, stage="rewrite"):
+        lane = stage if stage in self.weights else "rewrite"
+        future = asyncio.get_running_loop().create_future()
+        self.waiting[future] = (lane, thinking)
+        self._dispatch()
         try:
+            await future
             yield
         finally:
-            async with self.condition:
+            if self.waiting.pop(future, None) is None:
                 self.active[thinking] -= 1
-                self.condition.notify_all()
+                self.by_stage[lane] -= 1
+            self._dispatch()
 
     def observe(self, success):
         now = time.monotonic()
@@ -227,6 +316,8 @@ class GovernanceCompletion:
                 if thinking or isinstance(exc, PromptBudgetExceeded):
                     raise
                 logger.info("Local governance validation retry with thinking")
+                with _metric("upgrade", reason=type(exc).__name__):
+                    pass
                 _thinking.set(True)
                 return await operation()
         finally:
@@ -246,13 +337,29 @@ class GovernanceCompletion:
         async with httpx.AsyncClient(trust_env=False, timeout=timeout) as client:
             for attempt in range(4):
                 try:
-                    response = await client.post(
-                        "http://127.0.0.1:29733/v1/chat/completions",
-                        json=payload,
-                        headers={"Authorization": "Bearer EMPTY"},
-                    )
-                    response.raise_for_status()
-                    break
+                    start = time.monotonic()
+                    async with self._slots.reserve(thinking, _stage.get()):
+                        with _metric(
+                            "call",
+                            thinking=thinking,
+                            attempt=attempt + 1,
+                            wait_ms=round((time.monotonic() - start) * 1000, 2),
+                            active=sum(self._slots.active),
+                            limit=self._slots.limit,
+                            waiting=len(self._slots.waiting),
+                        ) as stats:
+                            response = await client.post(
+                                "http://127.0.0.1:29733/v1/chat/completions",
+                                json=payload,
+                                headers={"Authorization": "Bearer EMPTY"},
+                            )
+                            stats["admission_ms"] = response.request.extensions.get(
+                                "provider_wait_ms"
+                            )
+                            stats["status"] = response.status_code
+                            response.raise_for_status()
+                            self._slots.observe(True)
+                            return self._local_content(response.json(), stats)
                 except (httpx.TransportError, httpx.HTTPStatusError) as exc:
                     if (
                         isinstance(exc, httpx.HTTPStatusError)
@@ -264,16 +371,22 @@ class GovernanceCompletion:
                     if attempt == 3:
                         raise
                     await asyncio.sleep(2**attempt)
-        obj = response.json()
+
+    def _local_content(self, obj, stats):
+        usage = obj.get("usage") or {}
+        stats.update(
+            prompt_tokens=usage.get("prompt_tokens"),
+            completion_tokens=usage.get("completion_tokens"),
+        )
         choice = obj["choices"][0]
+        stats["finish"] = choice["finish_reason"]
         logger.info(
             "Local governance thinking=%s limit=%d finish=%s tokens=%s",
-            thinking,
+            stats["thinking"],
             self._slots.limit,
             choice["finish_reason"],
-            obj.get("usage", {}).get("completion_tokens"),
+            usage.get("completion_tokens"),
         )
-        self._slots.observe(True)
         text = choice["message"].get("content")
         if choice["finish_reason"] == "length":
             raise _OutputLimit("Local governance token limit reached")
@@ -291,7 +404,7 @@ class GovernanceCompletion:
             raise RuntimeError("Dedicated governance is paused")
         if self.local:
             thinking = thinking or _thinking.get()
-            async with self._slots.reserve(thinking):
+            with _metric("completion", thinking=thinking):
                 options = dict(
                     thinking=thinking,
                     max_tokens=8192 if thinking else 4096,

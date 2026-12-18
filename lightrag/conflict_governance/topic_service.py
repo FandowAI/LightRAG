@@ -41,7 +41,7 @@ from .issue_neighbors import (
     signal_unread_ballot,
 )
 from .lifecycle import LedgerIO
-from .llm import GovernanceCompletion, structured_options
+from .llm import GovernanceCompletion, measured, structured_options
 from .scoped_similarity import ScopedQuestionSimilarity
 
 _DECISION_REFERENCE = re.compile(
@@ -340,6 +340,9 @@ class TopicHistoryService:
         self.generation_concurrency = max(
             1, min(writer_limit, get_env_value("KNOWLEDGE_TOPIC_WORKERS", 2, int))
         )
+        if self.governance_model.local and getattr(store, "postgres", None):
+            # Pipeline retrieval and persistence while HTTP slots are busy.
+            self.generation_concurrency = min(160, 2 * self.generation_concurrency)
         self.rewrite_blocks = get_env_value("KNOWLEDGE_REWRITE_MAX_BLOCKS", 24, int)
         context = get_env_value("KNOWLEDGE_REWRITE_CONTEXT_TOKENS", 16384, int)
         reserve = get_env_value("KNOWLEDGE_REWRITE_OUTPUT_RESERVE", 4096, int)
@@ -447,6 +450,7 @@ class TopicHistoryService:
             term,
         )
 
+    @measured("retrieval")
     async def _scoped_topic_sources(self, topic):
         members = topic["members"]
         index = self.issues
@@ -540,6 +544,13 @@ class TopicHistoryService:
             self._fallback_tokenizer = await self.io.run(TiktokenTokenizer)
         return self._fallback_tokenizer
 
+    @measured("publish")
+    async def _publish(self, key, rev, token, report):
+        return await self.io.write(
+            self.store.finish_topic_generation, key, rev, token, report
+        )
+
+    @measured("rewrite")
     async def _generate(self, topic, token):
         from .incremental_writer import (
             PromptBudgetExceeded,
@@ -604,9 +615,7 @@ class TopicHistoryService:
                         if not windowed:
                             raise
                     else:
-                        await self.io.write(
-                            self.store.finish_topic_generation, key, rev, token, report
-                        )
+                        await self._publish(key, rev, token, report)
                         return
                 topic = await self.io.write(
                     self.store.incremental_topic_generation,
@@ -635,9 +644,7 @@ class TopicHistoryService:
             if not report:
                 raise ValueError("Select source evidence before generating")
             if not topic["has_more"]:
-                await self.io.write(
-                    self.store.finish_topic_generation, key, rev, token, report
-                )
+                await self._publish(key, rev, token, report)
                 return
             topic = await self.io.write(
                 self.store.checkpoint_topic_generation,
@@ -649,6 +656,7 @@ class TopicHistoryService:
                 self.rewrite_blocks,
             )
 
+    @measured("discovery")
     async def discover(self, topic):
         candidates = await self.candidates(topic["id"], topic=topic)
         existing = {m["id"] for m in topic["members"]}
@@ -661,6 +669,7 @@ class TopicHistoryService:
         if ids:
             await self.io.write(self.store.offer_topic_claims, topic["id"], ids)
 
+    @measured("discovery")
     async def consider_new_chunk(self, job):
         # This runs after the provenance transaction committed. An unavailable
         # model here must never turn a successful extraction into a failed job.
@@ -1007,6 +1016,7 @@ class TopicHistoryService:
         return bool(rows or queued or indexed_scopes)
 
     async def process_discovery(self, job):
+        @measured("discovery")
         async def finish():
             touched = await self.discover_job(job)
             if self.auto_promote:
@@ -1040,6 +1050,7 @@ class TopicHistoryService:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+    @measured("supplement")
     async def _supplement_topic(self, topic, token, search=None):
         """Supplement this leased source snapshot, then let additions start a new edition."""
         from .incremental_writer import PromptBudgetExceeded, budgeted_complete

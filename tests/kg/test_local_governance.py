@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import pytest
 
@@ -93,3 +94,160 @@ async def test_local_never_returns_truncated_content_or_reasoning(monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
     answer = await llm.GovernanceCompletion().complete("extract", thinking=True)
     assert answer == "[]" and len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_borrowed_slots_return_to_underrepresented_stage_without_preemption():
+    slots = llm.LocalSlots()
+    release = asyncio.Event()
+    order = []
+
+    async def run(stage, thinking=False):
+        async with slots.reserve(thinking, stage):
+            order.append(stage)
+            await release.wait()
+
+    tasks = [asyncio.create_task(run("rewrite")) for _ in range(97)]
+    await asyncio.sleep(0)
+    assert len(order) == 96
+    tasks.append(asyncio.create_task(run("claims")))
+    tasks.append(asyncio.create_task(run("discovery")))
+    await asyncio.sleep(0)
+    for task in tasks[:2]:
+        task.cancel()
+    await asyncio.gather(*tasks[:2], return_exceptions=True)
+    await asyncio.sleep(0)
+    assert set(order[96:]) == {"claims", "discovery"}
+    assert sum(slots.active) == 96
+    tasks[96].cancel()
+    release.set()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    assert sum(slots.active) == 0 and not slots.waiting
+
+
+@pytest.mark.asyncio
+async def test_stage_metrics_keep_retry_usage_separate_and_redact(monkeypatch):
+    import httpx
+
+    monkeypatch.setenv("KNOWLEDGE_LOCAL_GOVERNANCE", "true")
+    records = []
+
+    def capture(msg, *args):
+        if msg.startswith("GovernancePerf "):
+            records.append(json.loads((msg % args).split(" ", 1)[1]))
+
+    monkeypatch.setattr(llm.logger, "info", capture)
+
+    async def post(self, url, *, json, headers):
+        if not records:
+            raise httpx.ConnectError("sensitive")
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", url),
+            json={
+                "usage": {"prompt_tokens": 21, "completion_tokens": 7},
+                "choices": [
+                    {"finish_reason": "stop", "message": {"content": "secret"}}
+                ],
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    model = llm.GovernanceCompletion()
+    with pytest.raises(ValueError):
+        with llm.stage("supplement"):
+            assert await model.complete("private") == "secret"
+            raise ValueError("sensitive")
+    assert [r["error"] for r in records] == ["ConnectError", None, None, "ValueError"]
+    assert all(r["stage"] == "supplement" and r["ts"] > 0 for r in records)
+    assert records[1]["prompt_tokens"] == 21 and records[1]["completion_tokens"] == 7
+    assert records[1]["wait_ms"] >= 0 and records[1]["elapsed_ms"] >= 0
+    assert not any(x in str(records) for x in ("private", "secret", "sensitive"))
+
+
+def test_local_postgres_writer_pipeline_can_overlap_waits(monkeypatch):
+    from unittest.mock import Mock
+    from lightrag.conflict_governance.topic_service import TopicHistoryService
+
+    monkeypatch.setenv("KNOWLEDGE_LOCAL_GOVERNANCE", "true")
+    monkeypatch.setenv("KNOWLEDGE_TOPIC_WORKERS", "80")
+    store = Mock(postgres=True)
+    service = TopicHistoryService(Mock(embedding_batch_num=16), store)
+    assert service.generation_concurrency == 160
+    assert service.governance_model.concurrency == 128
+
+
+@pytest.mark.asyncio
+async def test_saturated_pool_rebalances_and_caps_each_mode():
+    slots = llm.LocalSlots()
+    slots.limit = 128
+    release = asyncio.Event()
+
+    async def hold(lane, mode):
+        async with slots.reserve(mode, lane):
+            await release.wait()
+
+    borrowers = [asyncio.create_task(hold("rewrite", i % 2)) for i in range(128)]
+    await asyncio.sleep(0)
+    contenders = [
+        asyncio.create_task(hold(lane, i % 2))
+        for lane, count in (("claims", 24), ("discovery", 48), ("rewrite", 160))
+        for i in range(count)
+    ]
+    await asyncio.sleep(0)
+    for task in borrowers:
+        task.cancel()
+    await asyncio.gather(*borrowers, return_exceptions=True)
+    assert slots.by_stage == {"claims": 16, "discovery": 24, "rewrite": 88}
+    assert slots.active[1] <= 64 and slots.active[0] <= 96
+    release.set()
+    await asyncio.gather(*contenders)
+    assert not sum(slots.active)
+
+
+def test_summary_distinguishes_http_retries_and_failed_jobs():
+    from scripts import governance_perf
+
+    rows = [
+        dict(
+            stage="claims",
+            kind="call",
+            error="ConnectError",
+            elapsed_ms=5,
+            wait_ms=10,
+            attempt=1,
+        ),
+        dict(
+            stage="claims",
+            kind="call",
+            error=None,
+            elapsed_ms=90,
+            wait_ms=20,
+            attempt=2,
+            admission_ms=7,
+            prompt_tokens=21,
+            completion_tokens=7,
+        ),
+        dict(stage="claims", kind="stage", error="ValueError", elapsed_ms=1150),
+    ]
+    result = governance_perf.summarize(rows)["claims"]
+    assert result["calls"] == 2 and result["retries"] == 1
+    assert result["call_errors"] == {"ConnectError": 1}
+    assert result["stage_errors"] == {"ValueError": 1}
+    assert result["wait_ms_p95"] == 20 and result["completion_tokens"] == 7
+
+
+@pytest.mark.asyncio
+async def test_stage_separates_executor_wait_and_failed_ledger_work():
+    from types import SimpleNamespace
+    from lightrag.conflict_governance.lifecycle import LedgerIO
+
+    io = LedgerIO(SimpleNamespace(postgres=None))
+    with llm.stage("claims") as outer:
+        assert await io.run(len, [1]) == 1
+        with llm.stage("discovery") as inner:
+            with pytest.raises(ValueError):
+                await io.run(int, "invalid")
+    assert outer["ledger_calls"] == inner["ledger_calls"] == 1
+    assert outer["ledger_wait_ms"] >= 0 and inner["ledger_work_ms"] >= 0
+    assert inner["ledger_errors"] == {"ValueError": 1}

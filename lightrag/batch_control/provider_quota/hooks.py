@@ -315,6 +315,7 @@ def install_httpx(spec):
                     or request.headers.get("x-api-key"),
                 )
                 gate = waiters.setdefault(key, asyncio.Lock())
+            wait_start = time.monotonic()
             async with gate:
                 prepared = admission.prepare(
                     str(request.url), request.headers, await request.aread()
@@ -322,6 +323,9 @@ def install_httpx(spec):
                 if prepared is not None:
                     identity, raw = prepared
                     await admission.wait_async(identity)
+                    request.extensions["provider_wait_ms"] = round(
+                        (time.monotonic() - wait_start) * 1000, 2
+                    )
             if prepared is None:
                 return await previous(client, request)
             if raw != request.content:
