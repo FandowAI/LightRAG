@@ -56,8 +56,15 @@ validation. Multi-page runs use the immutable `(created_at, id)` order for
 deduplication; mailbox notifications stay with the supervisor until drain.
 Cancellation and a new manual request preempt the next page. During
 `DRAIN_TO_IDLE`, the sticky request matching both the current run token and
-the freeze owner's request ID does not preempt its own rolling sweep. It
-stays queued until the exclusive reset finishes, after all workers drain.
+the manual owner's request ID does not preempt its own rolling sweep.
+For rolling ingestion only, owning that request does **not** freeze uploads.
+After the last page and both worker joins, the supervisor closes admission
+under the reservation lock, waits for prior enqueues and strictly confirms
+the AUTO set is empty. If a late upload landed behind the cursor, admission
+reopens before processing it. A continuous backlog may defer the retry;
+the request stays queued until the exclusive reset succeeds. Retained
+notifications are served normally after reset, so they cannot strand work.
+Scan classification and non-rolling drains still freeze at entry.
 The bounded priority recovery page still drains separately.
 A failed page read re-arms
 rescan and lets earlier publications finish before surfacing the error.

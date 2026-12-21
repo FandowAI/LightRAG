@@ -87,6 +87,108 @@ async def test_rolling_sweep_extracts_across_pages_before_first_commit(
     assert ingress.peek_next_manual_retry() is None
 
 
+async def test_rolling_retry_accepts_uploads_until_exclusive_reset(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr("sys.argv", ["lightrag-server"])
+    from fastapi import HTTPException
+
+    from lightrag.api.routers.document_routes import (
+        _release_enqueue_slot,
+        _reserve_enqueue_slot,
+    )
+    from lightrag.kg.pipeline_ingress import PipelineIngressMessage
+    from lightrag.kg.shared_storage import get_pipeline_ingress
+    from lightrag.merge_queue import ExtractionJournal
+
+    first, release = asyncio.Event(), asyncio.Event()
+    resetting, finish = asyncio.Event(), asyncio.Event()
+    commits = []
+    selected, held, active, upload = [
+        compute_mdhash_id(f"{name}.txt", prefix="doc-")
+        for name in ("selected", "held", "active", "upload")
+    ]
+
+    async def merge(doc_id, **kwargs):
+        if doc_id == active:
+            first.set()
+            await release.wait()
+        if doc_id == upload:
+            # Confirmation found an upload behind the first sweep. Its
+            # publication must not hold the upload fence either.
+            assert await _reserve_enqueue_slot(rag, "concurrent")
+            await _release_enqueue_slot(rag, "concurrent")
+        commits.append(doc_id)
+        if doc_id == selected:
+            raise RuntimeError("fails again")
+
+    rag = await _build_rag(tmp_path, _MarkerExtract(), max_parallel_insert=1)
+    rag.pipeline_scheduling_page_size = 1
+    rag.extraction_journal = ExtractionJournal(tmp_path / "q.db", "rev", workers=1)
+    rag.extraction_journal.rolling = True
+    rag.entity_merge = SimpleNamespace(merge=merge)
+    reset = rag._reset_failed_page
+
+    async def blocked_reset(*args, **kwargs):
+        resetting.set()
+        await finish.wait()
+        return await reset(*args, **kwargs)
+
+    rag._reset_failed_page = blocked_reset
+    ingress = await get_pipeline_ingress(rag.workspace)
+    task = None
+    try:
+        await rag.apipeline_enqueue_documents(
+            input=["selected", "held", "active"],
+            file_paths=["selected.txt", "held.txt", "active.txt"],
+        )
+        for key in (selected, held):
+            await rag.doc_status.update_doc_status_fields(key, {"status": "failed"})
+        ingress.request_manual_retry(
+            "retry",
+            PipelineIngressMessage(
+                kind="rescan",
+                retry_failed=True,
+                request_id="retry",
+                retry_doc_ids=(selected,),
+            ),
+        )
+        task = asyncio.create_task(rag.apipeline_process_enqueue_documents())
+        await asyncio.wait_for(first.wait(), 5)
+        assert await _reserve_enqueue_slot(rag, "upload")
+        try:
+            await rag.apipeline_enqueue_documents(
+                input="upload", file_paths="upload.txt", admission_token="upload"
+            )
+            assert (await rag.doc_status.get_by_id(upload))["status"] == "pending"
+            release.set()
+            await asyncio.wait_for(rag.apipeline_process_enqueue_documents(), 2)
+            assert not resetting.is_set()
+        finally:
+            await _release_enqueue_slot(rag, "upload")
+        await asyncio.wait_for(resetting.wait(), 5)
+        assert ingress.peek_next_manual_retry().request_id == "retry"
+        with pytest.raises(HTTPException) as blocked:
+            await _reserve_enqueue_slot(rag, "during-reset")
+        assert blocked.value.status_code == 409
+        finish.set()
+        await asyncio.wait_for(task, 5)
+        assert ingress.peek_next_manual_retry() is None
+        assert sorted(commits) == sorted([active, upload, selected])
+        assert (await rag.doc_status.get_by_id(held))["status"] == "failed"
+        assert (await rag.doc_status.get_by_id(selected))["status"] == "failed"
+        assert (await rag.doc_status.get_by_id(upload))["status"] == "processed"
+        assert await _reserve_enqueue_slot(rag, "after")
+        await _release_enqueue_slot(rag, "after")
+        await rag.chunks_vdb.index_done_callback()
+    finally:
+        release.set()
+        finish.set()
+        if task:
+            await asyncio.wait_for(task, 8)
+        await rag.finalize_storages()
+
+
 async def test_merge_slots_mix_costs_without_piling_up_long_plans():
     from lightrag.merge_queue import MergeQueue
 

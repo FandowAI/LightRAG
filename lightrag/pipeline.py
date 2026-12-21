@@ -1867,9 +1867,9 @@ class _PipelineMixin:
             # Run-start peek protocol: the ingress mailbox is the ONLY source
             # of manual retry intent (processing carries no manual params). The
             # earliest sticky request — if any — BEGINS the manual drain right
-            # here: set the freeze + owner (owner-checked, tied to this run's
-            # busy token) BEFORE any AUTO work, so no new ingress enters during
-            # the drain (LR2 §7.2). The request stays sticky and is ACKed only
+            # here: claim the request under this run's busy token. Rolling
+            # ingestion defers the upload fence to the worker-free boundary.
+            # The request stays sticky and is ACKed only
             # after the exclusive FAILED→PENDING reset persists (in
             # BEGIN_EXCLUSIVE_RESET). FAILED is never swept inline — the initial
             # scan drains the AUTO backlog only. With no manual request pending,
@@ -2137,16 +2137,13 @@ class _PipelineMixin:
                             return page
                     return {}
 
-                rolling = getattr(
-                    getattr(self, "extraction_journal", None), "rolling", False
-                )
                 await self._run_pipeline_batch(
                     to_process_docs,
                     pipeline_status=pipeline_status,
                     pipeline_status_lock=pipeline_status_lock,
                     ingress=ingress,
                     token=token,
-                    **({"refill": refill} if rolling else {}),
+                    **({"refill": refill} if self._rolling_ingestion() else {}),
                 )
 
                 # Atomic exit handoff: if a wake-up signal arrived during this
@@ -3243,12 +3240,17 @@ class _PipelineMixin:
         return to_process_docs
 
     # ============================================================
-    # Manual retry protocol: freeze → DRAIN_TO_IDLE → EXCLUSIVE_RESET
+    # Manual retry protocol: DRAIN_TO_IDLE → EXCLUSIVE_RESET
     # (LR2 §6.1/§7). The busy processing run drives all three phases; the
     # freeze/phase/owner state is owner-checked against THIS run's busy token,
     # so a dead owner's reaper reclaim (which shares the busy pid) clears the
     # whole manual state and the sticky request is re-run from scratch.
     # ============================================================
+
+    def _rolling_ingestion(self) -> bool:
+        return bool(
+            getattr(getattr(self, "extraction_journal", None), "rolling", False)
+        )
 
     async def _begin_manual_drain(
         self,
@@ -3256,20 +3258,22 @@ class _PipelineMixin:
         token: str,
         pipeline_status: dict,
         pipeline_status_lock,
+        *,
+        for_scan: bool = False,
     ) -> bool:
         """Enter DRAIN_TO_IDLE for a manual retry (owner-checked, atomic).
 
-        Sets ``manual_freeze_requested=True`` (rejects new enqueue reservations),
-        ``manual_phase=DRAIN_TO_IDLE`` and ``manual_owner`` in ONE update, only
-        while we still own ``busy`` — never a True freeze flag with no owner
-        (LR2 §6.1). Returns False if we no longer own the slot."""
+        Rolling runs own the sticky request while still accepting uploads.
+        Scan classification and non-rolling drains freeze immediately.
+        Returns False if we no longer own the slot."""
         owner = make_manual_owner_record(request_id, token)
+        freeze = for_scan or not self._rolling_ingestion()
 
         def _apply(status):
             status.update(
                 {
-                    "manual_freeze_requested": True,
-                    "manual_freeze_started_at": time.time(),
+                    "manual_freeze_requested": freeze,
+                    "manual_freeze_started_at": time.time() if freeze else None,
                     "manual_resetting": False,
                     "manual_phase": MANUAL_PHASE_DRAIN_TO_IDLE,
                     "manual_owner": owner,
@@ -3703,7 +3707,7 @@ class _PipelineMixin:
             # Freeze new ingress + claim the manual owner record for THIS request,
             # tied to the busy token we just took (every reset page re-verifies it).
             if not await self._begin_manual_drain(
-                request_id, token, pipeline_status, pipeline_status_lock
+                request_id, token, pipeline_status, pipeline_status_lock, for_scan=True
             ):
                 return False
             if not await self._confirm_scan_drain_idle(
@@ -3977,7 +3981,7 @@ class _PipelineMixin:
         The decision is ``manual_phase``-aware (read from ``pipeline_status``
         under this same lock):
 
-        * **DRAIN_TO_IDLE** — this run already holds the freeze and is draining
+        * **DRAIN_TO_IDLE** — this run already owns the request and is draining
           for a manual retry. Advancing THAT drain is top priority after cancel:
           finish the AUTO sweep pages, consume auto-rescan / document backlog,
           then wait for pre-freeze in-flight enqueues (CONTINUE_DRAIN_WAIT), and
@@ -4015,16 +4019,30 @@ class _PipelineMixin:
                 pipeline_status.get("manual_phase", MANUAL_PHASE_IDLE)
                 == MANUAL_PHASE_DRAIN_TO_IDLE
             ):
-                # Advance the manual drain we already own (freeze is set). Drain
-                # every remaining page / signal, wait out pre-freeze in-flight
-                # enqueues, then run the exclusive reset. Do NOT peek a new
-                # manual — a second request waits FIFO (LR2 §7.5).
+                # Do not let a second request overtake the current owner.
                 if sweep_cursor is not CURSOR_END:
                     return PipelineNextDecision(PipelineNextStep.CONTINUE_SWEEP_PAGE)
-                if ingress.consume_auto_rescan():
-                    return PipelineNextDecision(PipelineNextStep.CONTINUE_AUTO)
-                if ingress.counts().get("documents"):
-                    return PipelineNextDecision(PipelineNextStep.CONTINUE_DOCUMENT)
+                if self._rolling_ingestion():
+                    # All workers (including the merge queue) have joined. Close
+                    # admission atomically with checking outstanding reservations.
+                    # Leave wakeups intact: strict confirmation below also sees
+                    # uploads that committed behind the keyset cursor.
+                    if not pipeline_status.get("manual_freeze_requested"):
+                        owner = pipeline_status.get("manual_owner") or {}
+                        busy = _reservation_owner_token(
+                            pipeline_status.get("busy_owner")
+                        )
+                        if not busy or owner.get("owner_token") != busy:
+                            raise RuntimeError("Rolling retry lost its busy owner")
+                        pipeline_status.update(
+                            manual_freeze_requested=True,
+                            manual_freeze_started_at=time.time(),
+                        )
+                else:
+                    if ingress.consume_auto_rescan():
+                        return PipelineNextDecision(PipelineNextStep.CONTINUE_AUTO)
+                    if ingress.counts().get("documents"):
+                        return PipelineNextDecision(PipelineNextStep.CONTINUE_DOCUMENT)
                 if pipeline_status.get("pending_enqueues", 0) > 0:
                     # Enqueues reserved BEFORE the freeze must finish (their
                     # PENDING docs join this cohort) before the reset can start
@@ -4083,8 +4101,8 @@ class _PipelineMixin:
         * **CONTINUE_SWEEP_PAGE** — advance the SAME sweep to its next page. A
           page-fetch failure does NOT advance the cursor and arms auto-rescan so
           the remaining backlog is recovered (LR2 §6.3).
-        * **CONTINUE_MANUAL** — BEGIN a manual drain (LR2 §7.2): set the freeze +
-          owner (owner-checked, tied to this run's busy token), phase →
+        * **CONTINUE_MANUAL** — BEGIN a manual drain (LR2 §7.2): claim the
+          request (owner-checked, tied to this run's busy token), phase →
           DRAIN_TO_IDLE, then start a fresh AUTO sweep from ``CURSOR_START`` (the
           drain processes the AUTO backlog; FAILED is reset only in the exclusive
           phase). The manual request stays sticky — ACKed after the reset.
@@ -4163,11 +4181,10 @@ class _PipelineMixin:
             )
 
         # (B) Start a FRESH sweep from CURSOR_START. CONTINUE_MANUAL begins the
-        # freeze first; CONTINUE_DOCUMENT drains the mailbox first (bounded).
+        # drain first; CONTINUE_DOCUMENT drains the mailbox first (bounded).
         drained: list[PipelineIngressMessage] = []
         if step is PipelineNextStep.CONTINUE_MANUAL:
-            # Set the freeze + owner BEFORE draining so no new ingress enters
-            # (owner-checked; a lost slot winds the run down via an empty batch).
+            # Claim ownership before draining. Rolling runs defer the freeze.
             if not await self._begin_manual_drain(
                 decision.manual_request_id,
                 token,
@@ -4247,6 +4264,20 @@ class _PipelineMixin:
                 await self._fence_stalled_manual_drain(
                     docs, pipeline_status, pipeline_status_lock
                 )
+            if self._rolling_ingestion():
+                # A pre-fence upload landed after our last page. Reopen before
+                # doing any slow work; retain ownership and the unacked request.
+                async with pipeline_status_lock:
+                    owner = pipeline_status.get("manual_owner") or {}
+                    if (
+                        owner.get("owner_token") != token
+                        or _reservation_owner_token(pipeline_status.get("busy_owner"))
+                        != token
+                    ):
+                        raise RuntimeError("Rolling retry lost its busy owner")
+                    pipeline_status.update(
+                        manual_freeze_requested=False, manual_freeze_started_at=None
+                    )
             return docs, _AUTO_RESUME_DOC_STATUSES, next_cursor
         if blocking_ids:
             await self._fence_blocked_manual_drain(
@@ -4263,17 +4294,15 @@ class _PipelineMixin:
             return {}, _AUTO_RESUME_DOC_STATUSES, CURSOR_END
 
         manual_msg = ingress.peek_next_manual_retry()
-        retry_doc_ids = (
-            manual_msg.retry_doc_ids
-            if manual_msg is not None and manual_msg.request_id == request_id
-            else None
-        )
+        if manual_msg is None or manual_msg.request_id != request_id:
+            # Never widen a missing targeted request into a retry of all FAILED.
+            raise RuntimeError("Manual retry request changed before exclusive reset")
         if await self._run_exclusive_failed_reset(
             request_id,
             token,
             pipeline_status,
             pipeline_status_lock,
-            retry_doc_ids=retry_doc_ids,
+            retry_doc_ids=manual_msg.retry_doc_ids,
         ):
             # ACK only after every FAILED→PENDING reset persisted (LR2 §7.3
             # completion point): a crash before this re-runs the reset; a crash
