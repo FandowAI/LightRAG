@@ -32,6 +32,7 @@ from lightrag.utils import compute_mdhash_id, logger
 
 _GRAPH_READ_BATCH_SIZE = 512
 _RETRY_GRACE_SECONDS = 5.0
+_PUBLICATION_WINDOW_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -93,6 +94,8 @@ class EntityMergeManager:
         self._max_plans = count
         self._planning_slots = asyncio.Semaphore(count)
         self._publication_turns = {}
+        self._exclusive_turn = asyncio.Lock()
+        self._batch_completions: set[asyncio.Future[None]] = set()
         self._identity_changed = asyncio.Condition()
         self._publishing = {}
         self._preparing = {}
@@ -196,15 +199,24 @@ class EntityMergeManager:
     @asynccontextmanager
     async def lock(self, domains=None):
         external = self.batch_merge and domains is None
-        if external:
-            from lightrag.graph_merge_plan import IDENTITY_STRIPES
+        # Queue whole-graph writers outside the stripes. Give the current
+        # cohort a bounded turn before the next rebuild, never holding a
+        # stripe while waiting for a publisher that may need it.
+        async with self._exclusive_turn if external else nullcontext():
+            if external:
+                from lightrag.graph_merge_plan import IDENTITY_STRIPES
 
-            domains = [*IDENTITY_STRIPES, "write"]
-        async with get_storage_keyed_lock(
-            domains or "write", namespace=f"{self.workspace}:entity-name-resolution"
-        ):
-            with self.changing_candidates() if external else nullcontext():
-                yield
+                if self._batch_completions:
+                    await asyncio.wait(
+                        tuple(self._batch_completions),
+                        timeout=_PUBLICATION_WINDOW_SECONDS,
+                    )
+                domains = [*IDENTITY_STRIPES, "write"]
+            async with get_storage_keyed_lock(
+                domains or "write", namespace=f"{self.workspace}:entity-name-resolution"
+            ):
+                with self.changing_candidates() if external else nullcontext():
+                    yield
 
     @asynccontextmanager
     async def publication_turn(self, names, timings, options=None, *, preparing=None):
@@ -630,8 +642,14 @@ class EntityMergeManager:
             ):
                 from lightrag.graph_merge_plan import commit_batch
 
-                with self.candidate_view():
-                    stats = await commit_batch(self, chunk_results, kwargs, timings)
+                finished = asyncio.get_running_loop().create_future()
+                self._batch_completions.add(finished)
+                try:
+                    with self.candidate_view():
+                        stats = await commit_batch(self, chunk_results, kwargs, timings)
+                finally:
+                    self._batch_completions.remove(finished)
+                    finished.set_result(None)
                 completed = True
                 return stats
             async with self.lock():

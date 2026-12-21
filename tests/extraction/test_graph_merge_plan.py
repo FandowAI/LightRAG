@@ -876,6 +876,64 @@ async def test_re_resolves_before_staging_alias_evidence(worker):
     assert opts["full_entities_storage"].data["d"]["entity_names"] == ["Canonical"]
 
 
+async def test_queued_rebuilds_yield_to_a_document_between_writes(worker):
+    manager, graph, opts = worker
+    order = []
+    preparing = asyncio.Event()
+
+    async def resolve(rows):
+        preparing.set()
+        return rows, []
+
+    async def rebuild(number):
+        async with manager.lock():
+            order.append(number)
+
+    async def mark():
+        order.append("publish")
+
+    manager.resolve = resolve
+    async with manager.lock():
+        queued = [asyncio.create_task(rebuild(i)) for i in range(3)]
+        await asyncio.sleep(0)
+        doc = asyncio.create_task(
+            manager.merge(
+                _chunk_results(), doc_id="next", on_anchors_durable=mark, **opts
+            )
+        )
+        await asyncio.wait_for(preparing.wait(), 1)
+        assert not order
+    await asyncio.wait_for(asyncio.gather(doc, *queued), 3)
+    assert order == ["publish", 0, 1, 2]
+    assert graph.writes == [3]
+
+
+async def test_slow_planner_does_not_starve_rebuild_or_lose_its_turn(
+    worker, monkeypatch
+):
+    manager, graph, opts = worker
+    preparing = asyncio.Event()
+    resume = asyncio.Event()
+    monkeypatch.setattr("lightrag.entity_merge._PUBLICATION_WINDOW_SECONDS", 0.02)
+
+    async def resolve(rows):
+        preparing.set()
+        await resume.wait()
+        return rows, []
+
+    async def rebuild():
+        async with manager.lock():
+            assert not graph.writes
+
+    manager.resolve = resolve
+    doc = asyncio.create_task(manager.merge(_chunk_results(), doc_id="slow", **opts))
+    await asyncio.wait_for(preparing.wait(), 1)
+    await asyncio.wait_for(rebuild(), 1)
+    resume.set()
+    await asyncio.wait_for(doc, 3)
+    assert graph.writes == [3]
+
+
 async def test_resume_purge_cannot_race_identity_publication(worker):
     manager, graph, opts = worker
     entered = asyncio.Event()
@@ -884,10 +942,20 @@ async def test_resume_purge_cannot_race_identity_publication(worker):
         entered.set()
 
     async def clear(*args, **kwargs):
-        pass
+        assert graph.order.events[-2:] == [
+            "full_entities.flush",
+            "full_relations.flush",
+        ]
+
+    async def flush(storages):
+        for store in storages:
+            await store.index_done_callback()
 
     rag = SimpleNamespace(
         entity_merge=manager,
+        full_entities=opts["full_entities_storage"],
+        full_relations=opts["full_relations_storage"],
+        _flush_storages=flush,
         _purge_doc_chunks_and_kg=purge,
         _clear_kg_purge_journal=clear,
     )

@@ -77,6 +77,12 @@ to scalar merging; the storage format and collections are the same.
   all readers and publishers of the same type must coordinate. Old and new
   types are included. Stripe collisions only reduce concurrency. Custom
   journals and resume purges that may touch the graph take all stripes.
+  Whole-graph writers queue one at a time **before** acquiring stripes. Each
+  gives batch merges already in preparation or publication up to 30 seconds
+  to finish. Later arrivals do not extend the window. Expiry never cancels
+  a merge or revokes an acquired lock: the writer still takes every stripe,
+  and late plans must still revalidate. This prevents a backlog of long
+  rebuilds from queuing ahead of every publisher on the first stripe.
 * Resolve again and compare the rewritten fragments, graph rows and full
   tracking rows, including absence. A mismatch requires a new preparation
   outside writer locks unless the locked snapshot supports a bounded
