@@ -2111,12 +2111,19 @@ class _PipelineMixin:
                         sweep_cursor is not CURSOR_END
                         and sweep_cursor is not CURSOR_START
                     ):
-                        # Peek only. Cancellation and manual requests must be
-                        # handled at the normal, fully drained boundary.
+                        # A new retry needs a drained boundary. The sticky head
+                        # we already own stays queued until EXCLUSIVE_RESET;
+                        # it must not turn each page into a merge barrier.
                         async with pipeline_status_lock:
-                            if (
-                                pipeline_status.get("cancellation_requested")
-                                or ingress.peek_next_manual_retry() is not None
+                            if pipeline_status.get("cancellation_requested"):
+                                return {}
+                            retry = ingress.peek_next_manual_retry()
+                            owner = pipeline_status.get("manual_owner") or {}
+                            if retry is not None and not (
+                                pipeline_status.get("manual_phase")
+                                == MANUAL_PHASE_DRAIN_TO_IDLE
+                                and owner.get("owner_token") == token
+                                and owner.get("request_id") == retry.request_id
                             ):
                                 return {}
                         page, cursor = await self._next_scheduling_page(

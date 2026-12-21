@@ -40,7 +40,11 @@ async def test_wider_merge_pool_keeps_durable_results_on_restart(tmp_path):
         ExtractionJournal(path, "rev", workers=17)
 
 
-async def test_rolling_sweep_extracts_across_pages_before_first_commit(tmp_path):
+@pytest.mark.parametrize("manual_drain", [False, True])
+async def test_rolling_sweep_extracts_across_pages_before_first_commit(
+    tmp_path, manual_drain
+):
+    from lightrag.kg.shared_storage import get_pipeline_ingress
     from lightrag.merge_queue import ExtractionJournal
 
     calls, commits = [], []
@@ -65,15 +69,22 @@ async def test_rolling_sweep_extracts_across_pages_before_first_commit(tmp_path)
     await rag.apipeline_enqueue_documents(
         input=[f"unique text {n}" for n in range(4)], file_paths=paths
     )
+    ingress = await get_pipeline_ingress(rag.workspace)
+    if manual_drain:
+        request_id = await request_failed_retry(rag)
     task = asyncio.create_task(rag.apipeline_process_enqueue_documents())
     try:
         await asyncio.wait_for(ready.wait(), 4)
         assert not commits and not task.done()
+        if manual_drain:
+            # The drain must span pages without consuming the retry early.
+            assert ingress.peek_next_manual_retry().request_id == request_id
     finally:
         release.set()
         await asyncio.wait_for(task, 8)
         await rag.finalize_storages()
     assert len(calls) == len(commits) == len(set(commits)) == 4
+    assert ingress.peek_next_manual_retry() is None
 
 
 async def test_merge_slots_mix_costs_without_piling_up_long_plans():

@@ -54,8 +54,12 @@ With `rolling_ingestion` the managed worker reads up to 50 rows per strict
 keyset page, through the same live workers. The cursor advances only after
 validation. Multi-page runs use the immutable `(created_at, id)` order for
 deduplication; mailbox notifications stay with the supervisor until drain.
-Cancellation and sticky manual requests preempt the next page. The bounded
-priority recovery page still drains separately. A failed page read re-arms
+Cancellation and a new manual request preempt the next page. During
+`DRAIN_TO_IDLE`, the sticky request matching both the current run token and
+the freeze owner's request ID does not preempt its own rolling sweep. It
+stays queued until the exclusive reset finishes, after all workers drain.
+The bounded priority recovery page still drains separately.
+A failed page read re-arms
 rescan and lets earlier publications finish before surfacing the error.
 Stop new extractions and refills only at the queue limit (at most 500);
 resume on the first departure. Concurrent producers still await a bounded
