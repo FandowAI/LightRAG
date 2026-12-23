@@ -512,6 +512,43 @@ def test_mask_survives_invalidation_exclusion_withdrawal_and_restart(tmp_path):
     assert reopened.resolve_rewrite_chunks(keys) == {}
 
 
+def test_vector_snapshot_expands_both_ways_and_rejects_stale_hits(tmp_path):
+    store, topic, left, right = seeded(tmp_path)
+    tid = topic["id"]
+    draft = store.save_topic_draft(tid, topic["revision"], report(left, right))
+    rev = store.publish_topic(
+        tid, draft["revision"], draft["draft"], "reviewer", False
+    )["revision"]
+    links, hits, blocked = store.vector_evidence(["one"], [(tid, rev)])
+    assert links["one"] == [(tid, rev)]
+    assert set(hits[tid, rev]["source_chunk_ids"]) == {"one", "two"}
+    assert not blocked
+    assert store.vector_evidence([], [(tid, rev + 1)])[1] == {}
+    store.remove_document("one")
+    _, hits, blocked = store.vector_evidence(["one", "two"], [(tid, rev)])
+    assert not hits and set(blocked) == {"one", "two"}
+
+
+def test_chunk_with_excluded_claim_is_not_reintroduced_by_other_selected_claim(
+    tmp_path,
+):
+    store, topic, left, right = seeded(tmp_path)
+    tid = topic["id"]
+    draft = store.save_topic_draft(tid, topic["revision"], report(left, right))
+    rev = store.publish_topic(
+        tid, draft["revision"], draft["draft"], "reviewer", False
+    )["revision"]
+    excluded = source(store, "other", "800元")
+    with store._db(write=True) as db:
+        db.execute(
+            "INSERT INTO history_rewrite_links VALUES(?,?,?)",
+            ("one", tid, excluded["id"]),
+        )
+    _, hits, blocked = store.vector_evidence(["one"], [(tid, rev)])
+    assert "one" in blocked
+    assert hits[tid, rev]["source_chunk_ids"] == ["two"]
+
+
 def test_one_chunk_can_resolve_to_multiple_published_topics_in_order(tmp_path):
     store, original, left, right = seeded(tmp_path)
     second = store.create_topic("住宿费用的第二个议题")

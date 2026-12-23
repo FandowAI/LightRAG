@@ -319,6 +319,8 @@ async def run(spec):
             )
             recovery = pool.monitor()
         install_cache(app.state.rag, cache)
+        if args.embedding_replica and cache.get("pg_governance"):
+            app.state.rag._publication_binding = (cache["revision"], cache["space"])
         if cache.get("batch_graph_merge") is True:
             from lightrag.utils import logger
 

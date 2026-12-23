@@ -22,6 +22,7 @@ from concurrent.futures import Future as ConcurrentFuture, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial, wraps
+from lightrag.query_timing import timed, record
 from hashlib import md5
 from pathlib import Path
 from typing import (
@@ -1580,6 +1581,11 @@ def priority_limit_async_func_call(
                             task_state.execution_start_time = (
                                 asyncio.get_running_loop().time()
                             )
+                            ctx.run(
+                                record,
+                                "queue_wait",
+                                task_state.execution_start_time - task_state.start_time,
+                            )
 
                         # Check if task was cancelled before worker started
                         if (
@@ -1773,6 +1779,12 @@ def priority_limit_async_func_call(
                                         task_state.worker_started = True
                                         task_state.execution_start_time = (
                                             asyncio.get_running_loop().time()
+                                        )
+                                        ctx.run(
+                                            record,
+                                            "queue_wait",
+                                            task_state.execution_start_time
+                                            - task_state.start_time,
                                         )
                                         live_queued -= 1
                                         notify_needed = True
@@ -6938,6 +6950,7 @@ class TokenTracker:
         )
 
 
+@timed("rerank")
 async def apply_rerank_if_enabled(
     query: str,
     retrieved_docs: list[dict],
@@ -7102,6 +7115,8 @@ async def process_chunks_unified(
         if progress_callback:
             await progress_callback("reranking")
         rerank_top_k = query_param.chunk_top_k or len(unique_chunks)
+        if any(c.get("related_rewrites") for c in unique_chunks):
+            rerank_top_k = len(unique_chunks)
         unique_chunks = await apply_rerank_if_enabled(
             query=query,
             retrieved_docs=unique_chunks,
@@ -7134,6 +7149,34 @@ async def process_chunks_unified(
                 )
             if not unique_chunks:
                 return []
+
+    # Prefer a nearly tied history over its raw source at a cutoff.
+    if any(c.get("related_rewrites") for c in unique_chunks):
+        by_topic = {}
+        for position, chunk in enumerate(unique_chunks):
+            if chunk.get("chunk_type") == "rewritten" and "rerank_score" in chunk:
+                by_topic.setdefault(
+                    chunk.get("publication_id", chunk["chunk_id"]), position
+                )
+        # Swap only the paired slots. Inserting a history would push an
+        # unrelated result below the cutoff when it ranks between the pair.
+        ranked = unique_chunks.copy()
+        for position, chunk in enumerate(unique_chunks):
+            best = min(
+                (
+                    by_topic[key]
+                    for key in chunk.get("related_rewrites", ())
+                    if key in by_topic
+                ),
+                default=-1,
+            )
+            if best <= position or "rerank_score" not in chunk:
+                continue
+            history = unique_chunks[best]
+            if history["rerank_score"] >= chunk["rerank_score"] - 0.05:
+                ranked[position], ranked[best] = history, chunk
+                by_topic[history.get("publication_id", history["chunk_id"])] = position
+        unique_chunks = ranked
 
     # 3. Apply chunk_top_k limiting if specified
     if query_param.chunk_top_k is not None and query_param.chunk_top_k > 0:
@@ -7721,6 +7764,20 @@ def convert_to_user_format(
             "file_path": chunk.get("file_path", "unknown_source"),
             "chunk_id": chunk.get("chunk_id", ""),
         }
+        if "chunk_type" in chunk:
+            for key in (
+                "chunk_type",
+                "rerank_score",
+                "source_chunk_ids",
+                "topic_id",
+                "revision",
+                "related_rewrites",
+                "has_conflict",
+                "publication_id",
+                "span",
+            ):
+                if key in chunk:
+                    chunk_data[key] = chunk[key]
         formatted_chunks.append(chunk_data)
 
     logger.debug(

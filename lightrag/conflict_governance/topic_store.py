@@ -1080,6 +1080,80 @@ class TopicStoreMixin(GenerationStoreMixin):
             self._close_publication_cases(db, topic_id, actor)
             return _topic(db, topic_id)
 
+    def vector_evidence(self, chunk_ids, versions):
+        """Authorize vector hits and both directions of one-hop expansion together."""
+        with self._db() as db:
+            db.execute("BEGIN")
+
+            def links_for(keys):
+                links = {}
+                blocked = set()
+                if not keys:
+                    return links, blocked
+                rows = db.execute(
+                    """SELECT h.chunk_id,h.topic_id,p.revision,
+                              COUNT(m.claim_id),COUNT(*)
+                       FROM history_rewrite_chunks h
+                       LEFT JOIN history_publications p ON p.topic_id=h.topic_id AND p.valid=1
+                       LEFT JOIN history_rewrite_links l ON l.chunk_id=h.chunk_id AND l.topic_id=h.topic_id
+                       LEFT JOIN history_publication_members m ON m.topic_id=l.topic_id
+                         AND m.claim_id=l.claim_id AND m.revision=p.revision
+                       WHERE h.chunk_id IN (SELECT value FROM json_each(?))
+                       GROUP BY h.chunk_id,h.topic_id,p.revision
+                       ORDER BY h.chunk_id,h.topic_id""",
+                    (json.dumps(list(keys)),),
+                )
+                for sid, tid, rev, selected, total in rows:
+                    if selected != total:
+                        blocked.add(sid)
+                    if selected:
+                        links.setdefault(sid, []).append((tid, rev))
+                return links, blocked
+
+            links, blocked = links_for(chunk_ids)
+            wanted = set(versions)
+            for sid in chunk_ids:
+                if len(wanted) >= 200:
+                    break
+                wanted.update(links.get(sid, [])[:3])
+            hits = {}
+            if not wanted:
+                return links, hits, blocked
+            ids = json.dumps(sorted({key[0] for key in wanted}))
+            for row in db.execute(
+                """SELECT p.topic_id,p.revision,p.report,t.title
+                    FROM history_publications p JOIN history_topics t ON t.id=p.topic_id
+                    WHERE p.valid=1 AND p.topic_id IN (SELECT value FROM json_each(?))""",
+                (ids,),
+            ):
+                key = row["topic_id"], row["revision"]
+                if key in wanted:
+                    hits[key] = dict(published_paragraph(row), source_chunk_ids=[])
+            for tid, rev, sid in db.execute(
+                """SELECT DISTINCT m.topic_id,m.revision,j.chunk_id
+                    FROM history_publication_members m JOIN claims c ON c.id=m.claim_id
+                    JOIN jobs j ON j.id=c.job_id JOIN history_publications p
+                    ON p.topic_id=m.topic_id AND p.revision=m.revision AND p.valid=1
+                    WHERE m.topic_id IN (SELECT value FROM json_each(?))
+                    ORDER BY m.topic_id,m.revision,j.chunk_id""",
+                (ids,),
+            ):
+                if (tid, rev) in hits:
+                    hits[tid, rev]["source_chunk_ids"].append(sid)
+            extra = {
+                sid for hit in hits.values() for sid in hit["source_chunk_ids"]
+            } - set(chunk_ids)
+            more, hidden = links_for(extra)
+            links.update(more)
+            blocked.update(hidden)
+            for hit in hits.values():
+                hit["source_chunk_ids"] = [
+                    sid
+                    for sid in hit["source_chunk_ids"]
+                    if sid in links and sid not in blocked
+                ]
+            return links, hits, blocked
+
     def resolve_rewrite_chunks(
         self, chunk_ids: list[str], *, question: str | None = None, limit: int = 10
     ) -> dict[str | None, list[dict]]:

@@ -75,7 +75,7 @@ def _build_client(llm_response: dict):
 
         args = parse_args()
 
-        mock_rag = MagicMock()
+        mock_rag = MagicMock(user_prompt_prefix="")
 
         async def _fake_aquery(*_a, **_kw):
             return {"llm_response": llm_response, "data": {"references": []}}

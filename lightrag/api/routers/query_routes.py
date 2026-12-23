@@ -294,6 +294,21 @@ class QueryRequest(BaseModel):
         return param
 
 
+class DataQueryRequest(QueryRequest):
+    """Chunk selection controls for managed additive retrieval."""
+
+    rewrite_top_k: int = Field(default=20, ge=1, le=100)
+    include_original: bool = True
+    include_rewritten: bool = True
+    enable_evidence_expansion: bool = True
+
+    @model_validator(mode="after")
+    def check_sources(self):
+        if not (self.include_original or self.include_rewritten):
+            raise ValueError("At least one chunk source is required")
+        return self
+
+
 class GraphQueryBatchRequest(BaseModel):
     """Ordered, request-scoped batch of exact-root graph traversals."""
 
@@ -1549,7 +1564,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
             },
         },
     )
-    async def query_data(request: QueryRequest):
+    async def query_data(request: DataQueryRequest):
         """
         Advanced data retrieval endpoint for structured RAG analysis.
 

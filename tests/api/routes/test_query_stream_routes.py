@@ -68,7 +68,7 @@ def _build_client():
 
         args = parse_args()
         with patch("lightrag.api.lightrag_server.LightRAG") as mock_rag:
-            mock_rag.return_value = MagicMock()
+            mock_rag.return_value = MagicMock(user_prompt_prefix="")
             return TestClient(create_app(args))
     finally:
         sys.argv = original_argv
@@ -159,7 +159,7 @@ class TestQueryStreamResponseContentType:
 
             args = parse_args()
 
-            mock_rag = MagicMock()
+            mock_rag = MagicMock(user_prompt_prefix="")
             mock_result = {
                 "llm_response": {
                     "is_streaming": False,
@@ -209,7 +209,7 @@ class TestQueryStreamProtocolOrder:
 
         args = parse_args()
 
-        mock_rag = MagicMock()
+        mock_rag = MagicMock(user_prompt_prefix="")
         mock_result = {
             "llm_response": {
                 "is_streaming": False,

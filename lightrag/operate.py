@@ -11,6 +11,7 @@ import re
 import json_repair
 from typing import Any, AsyncIterator, overload, Literal, Callable, Awaitable
 from collections import Counter, defaultdict
+from lightrag.query_timing import timed, record as record_time
 
 from lightrag.exceptions import (
     IndexFlushError,
@@ -2890,11 +2891,9 @@ async def _merge_edges_then_upsert(
 
         # 1. Backends with equivalent point reads can fetch properties directly.
         already_edge = None
-        if (
-            getattr(knowledge_graph_inst, "supports_single_read_edge_merge", False)
-            is True
-            or await knowledge_graph_inst.has_edge(src_id, tgt_id)
-        ):
+        if getattr(
+            knowledge_graph_inst, "supports_single_read_edge_merge", False
+        ) is True or await knowledge_graph_inst.has_edge(src_id, tgt_id):
             already_edge = await knowledge_graph_inst.get_edge(src_id, tgt_id)
         if already_edge:
             already_weights.append(already_edge.get("weight", 1.0))
@@ -5761,6 +5760,7 @@ async def kg_query(
         )
 
 
+@timed("keywords")
 async def get_keywords_from_query(
     query: str,
     query_param: QueryParam,
@@ -6014,6 +6014,7 @@ async def extract_keywords_only(
     return hl_keywords, ll_keywords
 
 
+@timed("original_vector")
 async def _get_vector_context(
     query: str,
     chunks_vdb: BaseVectorStorage,
@@ -6138,9 +6139,11 @@ async def _perform_kg_search(
 
         if texts_to_embed:
             try:
+                embed_start = time.perf_counter()
                 all_embeddings = await actual_embedding_func(
                     texts_to_embed, context="query", _priority=DEFAULT_QUERY_PRIORITY
                 )
+                record_time("embedding", time.perf_counter() - embed_start)
                 for i, purpose in enumerate(text_purposes):
                     if purpose == "query":
                         query_embedding = all_embeddings[i]
@@ -6557,6 +6560,7 @@ async def _attach_content_headings(
     await run_in_tokenizer_executor(_backfill)
 
 
+@timed("graph_evidence")
 async def _merge_all_chunks(
     filtered_entities: list[dict],
     filtered_relations: list[dict],
@@ -6913,6 +6917,8 @@ async def _project_knowledge_rewrites(
     query: str,
     query_param: QueryParam,
     kg: dict | None = None,
+    *,
+    query_embedding=None,
 ) -> list[dict]:
     """Resolve all hits in one snapshot before reranking, references and generation."""
     resolver = config.get("knowledge_rewrite_resolver")
@@ -6940,14 +6946,22 @@ async def _project_knowledge_rewrites(
         candidates.update(dict.fromkeys(sources))
     # A publication can introduce vocabulary absent from the entire raw index.
     # Fetch direct matches and source substitutions in the same read snapshot.
-    replacements = await resolver(
-        list(candidates),
-        question=query,
-        limit=query_param.chunk_top_k or query_param.top_k,
-    )
+    if config.get("publication_index") is not None:
+        from lightrag.conflict_governance.vector_retrieval import retrieve
+
+        additive, covered = await retrieve(
+            config, query, query_embedding, query_param, chunks, list(candidates)
+        )
+    else:
+        replacements = await resolver(
+            list(candidates),
+            question=query,
+            limit=query_param.chunk_top_k or query_param.top_k,
+        )
+        covered = replacements
 
     def safe_summary(sources):
-        return bool(sources) and all(sid not in replacements for sid in sources)
+        return bool(sources) and all(sid not in covered for sid in sources)
 
     if kg is not None:
         # A merged summary and its keywords can paraphrase either side. Removing
@@ -6964,6 +6978,8 @@ async def _project_knowledge_rewrites(
             if safe_summary(relation_sources.get((row["entity1"], row["entity2"])))
         ]
 
+    if config.get("publication_index") is not None:
+        return additive
     visible = []
     seen = set()
 
@@ -7069,7 +7085,12 @@ async def _build_query_context(
         query_embedding=search_result["query_embedding"],
     )
     merged_chunks = await _project_knowledge_rewrites(
-        merged_chunks, rewrite_config, query, query_param, truncation_result
+        merged_chunks,
+        rewrite_config,
+        query,
+        query_param,
+        truncation_result,
+        query_embedding=search_result["query_embedding"],
     )
 
     if (
@@ -7131,6 +7152,7 @@ async def _build_query_context(
     return QueryContextResult(context=context, raw_data=raw_data)
 
 
+@timed("entities")
 async def _get_node_data(
     query: str,
     knowledge_graph_inst: BaseGraphStorage,
@@ -7460,6 +7482,7 @@ async def _find_related_text_unit_from_entities(
     return result_chunks
 
 
+@timed("relationships")
 async def _get_edge_data(
     keywords,
     knowledge_graph_inst: BaseGraphStorage,
@@ -7830,14 +7853,23 @@ async def naive_query(
 
     if progress_callback:
         await progress_callback(QueryProgress.RETRIEVING_CHUNKS)
-    chunks = await _get_vector_context(query, chunks_vdb, query_param, None) or []
+    vector = None
+    if global_config.get("publication_index") is not None:
+        embed_start = time.perf_counter()
+        vector = (
+            await chunks_vdb.embedding_func(
+                [query], context="query", _priority=DEFAULT_QUERY_PRIORITY
+            )
+        )[0]
+        record_time("embedding", time.perf_counter() - embed_start)
+    chunks = await _get_vector_context(query, chunks_vdb, query_param, vector) or []
 
     # Backfill heading path before token truncation so it counts toward the budget
     if global_config.get("enable_content_headings", False):
         await _attach_content_headings(chunks, text_chunks_db)
     total_chunks_found = len(chunks)
     chunks = await _project_knowledge_rewrites(
-        chunks, global_config, query, query_param
+        chunks, global_config, query, query_param, query_embedding=vector
     )
     if not chunks:
         logger.info(

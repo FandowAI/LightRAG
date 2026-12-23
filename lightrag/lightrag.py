@@ -143,6 +143,7 @@ from lightrag.base import (
 )
 from lightrag.namespace import NameSpace
 from lightrag.query_validation import validate_query_not_empty, validate_rag_query
+from lightrag.query_timing import trace_data
 from lightrag.chunker import chunking_by_token_size
 from lightrag.operate import (
     KGRebuildReport,
@@ -5053,6 +5054,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             owning_loop=self._owning_loop,
         )
 
+    @trace_data
     async def aquery_data(
         self,
         query: str,
@@ -5174,6 +5176,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         global_config = self._build_global_config()
         global_config.update(_knowledge_query_options(self))
 
+        if param.mode not in ("graph", "bypass"):
+            from lightrag.conflict_governance.vector_retrieval import data_options
+
+            global_config.update(data_options(self, param))
+
         # Create a copy of param to avoid modifying the original
         data_param = QueryParam(
             mode=param.mode,
@@ -5193,6 +5200,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             disable_user_prompt_prefix=param.disable_user_prompt_prefix,
             enable_rerank=param.enable_rerank,
             graph_depth=param.graph_depth,
+            rewrite_top_k=param.rewrite_top_k,
+            include_original=param.include_original,
+            include_rewritten=param.include_rewritten,
+            enable_evidence_expansion=param.enable_evidence_expansion,
         )
 
         query_result = None

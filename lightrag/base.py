@@ -195,6 +195,11 @@ class QueryParam:
     graph_depth: int = 1
     """Maximum hop depth for ``graph`` mode, where 0 returns only the root entity."""
 
+    rewrite_top_k: int = 20
+    include_original: bool = True
+    include_rewritten: bool = True
+    enable_evidence_expansion: bool = True
+
 
 @dataclass
 class StorageNameSpace(ABC):

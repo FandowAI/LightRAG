@@ -34,6 +34,117 @@ class Records:
         return [self.rows.get(key) for key in keys]
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_additive_vector_retrieval_preserves_entire_source_and_hides_withdrawn(
+    reverse,
+):
+    from unittest.mock import Mock
+
+    cfg = settings(AsyncMock())
+    original = dict(content="旧说法甲。年假五天。", file_path="历史甲.md")
+    items = Records({**ROWS, "old": original}, cfg)
+    hits = {(1, 8): dict(PUBLISHED, source_chunk_ids=["old"], topic_id=1, revision=8)}
+    ledger = Mock()
+    ledger.vector_evidence.return_value = ({"old": [(1, 8)]}, hits, {"held"})
+    index = Mock()
+    index.search = AsyncMock(
+        return_value=[((1, 8), 0, len(PUBLISHED["content"]), 0)] if reverse else []
+    )
+    cfg["publication_index"] = index
+    cfg["publication_store"] = ledger
+    cfg["publication_text"] = items
+    param = QueryParam(mode="mix", enable_rerank=False, only_need_context=True)
+    chunks = [dict(ROWS["held"], chunk_id="held")]
+    if not reverse:
+        chunks.append(dict(original, chunk_id="old"))
+    result = await operate._project_knowledge_rewrites(
+        chunks, cfg, "年假", param, query_embedding=[1.0]
+    )
+    by_id = {r["chunk_id"]: r for r in result}
+    assert set(by_id) == {"old", "topic-1-v8"}
+    assert by_id["old"]["content"] == original["content"]
+    assert by_id["old"]["related_rewrites"] == ["topic-1-v8"]
+    assert by_id["topic-1-v8"]["source_chunk_ids"] == ["old"]
+    cfg["knowledge_rewrite_resolver"].assert_not_awaited()
+    assert index.search.await_args.args[0] == [1.0]
+
+
+@pytest.mark.parametrize("clean_first", [True, False])
+async def test_related_history_can_displace_its_source_but_not_an_unrelated_hit(
+    clean_first,
+):
+    from lightrag.utils import process_chunks_unified
+
+    rows = [
+        dict(chunk_id="clean", content="年假", chunk_type="original"),
+        dict(
+            chunk_id="one",
+            content="旧金额",
+            chunk_type="original",
+            related_rewrites=["topic-1-v8"],
+        ),
+        dict(chunk_id="topic-1-v8", content="新金额", chunk_type="rewritten"),
+    ]
+
+    async def rank(**kwargs):
+        return [
+            {"index": i, "relevance_score": score}
+            for i, score in (
+                [(0, 0.99), (1, 0.94), (2, 0.92)]
+                if clean_first
+                else [(1, 0.96), (0, 0.95), (2, 0.92)]
+            )
+        ][: kwargs["top_n"]]
+
+    cfg = dict(settings(AsyncMock()), rerank_model_func=rank)
+    out = await process_chunks_unified(
+        "住宿费",
+        rows,
+        QueryParam(chunk_top_k=2),
+        cfg,
+        chunk_token_limit=3000,
+        source_type="mix",
+    )
+    assert {r["chunk_id"] for r in out} == {"clean", "topic-1-v8"}
+
+
+async def test_data_request_timings_and_lineage_are_per_request(monkeypatch):
+    from lightrag import LightRAG
+    from unittest.mock import Mock
+    from lightrag.conflict_governance import vector_retrieval
+
+    cfg = settings(AsyncMock())
+    cfg["publication_store"] = Mock()
+    cfg["publication_store"].vector_evidence.return_value = (
+        {"old": [(1, 8)]},
+        {(1, 8): dict(PUBLISHED, topic_id=1, revision=8, source_chunk_ids=["old"])},
+        set(),
+    )
+    cfg["publication_index"] = SimpleNamespace(search=AsyncMock(return_value=[]))
+    cfg["publication_text"] = Records(ROWS)
+    chunks = SimpleNamespace(
+        embedding_func=AsyncMock(return_value=[[1.0]]),
+        query=AsyncMock(return_value=[dict(ROWS["old"], id="old")]),
+        cosine_better_than_threshold=0.1,
+    )
+    rag = SimpleNamespace(
+        _build_global_config=lambda: cfg.copy(),
+        chunks_vdb=chunks,
+        text_chunks=cfg["publication_text"],
+        _query_done=AsyncMock(),
+        llm_response_cache=None,
+    )
+    monkeypatch.setattr(vector_retrieval, "data_options", lambda *args: {})
+    result = await LightRAG.aquery_data(
+        rag, "年假标准", QueryParam(mode="naive", enable_rerank=False)
+    )
+    assert result["metadata"]["timings_ms"]["total"] > 0
+    assert result["metadata"]["timings_ms"]["rewrite_vector"] >= 0
+    assert result["data"]["chunks"][0]["related_rewrites"] == ["topic-1-v8"]
+    assert result["data"]["chunks"][1]["revision"] == 8
+    assert chunks.embedding_func.await_count == 1
+
+
 def settings(model):
     async def resolve(ids, *, question, limit):
         policy = {"old": [PUBLISHED], "other_old": [PUBLISHED], "held": []}

@@ -1,9 +1,85 @@
 """Lexical search of active topic histories inside the caller's ledger snapshot."""
 
+import asyncio
 import heapq
 import json
 import re
 import unicodedata
+from collections import defaultdict
+
+
+async def write_vectors(client, collection, parts, embed):
+    import numpy as np
+
+    vectors = np.asarray(
+        await embed([p["text"] for p in parts], context="document"), dtype=np.float32
+    )
+    if (
+        vectors.shape != (len(parts), 4096)
+        or not np.isfinite(vectors).all()
+        or (np.linalg.norm(vectors, axis=1) < 1e-8).any()
+    ):
+        raise ValueError("Invalid publication embedding batch")
+    data = [
+        dict(id=p["id"], start=p["start"], end=p["end"], vector=v.tolist())
+        for p, v in zip(parts, vectors)
+    ]
+    result = await asyncio.to_thread(
+        client.upsert, collection_name=collection, data=data, timeout=60
+    )
+    if result["upsert_count"] != len(data):
+        raise RuntimeError("Incomplete publication upsert")
+
+
+def vector_delta(active, indexed):
+    """An interrupted multipart upsert must replay the whole version."""
+    seen = defaultdict(set)
+    obsolete = []
+    for key in indexed:
+        topic, revision, part, total = map(int, key.split(":"))
+        version = topic, revision
+        if version not in active:
+            obsolete.append(key)
+        elif 0 <= part < total:
+            seen[version, total].add(part)
+    complete = {v for (v, total), parts in seen.items() if len(parts) == total}
+    return active - complete, obsolete
+
+
+def vector_parts(row, tokenizer):
+    """Store character spans into the published history, never the current verdict."""
+    body = published_paragraph(row)["content"]
+    prefix = row["title"][:80] + "\n"
+
+    def offsets(text):
+        return tokenizer.encode(text, add_special_tokens=False).offsets
+
+    spans = []
+    tokens = offsets(body)
+    width = min(800, 895 - len(offsets(prefix)))
+    if width < 200 or not tokens:
+        raise ValueError("Invalid publication or tokenizer")
+    pos = 0
+    while pos < len(tokens):
+        stop = min(len(tokens), pos + width)
+        if stop < len(tokens):
+            for i in range(stop, pos + width * 2 // 3, -1):
+                if body[tokens[i - 1][1] - 1] in "。！？\n；":
+                    stop = i
+                    break
+        start = tokens[pos][0] if pos else 0
+        end = tokens[stop - 1][1] if stop < len(tokens) else len(body)
+        spans.append((start, end))
+        if stop == len(tokens):
+            break
+        pos = stop - 80
+    for i, (start, end) in enumerate(spans):
+        yield dict(
+            id=f"{row['topic_id']}:{row['revision']}:{i}:{len(spans)}",
+            text=prefix + body[start:end],
+            start=start,
+            end=end,
+        )
 
 
 def published_paragraph(row):
