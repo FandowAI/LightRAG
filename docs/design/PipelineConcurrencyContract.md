@@ -68,9 +68,10 @@ Scan classification and non-rolling drains still freeze at entry.
 The bounded priority recovery page still drains separately.
 A failed page read re-arms
 rescan and lets earlier publications finish before surfacing the error.
-Stop new extractions and refills only at the queue limit (at most 500);
+Stop new extractions and refills only at the queue limit (default 500, maximum 2,000);
 resume on the first departure. Concurrent producers still await a bounded
-put. Up to 16 merge workers can consume tickets in the same managed writer.
+put. Up to 24 merge workers can consume tickets in the same managed writer.
+Changing these two scheduling limits does not invalidate extraction checkpoints.
 Large documents have two soft slots. Rank by active collisions and recent
 contention, then by slot class and age. Queued demand does not count as
 active contention. Scheduling hints never grant permission to publish.

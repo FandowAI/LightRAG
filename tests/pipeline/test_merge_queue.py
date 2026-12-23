@@ -32,12 +32,14 @@ async def test_wider_merge_pool_keeps_durable_results_on_restart(tmp_path):
     from lightrag.merge_queue import ExtractionJournal
 
     path = tmp_path / "journal.sqlite3"
-    original = ExtractionJournal(path, "rev", workers=8)
+    original = ExtractionJournal(path, "rev", workers=16, capacity=500)
     await original.save("d", "sig", {}, [({}, {})], {}, {})
-    wider = ExtractionJournal(path, "rev", workers=16)
+    wider = ExtractionJournal(path, "rev", workers=24, capacity=2000)
     assert await wider.load("d", "sig") == ({}, [({}, {})], {}, {})
     with pytest.raises(ValueError):
-        ExtractionJournal(path, "rev", workers=17)
+        ExtractionJournal(path, "rev", workers=25)
+    with pytest.raises(ValueError):
+        ExtractionJournal(path, "rev", capacity=2001)
 
 
 @pytest.mark.parametrize("manual_drain", [False, True])

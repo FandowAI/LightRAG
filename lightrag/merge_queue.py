@@ -153,7 +153,7 @@ class ExtractionJournal:
     def __init__(
         self, path: Path, revision: str, *, workers=6, capacity=500, workspace=""
     ):
-        if not 1 <= workers <= 16 or not 1 <= capacity <= 500:
+        if not 1 <= workers <= 24 or not 1 <= capacity <= 2000:
             raise ValueError("Invalid merge queue limits")
         self.path = path
         self.revision = revision
