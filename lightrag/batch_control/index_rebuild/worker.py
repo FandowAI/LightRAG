@@ -44,7 +44,10 @@ class CaptureRunner:
         self.active = None
 
     def requested(self):
-        with self.registry.transaction() as db:
+        # Read owner, operation and lease in one snapshot without reserving
+        # the registry writer slot on every worker heartbeat.
+        with self.registry.read_transaction() as db:
+            db.execute("BEGIN")
             owner = self.registry.row(db, self.spec["data_batch_id"])
             operation = owner["pending"]
             if not operation or not is_rebuild(db, owner["id"], operation):
