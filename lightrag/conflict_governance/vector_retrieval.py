@@ -13,11 +13,20 @@ from lightrag.query_timing import record
 def native_binding(spec):
     startup = spec["startup"]
     env = startup["environment"]
+    if startup.get("purpose") != "rag":
+        return None
+    model = env.get("EMBEDDING_MODEL")
+    dim = env.get("EMBEDDING_DIM")
+    host = env.get("EMBEDDING_BINDING_HOST")
+    if (model, dim, host) in {
+        ("qwen3-embedding-0.6b", "1024", "http://10.17.84.16:18081/v1/embedding"),
+        ("qwen3-vl-embedding-8b-fp8", "4096", "http://10.17.84.16:18082/v1/embedding"),
+    }:
+        return spec["config_revision_id"], f"{model}-{dim}"
     if (
-        startup.get("purpose") == "rag"
-        and env.get("EMBEDDING_MODEL") == "Qwen3-VL-Embedding-8B"
-        and env.get("EMBEDDING_DIM") == "4096"
-        and env.get("EMBEDDING_BINDING_HOST") == "http://127.0.0.1:9622/v1"
+        model == "Qwen3-VL-Embedding-8B"
+        and dim == "4096"
+        and host == "http://127.0.0.1:9622/v1"
     ):
         return spec["config_revision_id"], "qwen3-vl-8b-local-4096"
 

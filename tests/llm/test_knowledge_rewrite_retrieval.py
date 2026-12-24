@@ -341,6 +341,51 @@ async def test_graph_summaries_with_hidden_contributors_are_projected(
     }
 
 
+async def test_mix_uses_request_ranker_not_shared_storage_ranker(monkeypatch):
+    from unittest.mock import Mock
+
+    shared = settings(AsyncMock())
+    rank = AsyncMock(return_value=[{"index": 0, "relevance_score": 0.8}])
+    store = Mock()
+    store.vector_evidence.return_value = ({}, {}, set())
+    cfg = dict(
+        shared,
+        publication_store=store,
+        publication_text=Records(ROWS),
+        publication_index=SimpleNamespace(search=AsyncMock(return_value=[])),
+        rerank_model_func=rank,
+    )
+    monkeypatch.setattr(
+        operate,
+        "_perform_kg_search",
+        AsyncMock(
+            return_value=dict(
+                final_entities=[],
+                final_relations=[],
+                vector_chunks=[dict(ROWS["clean"], chunk_id="clean")],
+                chunk_tracking={},
+                query_embedding=[1.0],
+            )
+        ),
+    )
+    result = await operate.kg_query(
+        "激励方式?",
+        None,
+        None,
+        None,
+        Records(ROWS, shared),
+        QueryParam(
+            mode="mix",
+            only_need_context=True,
+            ll_keywords=["公司"],
+            hl_keywords=["激励"],
+        ),
+        cfg,
+    )
+    assert result.raw_data["data"]["chunks"][0]["rerank_score"] == 0.8
+    assert "rerank_model_func" not in shared
+
+
 async def test_all_hits_withheld_returns_no_context_and_resolver_failure_propagates():
     cfg = settings(AsyncMock())
     index = SimpleNamespace(

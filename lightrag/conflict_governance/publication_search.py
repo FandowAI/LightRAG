@@ -8,14 +8,14 @@ import unicodedata
 from collections import defaultdict
 
 
-async def write_vectors(client, collection, parts, embed):
+async def write_vectors(client, collection, parts, embed, dimension=4096):
     import numpy as np
 
     vectors = np.asarray(
         await embed([p["text"] for p in parts], context="document"), dtype=np.float32
     )
     if (
-        vectors.shape != (len(parts), 4096)
+        vectors.shape != (len(parts), dimension)
         or not np.isfinite(vectors).all()
         or (np.linalg.norm(vectors, axis=1) < 1e-8).any()
     ):

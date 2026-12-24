@@ -90,8 +90,15 @@ async def run(options):
             )
         )
         and admission["batch_id"] == batch
-        and args.embedding_model == "Qwen3-VL-Embedding-8B"
-        and args.embedding_dim == 4096
+        and args.embedding_model == env["EMBEDDING_MODEL"]
+        and args.embedding_dim == int(env["EMBEDDING_DIM"])
+        and (
+            native
+            or (
+                args.embedding_model == "Qwen3-VL-Embedding-8B"
+                and args.embedding_dim == 4096
+            )
+        )
         and args.embedding_binding_host == env["EMBEDDING_BINDING_HOST"]
     ):
         raise ValueError("Unexpected managed embedding configuration")
@@ -102,9 +109,13 @@ async def run(options):
             endpoints=[args.embedding_binding_host] + ([route["url"]] if route else []),
         )
     )
-    args.embedding_binding_api_key = dotenv_values(
-        options.credentials, interpolate=False
-    )["EMBEDDING_BINDING_API_KEY"]
+    args.embedding_binding_api_key = (
+        "local-embedding"
+        if env.get("EMBEDDING_OPENAI_ENDPOINT")
+        else dotenv_values(options.credentials, interpolate=False)[
+            "EMBEDDING_BINDING_API_KEY"
+        ]
+    )
     args.embedding_timeout = settings["timeout"]
     args.embedding_func_max_async = route["max_async"] + 2 if route else 1
     embed = create_embedding_function_from_args(args)
@@ -116,7 +127,11 @@ async def run(options):
         monitor = pool.monitor()
     tokenizer = Tokenizer.from_file(
         (route or {}).get("qwen_gguf_tokenizer")
-        or "/data/Qwen3-VL-Embedding-8B/tokenizer.json"
+        or (
+            "/data/Qwen3-Embedding-0.6B/tokenizer.json"
+            if args.embedding_dim == 1024
+            else "/data/Qwen3-VL-Embedding-8B/tokenizer.json"
+        )
     )
     path = ledger_path(env["WORKING_DIR"], spec["workspace"])
     pin = path.with_suffix(".vectors.json")
@@ -152,7 +167,7 @@ async def run(options):
     if not client.has_collection(name):
         client.create_collection(
             collection_name=name,
-            dimension=4096,
+            dimension=args.embedding_dim,
             id_type="string",
             max_length=100,
             metric_type="COSINE",
@@ -226,7 +241,13 @@ async def run(options):
                             j, min(j + 16 * options.concurrency, len(parts)), 16
                         ):
                             tasks.create_task(
-                                write_vectors(client, name, parts[k : k + 16], embed)
+                                write_vectors(
+                                    client,
+                                    name,
+                                    parts[k : k + 16],
+                                    embed,
+                                    args.embedding_dim,
+                                )
                             )
                 print("Synced", min(i + 512, len(todo)), "of", len(todo), flush=True)
                 status(max(0, len(todo) - i - 512), len(active))

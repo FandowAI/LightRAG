@@ -7108,7 +7108,11 @@ async def _build_query_context(
         merged_chunks=merged_chunks,
         query=query,
         query_param=query_param,
-        global_config=text_chunks_db.global_config,
+        global_config=(
+            {**text_chunks_db.global_config, **rewrite_config}
+            if rewrite_config.get("publication_index") is not None
+            else text_chunks_db.global_config
+        ),
         chunk_tracking=search_result["chunk_tracking"],
         entity_id_to_original=truncation_result["entity_id_to_original"],
         relation_id_to_original=truncation_result["relation_id_to_original"],

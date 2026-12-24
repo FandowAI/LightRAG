@@ -26,6 +26,27 @@ def test_native_publication_binding_excludes_other_embedding_spaces():
     assert native_binding(spec) is None
 
 
+@pytest.mark.parametrize(
+    "model,dim,port",
+    [("qwen3-embedding-0.6b", 1024, 18081), ("qwen3-vl-embedding-8b-fp8", 4096, 18082)],
+)
+def test_managed_native_spaces_are_distinct(model, dim, port):
+    from lightrag.conflict_governance.vector_retrieval import native_binding
+
+    spec = dict(
+        config_revision_id="rev",
+        startup=dict(
+            purpose="rag",
+            environment=dict(
+                EMBEDDING_MODEL=model,
+                EMBEDDING_DIM=str(dim),
+                EMBEDDING_BINDING_HOST=f"http://10.17.84.16:{port}/v1/embedding",
+            ),
+        ),
+    )
+    assert native_binding(spec) == ("rev", f"{model}-{dim}")
+
+
 @pytest.mark.asyncio
 async def test_publication_ranking_rejects_partial_scores():
     from lightrag.utils import process_chunks_unified

@@ -35,8 +35,10 @@ returns new requests to the previous projection without rebuilding data.
 Never reuse the switch across workspaces, reset collections or vector spaces.
 
 SQLite indexers open a read-only transaction and check the ledger inode before
-each batch. Uncached workspaces require the local 4096-dimensional Qwen3-VL
-endpoint on port 9622. Validate representative stored document vectors before
+each batch. Uncached workspaces support local Qwen3-VL on port 9622, the
+4096-dimensional FP8 profile, and the 1024-dimensional Qwen3-Embedding-0.6B
+profile. Retain each managed endpoint binding for the lifetime of its index.
+Validate representative stored document vectors before
 starting a new index. A pinned replica must pass both reference probes. A
 primary failing the live comparison stays quarantined until recovery passes
 both probes. Without a verified pin a mismatch still stops startup.
