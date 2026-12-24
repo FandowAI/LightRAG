@@ -61,13 +61,21 @@ An index failure fails the request instead of treating it as an empty hit.
 
 `rewrite_top_k` (1–100, default 20) applies to independent semantic hits.
 `include_original` and `include_rewritten` select chunk types (at least one).
-`enable_evidence_expansion` adds up to three links per seed in each direction
-for one hop. All three switches default to true. Direct hits and linked
-passages compete with originals within 100 candidates and the same rerank,
-score and token limits. A qualifying history within 0.05 of its source can
-move ahead of that source at a cutoff. A link does not guarantee both texts
-survive. `related_rewrites` refers to publication IDs, not individual part
-IDs. `span` uses half-open character offsets in the joined published sentences.
+All three switches including `enable_evidence_expansion` default to true.
+With these defaults, each authorized original is one ranking document.
+Its `content` starts with the unmodified source, followed by each linked
+published discussion once, labeled with its versioned ID in `related_rewrites`.
+These discussions do not grant final decision authority. A vector part brings
+in the full linked discussion. Each source of a shared discussion keeps its
+own context. The same publication never competes separately once attached.
+Direct hits may recover up to three authorized sources per publication.
+Blocked sources remain hidden; an authorized sibling can supply the context.
+Published hits without usable source text can still appear independently.
+The first 100 source seeds and up to 100 additional sources feed at most
+100 ranking documents. BCE aggregates segment scores per document; threshold,
+Top-K and token truncation keep or drop the complete document. Explicit
+single-type or expansion-disabled diagnostics retain separate records.
+Standalone `span` uses half-open character offsets in the published text.
 
 `metadata.timings_ms` contains the stages executed for that request. The
 priority queue wait is cumulative and overlaps stage times. The total includes

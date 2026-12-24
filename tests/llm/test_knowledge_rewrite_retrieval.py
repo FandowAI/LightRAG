@@ -61,10 +61,10 @@ async def test_additive_vector_retrieval_preserves_entire_source_and_hides_withd
         chunks, cfg, "年假", param, query_embedding=[1.0]
     )
     by_id = {r["chunk_id"]: r for r in result}
-    assert set(by_id) == {"old", "topic-1-v8"}
-    assert by_id["old"]["content"] == original["content"]
+    assert set(by_id) == {"old"}
+    assert by_id["old"]["content"].startswith(original["content"])
+    assert by_id["old"]["content"].endswith(PUBLISHED["content"])
     assert by_id["old"]["related_rewrites"] == ["topic-1-v8"]
-    assert by_id["topic-1-v8"]["source_chunk_ids"] == ["old"]
     cfg["knowledge_rewrite_resolver"].assert_not_awaited()
     assert index.search.await_args.args[0] == [1.0]
 
@@ -145,7 +145,9 @@ async def test_generation_retrieves_both_evidence_types(monkeypatch):
         "年假标准",
         QueryParam(mode="naive", enable_rerank=False, only_need_context=True),
     )
-    assert [c["chunk_id"] for c in result["data"]["chunks"]] == ["old", "topic-1-v8"]
+    (chunk,) = result["data"]["chunks"]
+    assert chunk["chunk_id"] == "old"
+    assert chunk["content"].endswith(PUBLISHED["content"])
 
 
 async def test_data_request_timings_and_lineage_are_per_request(monkeypatch):
@@ -181,8 +183,79 @@ async def test_data_request_timings_and_lineage_are_per_request(monkeypatch):
     assert result["metadata"]["timings_ms"]["total"] > 0
     assert result["metadata"]["timings_ms"]["rewrite_vector"] >= 0
     assert result["data"]["chunks"][0]["related_rewrites"] == ["topic-1-v8"]
-    assert result["data"]["chunks"][1]["revision"] == 8
+    assert len(result["data"]["chunks"]) == 1
+    assert result["data"]["chunks"][0]["content"].endswith(PUBLISHED["content"])
     assert chunks.embedding_func.await_count == 1
+
+
+async def test_rank_once_per_source_with_full_publications_and_duplicate_vector_parts():
+    from unittest.mock import Mock
+    from lightrag.utils import process_chunks_unified
+
+    cfg = settings(AsyncMock())
+    hits = {
+        (i, 8): dict(
+            PUBLISHED,
+            id=f"topic-{i}-v8",
+            topic_id=i,
+            revision=8,
+            content=body,
+            source_chunk_ids=["old"],
+        )
+        for i, body in enumerate(["B′补充", "D′"], 1)
+    }
+    store = Mock()
+    store.vector_evidence.return_value = ({"old": [(1, 8), (2, 8)]}, hits, set())
+    rank = AsyncMock(return_value=[{"index": 0, "relevance_score": 0.8}])
+    cfg.update(
+        publication_store=store,
+        publication_text=Records(ROWS),
+        publication_index=SimpleNamespace(
+            search=AsyncMock(return_value=[((1, 8), 0, 2, 0), ((1, 8), 2, 4, 1)])
+        ),
+        rerank_model_func=rank,
+    )
+    source = dict(chunk_id="old", content="ABCD", file_path="origin.md")
+    param = QueryParam(mode="mix", chunk_top_k=1, enable_rerank=True)
+    rows = await operate._project_knowledge_rewrites(
+        [source], cfg, "B", param, query_embedding=[1.0]
+    )
+    result = await process_chunks_unified("B", rows, param, cfg, chunk_token_limit=3000)
+    (text,) = rank.await_args.kwargs["documents"]
+    assert text.startswith("ABCD") and text.count("B′补充") == 1 and text.endswith("D′")
+    assert source["content"] == "ABCD"
+    assert result[0]["content"] == text and result[0]["rerank_score"] == 0.8
+    assert result[0]["related_rewrites"] == ["topic-1-v8", "topic-2-v8"]
+
+
+async def test_blocked_source_uses_an_authorized_sibling_for_the_publication():
+    from unittest.mock import Mock
+
+    store = Mock()
+    store.vector_evidence.return_value = (
+        {"held": [(1, 8)], "old": [(1, 8)]},
+        {(1, 8): dict(PUBLISHED, topic_id=1, revision=8, source_chunk_ids=["old"])},
+        {"held"},
+    )
+    cfg = dict(
+        settings(AsyncMock()),
+        publication_store=store,
+        publication_text=Records(ROWS),
+        publication_index=SimpleNamespace(search=AsyncMock(return_value=[])),
+    )
+    rows = await operate._project_knowledge_rewrites(
+        [dict(ROWS["held"], chunk_id="held")],
+        cfg,
+        "标准",
+        QueryParam(mode="mix"),
+        query_embedding=[1.0],
+    )
+    (row,) = rows
+    assert row["chunk_id"] == "old"
+    assert row["content"].startswith("旧说法甲") and row["content"].endswith(
+        PUBLISHED["content"]
+    )
+    assert "撤回" not in row["content"]
 
 
 def settings(model):

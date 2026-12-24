@@ -1112,23 +1112,27 @@ class TopicStoreMixin(GenerationStoreMixin):
 
             links, blocked = links_for(chunk_ids)
             wanted = set(versions)
-            for sid in chunk_ids:
-                if len(wanted) >= 200:
-                    break
-                wanted.update(links.get(sid, [])[:3])
+            seeds = list(chunk_ids)[:100]
+            for sid in seeds:
+                wanted.update(links.get(sid, ()))
             hits = {}
             if not wanted:
                 return links, hits, blocked
-            ids = json.dumps(sorted({key[0] for key in wanted}))
-            for row in db.execute(
-                """SELECT p.topic_id,p.revision,p.report,t.title
-                    FROM history_publications p JOIN history_topics t ON t.id=p.topic_id
-                    WHERE p.valid=1 AND p.topic_id IN (SELECT value FROM json_each(?))""",
-                (ids,),
-            ):
-                key = row["topic_id"], row["revision"]
-                if key in wanted:
-                    hits[key] = dict(published_paragraph(row), source_chunk_ids=[])
+
+            def load_reports(keys):
+                ids = json.dumps(sorted({key[0] for key in keys}))
+                for row in db.execute(
+                    """SELECT p.topic_id,p.revision,p.report,t.title
+                        FROM history_publications p JOIN history_topics t ON t.id=p.topic_id
+                        WHERE p.valid=1 AND p.topic_id IN (SELECT value FROM json_each(?))""",
+                    (ids,),
+                ):
+                    key = row["topic_id"], row["revision"]
+                    if key in keys:
+                        hits[key] = dict(published_paragraph(row), source_chunk_ids=[])
+                return ids
+
+            ids = load_reports(wanted)
             for tid, rev, sid in db.execute(
                 """SELECT DISTINCT m.topic_id,m.revision,j.chunk_id
                     FROM history_publication_members m JOIN claims c ON c.id=m.claim_id
@@ -1150,8 +1154,33 @@ class TopicStoreMixin(GenerationStoreMixin):
                 hit["source_chunk_ids"] = [
                     sid
                     for sid in hit["source_chunk_ids"]
-                    if sid in links and sid not in blocked
+                    if (hit["topic_id"], hit["revision"]) in links.get(sid, ())
+                    and sid not in blocked
                 ]
+            # Complete the text for reverse hits in this snapshot. Do not
+            # follow those additional reports to another set of sources.
+            reverse_keys = [
+                *versions,
+                *(
+                    key
+                    for sid in seeds
+                    if sid in blocked
+                    for key in links.get(sid, ())[:3]
+                ),
+            ]
+            reverse = dict.fromkeys(
+                sid
+                for key in reverse_keys
+                if key in hits
+                for sid in hits[key]["source_chunk_ids"][:3]
+            )
+            missing = {key for sid in reverse for key in links[sid]} - hits.keys()
+            if missing:
+                load_reports(missing)
+                for sid in reverse:
+                    for key in links[sid]:
+                        if key in missing and key in hits:
+                            hits[key]["source_chunk_ids"].append(sid)
             return links, hits, blocked
 
     def resolve_rewrite_chunks(

@@ -512,6 +512,34 @@ def test_mask_survives_invalidation_exclusion_withdrawal_and_restart(tmp_path):
     assert reopened.resolve_rewrite_chunks(keys) == {}
 
 
+def test_vector_snapshot_loads_more_than_three_rewrites_for_one_source(tmp_path):
+    store, topic, left, right = seeded(tmp_path)
+    tid = topic["id"]
+    draft = store.save_topic_draft(tid, topic["revision"], report(left, right))
+    store.publish_topic(tid, draft["revision"], draft["draft"], "reviewer", False)
+    with store._db(write=True) as db:
+        for i in range(3):
+            db.execute(
+                "INSERT INTO history_topics(title) VALUES(?)", (f"additional-{i}",)
+            )
+            other = db.execute("SELECT MAX(id) FROM history_topics").fetchone()[0]
+            for table in (
+                "history_publications",
+                "history_publication_members",
+                "history_rewrite_chunks",
+                "history_rewrite_links",
+            ):
+                columns = [row[1] for row in db.execute(f"PRAGMA table_info({table})")]
+                projection = ", ".join("?" if c == "topic_id" else c for c in columns)
+                db.execute(
+                    f"INSERT INTO {table} SELECT {projection} FROM {table} WHERE topic_id=?",
+                    (other, tid),
+                )
+    links, hits, blocked = store.vector_evidence(["one"], [])
+    assert not blocked and len(links["one"]) == 4
+    assert set(hits) == set(links["one"])
+
+
 def test_vector_snapshot_expands_both_ways_and_rejects_stale_hits(tmp_path):
     store, topic, left, right = seeded(tmp_path)
     tid = topic["id"]

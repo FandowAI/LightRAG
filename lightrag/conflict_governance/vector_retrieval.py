@@ -134,6 +134,17 @@ def _history(hit, start=0, end=None, part=0):
     )
 
 
+def _combine_source(row, keys, hits):
+    """Keep the raw text intact and append each authorized revision once."""
+    paragraphs = [row["content"]]
+    for key in keys:
+        hit = hits.get(key)
+        if not hit or not hit["content"]:
+            raise RuntimeError("Incomplete linked publication text")
+        paragraphs.append(f"【关联改写 · {hit['id']}】\n{hit['content']}")
+    return dict(row, content="\n\n".join(paragraphs))
+
+
 async def retrieve(config, query, vector, param, chunks, candidates):
     start = perf_counter()
     direct = []
@@ -166,13 +177,33 @@ async def retrieve(config, query, vector, param, chunks, candidates):
         if len(histories) >= param.rewrite_top_k:
             break
     originals = {}
+    combine = (
+        param.include_original
+        and param.include_rewritten
+        and param.enable_evidence_expansion
+    )
+    seeds = candidates[:100]
+    if combine:
+        for sid in seeds:
+            if sid in blocked:
+                for key in links.get(sid, ())[:3]:
+                    if key in hits:
+                        for sibling in hits[key]["source_chunk_ids"][:3]:
+                            if sibling not in blocked:
+                                reverse[sibling] = None
     if param.include_original:
         originals = {
             c["chunk_id"]: c
             for c in chunks
-            if c.get("chunk_id") and c["chunk_id"] not in blocked
+            if c.get("chunk_id") in seeds and c["chunk_id"] not in blocked
         }
-        extra = [sid for sid in reverse if sid not in originals][:100]
+        # A graph-only publication also needs its original before ranking.
+        graph = [
+            sid for sid in seeds if combine and sid in links and sid not in blocked
+        ]
+        extra = [
+            sid for sid in dict.fromkeys([*reverse, *graph]) if sid not in originals
+        ][:100]
         if extra:
             for sid, row in zip(extra, await text.get_by_ids(extra), strict=True):
                 if row and row.get("content"):
@@ -181,8 +212,13 @@ async def retrieve(config, query, vector, param, chunks, candidates):
                         content=row["content"],
                         file_path=row.get("file_path", "unknown_source"),
                     )
+    attached = set()
     for sid, row in originals.items():
-        related = [f"topic-{t}-v{r}" for t, r in links.get(sid, ())]
+        keys = list(dict.fromkeys(links.get(sid, ())))
+        related = [f"topic-{t}-v{r}" for t, r in keys]
+        if combine and keys:
+            row = _combine_source(row, keys, hits)
+            attached.update(keys)
         originals[sid] = dict(
             row,
             chunk_type="original",
@@ -192,18 +228,25 @@ async def retrieve(config, query, vector, param, chunks, candidates):
 
     expanded = {}
     if param.enable_evidence_expansion and param.include_rewritten:
-        for sid in candidates:
+        for sid in seeds:
             for key in links.get(sid, ())[:3]:
-                if key not in found and key in hits:
+                if key not in attached and key not in found and key in hits:
                     hit = hits[key]
                     expanded[hit["id"]] = _history(hit)
             if len(expanded) >= 100:
                 break
-    # Interleave lanes so a long list of raw chunks cannot crowd out histories.
+    # A direct hit promotes its source, but never competes with that same
+    # source as a second document. Keep standalone hits without a usable source.
+    promoted = {sid: originals.pop(sid) for sid in reverse if sid in originals}
+    standalone = [
+        item
+        for item in histories.values()
+        if (item["topic_id"], item["revision"]) not in attached
+    ]
     merged = [
         c
         for group in zip_longest(
-            originals.values(), histories.values(), expanded.values()
+            originals.values(), promoted.values(), standalone, expanded.values()
         )
         for c in group
         if c
@@ -218,7 +261,7 @@ async def retrieve(config, query, vector, param, chunks, candidates):
         (perf_counter() - resolved) * 1000,
         len(histories),
         len(expanded),
-        len(originals),
+        len(originals) + len(promoted),
         len(blocked),
     )
     return merged, set(links) | blocked
