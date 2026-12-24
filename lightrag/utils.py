@@ -7115,7 +7115,8 @@ async def process_chunks_unified(
         if progress_callback:
             await progress_callback("reranking")
         rerank_top_k = query_param.chunk_top_k or len(unique_chunks)
-        if any(c.get("related_rewrites") for c in unique_chunks):
+        unified = global_config.get("publication_index") is not None
+        if unified or any(c.get("related_rewrites") for c in unique_chunks):
             rerank_top_k = len(unique_chunks)
         unique_chunks = await apply_rerank_if_enabled(
             query=query,
@@ -7124,6 +7125,12 @@ async def process_chunks_unified(
             enable_rerank=query_param.enable_rerank,
             top_n=rerank_top_k,
         )
+        if unified and (
+            len(unique_chunks) != origin_count
+            or len({c.get("chunk_id") for c in unique_chunks}) != origin_count
+            or any("rerank_score" not in c for c in unique_chunks)
+        ):
+            raise RuntimeError("Incomplete publication reranking")
 
     # 2. Filter by minimum rerank score if reranking is enabled
     if query_param.enable_rerank and unique_chunks:

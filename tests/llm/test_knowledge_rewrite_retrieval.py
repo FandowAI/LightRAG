@@ -108,6 +108,46 @@ async def test_related_history_can_displace_its_source_but_not_an_unrelated_hit(
     assert {r["chunk_id"] for r in out} == {"clean", "topic-1-v8"}
 
 
+async def test_generation_retrieves_both_evidence_types(monkeypatch):
+    from lightrag import LightRAG
+    from lightrag.conflict_governance import vector_retrieval
+    from unittest.mock import Mock
+
+    store = Mock()
+    store.vector_evidence.return_value = (
+        {"old": [(1, 8)]},
+        {(1, 8): dict(PUBLISHED, topic_id=1, revision=8, source_chunk_ids=["old"])},
+        set(),
+    )
+    text = Records(ROWS)
+    monkeypatch.setattr(
+        vector_retrieval,
+        "data_options",
+        lambda *_: dict(
+            publication_store=store,
+            publication_text=text,
+            publication_index=SimpleNamespace(search=AsyncMock(return_value=[])),
+        ),
+    )
+    rag = SimpleNamespace(
+        _build_global_config=lambda: settings(AsyncMock(return_value="answer")),
+        chunks_vdb=SimpleNamespace(
+            embedding_func=AsyncMock(return_value=[[1.0]]),
+            query=AsyncMock(return_value=[dict(ROWS["old"], id="old")]),
+            cosine_better_than_threshold=0.1,
+        ),
+        text_chunks=text,
+        _query_done=AsyncMock(),
+        llm_response_cache=None,
+    )
+    result = await LightRAG.aquery_llm(
+        rag,
+        "年假标准",
+        QueryParam(mode="naive", enable_rerank=False, only_need_context=True),
+    )
+    assert [c["chunk_id"] for c in result["data"]["chunks"]] == ["old", "topic-1-v8"]
+
+
 async def test_data_request_timings_and_lineage_are_per_request(monkeypatch):
     from lightrag import LightRAG
     from unittest.mock import Mock

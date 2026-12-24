@@ -1,7 +1,7 @@
 # Additive retrieval of published histories
 
-This is an opt-in path for managed, PostgreSQL-backed `/query/data` requests
-(`mix`, `hybrid`, `local`, `global`, `naive`). Normal answer generation, exact
+This is an opt-in path for managed PostgreSQL or SQLite retrieval and answer
+generation (`mix`, `hybrid`, `local`, `global`, `naive`). Exact
 graph traversals, and the claims/current-policy endpoints retain their own
 contracts. A history is **not** an approved current policy. Treat an original
 with `has_conflict` as source material, not a current verdict.
@@ -30,9 +30,22 @@ parts independently after catch-up. Check representative questions against
 the previous path, including revocations and unrelated sentences, and measure
 concurrency with ingestion active. Only after verification atomically install
 the `index` object (not the entire progress file) as a private mode-0600
-`<ledger-stem>.additive.json` beside the PG marker. Removing that switch
+`<ledger-stem>.additive.json` beside the ledger. Removing that switch
 returns new requests to the previous projection without rebuilding data.
 Never reuse the switch across workspaces, reset collections or vector spaces.
+
+SQLite indexers open a read-only transaction and check the ledger inode before
+each batch. Uncached workspaces require the local 4096-dimensional Qwen3-VL
+endpoint on port 9622. Validate representative stored document vectors before
+starting a new index. A pinned replica must pass both reference probes. A
+primary failing the live comparison stays quarantined until recovery passes
+both probes. Without a verified pin a mismatch still stops startup.
+
+Set `local_bce: true` in the activation JSON only after testing the loopback
+Cohere-compatible BCE endpoint on port 9623. It receives 192-token segments
+and has a 60-second deadline. No remote credentials are forwarded. With
+reranking enabled, incomplete scores fail the request, including on timeout.
+Explicit `enable_rerank: false` remains available for diagnostics.
 
 ## Retrieval contract
 

@@ -303,6 +303,10 @@ async def run(spec):
     # this per-generation key. Routes can retain their normal write-auth checks.
     args.key = spec["capability"]
     app = create_app(args)
+    if not cache:
+        from lightrag.conflict_governance.vector_retrieval import native_binding
+
+        app.state.rag._publication_binding = native_binding(spec)
     recovery = nullcontext()
     if cache:
         from .embedding_cache import install_cache
@@ -319,7 +323,7 @@ async def run(spec):
             )
             recovery = pool.monitor()
         install_cache(app.state.rag, cache)
-        if args.embedding_replica and cache.get("pg_governance"):
+        if args.embedding_replica:
             app.state.rag._publication_binding = (cache["revision"], cache["space"])
         if cache.get("batch_graph_merge") is True:
             from lightrag.utils import logger

@@ -425,6 +425,24 @@ async def test_pinned_replica_serves_until_primary_passes_both_live_probes(monke
     assert pool.stats()["replica"]["completed"] == 2
 
 
+async def test_pinned_replica_quarantines_mismatched_primary_at_boot():
+    from lightrag.batch_control.embedding_pool import EmbeddingPool
+
+    async def primary(texts, context):
+        return [[0, 1]] * len(texts)
+
+    async def replica(texts, context):
+        return [[1, 0]] * len(texts)
+
+    pool = EmbeddingPool(primary, replica, 1, 1, 2)
+    with pytest.raises(ValueError, match="vector-space"):
+        await pool.verify()
+    pin = {key: [[1, 0]] * 2 for key in ("document", "query")}
+    await pool.verify(replica_reference=pin)
+    assert pool.stats()["primary"]["cooling_down"]
+    assert (await pool.embed(["x"], context="query")).tolist() == [[1, 0]]
+
+
 async def test_degraded_boot_refuses_changed_replica_or_non_transient_primary():
     from lightrag.batch_control.embedding_pool import EmbeddingPool
 

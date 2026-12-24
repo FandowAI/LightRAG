@@ -5,6 +5,9 @@ import asyncio
 import fcntl
 import json
 import os
+import sqlite3
+from contextlib import closing, contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
 import sys
 import time
@@ -12,6 +15,16 @@ import time
 
 def read(path):
     return json.loads(path.read_text())
+
+
+@contextmanager
+def sqlite_snapshot(path):
+    with closing(
+        sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10)
+    ) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        yield db
 
 
 def inventory(client, name):
@@ -55,50 +68,84 @@ async def run(options):
     from lightrag.api.config import initialize_config
     from lightrag.api.lightrag_server import create_embedding_function_from_args
 
+    from lightrag.conflict_governance.vector_retrieval import native_binding
+
     settings = cache_settings(spec)
-    route = startup["embedding_replica"]
-    reference = embedding_reference(spec, settings)
+    route = startup.get("embedding_replica")
+    native = native_binding(spec) if not settings and not route else None
+    if native:
+        settings = dict(revision=native[0], space=native[1], timeout=120)
+        reference = None
+    else:
+        reference = embedding_reference(spec, settings)
     admission = startup["provider_admission"]
     args = initialize_config(force=True)
     if not (
-        reference
+        (
+            native
+            or (
+                reference
+                and route == settings["embedding_replica"]
+                and route["truncate_prompt_tokens"] == 1024
+            )
+        )
         and admission["batch_id"] == batch
-        and route == settings["embedding_replica"]
         and args.embedding_model == "Qwen3-VL-Embedding-8B"
         and args.embedding_dim == 4096
         and args.embedding_binding_host == env["EMBEDDING_BINDING_HOST"]
-        and route["truncate_prompt_tokens"] == 1024
     ):
         raise ValueError("Unexpected managed embedding configuration")
     install_httpx(
         dict(
             admission,
             task_id="rewrite-vector-sync",
-            endpoints=[args.embedding_binding_host, route["url"]],
+            endpoints=[args.embedding_binding_host] + ([route["url"]] if route else []),
         )
     )
     args.embedding_binding_api_key = dotenv_values(
         options.credentials, interpolate=False
     )["EMBEDDING_BINDING_API_KEY"]
     args.embedding_timeout = settings["timeout"]
-    args.embedding_func_max_async = route["max_async"] + 2
+    args.embedding_func_max_async = route["max_async"] + 2 if route else 1
     embed = create_embedding_function_from_args(args)
-    pool = create_embedding_pool(embed, args, route)
-    pool.servers[1].limit = 2
-    await pool.verify(replica_reference=reference)
-    tokenizer = Tokenizer.from_file(route["qwen_gguf_tokenizer"])
+    monitor = nullcontext()
+    if route:
+        pool = create_embedding_pool(embed, args, route)
+        pool.servers[1].limit = min(2, route["max_async"])
+        await pool.verify(replica_reference=reference)
+        monitor = pool.monitor()
+    tokenizer = Tokenizer.from_file(
+        (route or {}).get("qwen_gguf_tokenizer")
+        or "/data/Qwen3-VL-Embedding-8B/tokenizer.json"
+    )
     path = ledger_path(env["WORKING_DIR"], spec["workspace"])
     pin = path.with_suffix(".vectors.json")
     marker = path.with_suffix(".pg.json")
-    binding = read(marker)
-    store = GovernanceStore(path)
+    binding = read(marker) if marker.exists() else None
+    if binding is not None:
+        store = GovernanceStore(path)
+        snapshot = store._db
+        schema = store.postgres.schema
+    else:
+        if settings.get("pg_governance") or not path.is_file() or path.is_symlink():
+            raise ValueError("Missing pinned governance ledger")
+        inode = path.stat().st_ino
+        snapshot = partial(sqlite_snapshot, path)
+        schema = "sqlite_" + path.stem
     client = MilvusClient(uri=env["MILVUS_URI"], db_name=env["MILVUS_DB_NAME"])
     chunks = read(options.spec.parent / "health.json")["collections"]["chunks"]
     chunk_id = client.describe_collection(chunks)["collection_id"]
-    name = f"rewritten_chunks_v1_{store.postgres.schema}_{chunk_id}"
+    name = f"rewritten_chunks_v1_{schema}_{chunk_id}"
 
     def fence():
-        if read(marker) != binding or read(root / "embedding-cache.json") != settings:
+        current = read(marker) if marker.exists() else None
+        cache_path = root / "embedding-cache.json"
+        changed = cache_path.exists() if native else read(cache_path) != settings
+        if (
+            current != binding
+            or changed
+            or (binding is None and path.stat().st_ino != inode)
+        ):
             raise RuntimeError("Workspace changed")
 
     fence()
@@ -117,7 +164,7 @@ async def run(options):
         collection_id=info["collection_id"],
         chunks=chunks,
         chunk_id=chunk_id,
-        schema=store.postgres.schema,
+        schema=schema,
         batch=batch,
         space=settings["space"],
         revision=settings["revision"],
@@ -136,10 +183,10 @@ async def run(options):
         )
         temp.replace(pin)
 
-    async with pool.monitor():
+    async with monitor:
         while True:
             fence()
-            with store._db() as db:
+            with snapshot() as db:
                 active = {
                     tuple(r)
                     for r in db.execute(
@@ -164,7 +211,7 @@ async def run(options):
             for i in range(0, len(todo), 512):
                 fence()
                 ids = [t for t, _ in todo[i : i + 512]]
-                with store._db() as db:
+                with snapshot() as db:
                     rows = db.execute(
                         """SELECT p.topic_id,p.revision,p.report,t.title
                         FROM history_publications p JOIN history_topics t ON t.id=p.topic_id

@@ -121,8 +121,17 @@ class EmbeddingPool:
             primary.retry_at = monotonic() + 30
             logger.warning("Embedding primary unavailable; using verified replica")
         else:
-            self._compare(live, vectors)
-            primary.retry_at = 0
+            try:
+                self._compare(live, vectors)
+            except ValueError:
+                if replica_reference is None:
+                    raise
+                primary.retry_at = monotonic() + 30
+                logger.warning(
+                    "Embedding primary failed vector comparison; using verified replica"
+                )
+            else:
+                primary.retry_at = 0
         primary.reference = vectors
         replica.reference = (
             replica_reference if replica_reference is not None else vectors

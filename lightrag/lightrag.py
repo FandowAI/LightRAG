@@ -5400,6 +5400,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         global_config = self._build_global_config()
         global_config.update(_knowledge_query_options(self))
+        if param.mode not in ("graph", "bypass"):
+            from lightrag.conflict_governance.vector_retrieval import data_options
+
+            global_config.update(data_options(self, param))
 
         try:
             query_result = None

@@ -10,9 +10,34 @@ from lightrag.utils import logger
 from lightrag.query_timing import record
 
 
+def native_binding(spec):
+    startup = spec["startup"]
+    env = startup["environment"]
+    if (
+        startup.get("purpose") == "rag"
+        and env.get("EMBEDDING_MODEL") == "Qwen3-VL-Embedding-8B"
+        and env.get("EMBEDDING_DIM") == "4096"
+        and env.get("EMBEDDING_BINDING_HOST") == "http://127.0.0.1:9622/v1"
+    ):
+        return spec["config_revision_id"], "qwen3-vl-8b-local-4096"
+
+
+async def local_bce(**kwargs):
+    from lightrag.rerank import cohere_rerank
+
+    async with asyncio.timeout(60):
+        return await cohere_rerank(
+            **kwargs,
+            model="bce-reranker-base_v1",
+            base_url="http://127.0.0.1:9623/rerank",
+            enable_chunking=True,
+            max_tokens_per_doc=192,
+        )
+
+
 def data_options(rag, param):
     store = getattr(rag, "_knowledge_rewrite_store", None)
-    if not store or not getattr(store, "postgres", None):
+    if not store or not getattr(store, "path", None):
         return {}
     path = store.path.with_suffix(".additive.json")
     if not path.exists():
@@ -25,22 +50,25 @@ def data_options(rag, param):
             raise ValueError("Additive retrieval is not enabled")
         return {}
     pin = json.loads(path.read_text())
+    schema = store.postgres.schema if store.postgres else "sqlite_" + store.path.stem
     if (
         path.is_symlink()
         or path.stat().st_mode & 0o077
         or (pin["revision"], pin["space"]) != getattr(rag, "_publication_binding", None)
-        or pin["schema"] != store.postgres.schema
+        or pin["schema"] != schema
         or pin["batch"] != os.environ.get("LIGHTRAG_MANAGED_BATCH_ID")
         or pin["chunks"] != rag.chunks_vdb.final_namespace
-        or pin["collection"]
-        != f"rewritten_chunks_v1_{store.postgres.schema}_{pin['chunk_id']}"
+        or pin["collection"] != f"rewritten_chunks_v1_{schema}_{pin['chunk_id']}"
     ):
         raise ValueError("Invalid publication vector binding")
-    return dict(
+    options = dict(
         publication_store=store,
         publication_index=PublicationIndex(rag.chunks_vdb, pin),
         publication_text=rag.text_chunks,
     )
+    if pin.get("local_bce") is True:
+        options["rerank_model_func"] = local_bce
+    return options
 
 
 class PublicationIndex:

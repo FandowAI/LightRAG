@@ -7,6 +7,86 @@ from lightrag.conflict_governance import publication_search as search
 pytestmark = pytest.mark.offline
 
 
+def test_native_publication_binding_excludes_other_embedding_spaces():
+    from lightrag.conflict_governance.vector_retrieval import native_binding
+
+    spec = dict(
+        config_revision_id="r",
+        startup=dict(
+            purpose="rag",
+            environment=dict(
+                EMBEDDING_MODEL="Qwen3-VL-Embedding-8B",
+                EMBEDDING_DIM="4096",
+                EMBEDDING_BINDING_HOST="http://127.0.0.1:9622/v1",
+            ),
+        ),
+    )
+    assert native_binding(spec) == ("r", "qwen3-vl-8b-local-4096")
+    spec["startup"]["environment"]["EMBEDDING_DIM"] = "1024"
+    assert native_binding(spec) is None
+
+
+@pytest.mark.asyncio
+async def test_publication_ranking_rejects_partial_scores():
+    from lightrag.utils import process_chunks_unified
+    from lightrag.base import QueryParam
+
+    async def partial_scores(**kwargs):
+        return [{"index": 0, "relevance_score": 0.8}]
+
+    with pytest.raises(RuntimeError, match="Incomplete publication"):
+        await process_chunks_unified(
+            "question",
+            [dict(content="a", chunk_id="a"), dict(content="b", chunk_id="b")],
+            QueryParam(enable_rerank=True, chunk_top_k=1),
+            dict(publication_index=object(), rerank_model_func=partial_scores),
+            source_type="mix",
+        )
+
+
+def test_sqlite_index_reader_requires_same_ledger_and_never_creates_tables(
+    tmp_path, monkeypatch
+):
+    import sqlite3
+    from types import SimpleNamespace
+    from lightrag.base import QueryParam
+    from lightrag.conflict_governance.vector_retrieval import data_options
+    from scripts.sync_rewrite_vectors import sqlite_snapshot
+
+    monkeypatch.setenv("LIGHTRAG_MANAGED_BATCH_ID", "b")
+    path = tmp_path / "ledger.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.execute("create table history_publications(id int)")
+    with sqlite_snapshot(path) as db:
+        with pytest.raises(sqlite3.OperationalError):
+            db.execute("delete from history_publications")
+    store = SimpleNamespace(path=path, postgres=None)
+    rag = SimpleNamespace(
+        _knowledge_rewrite_store=store,
+        chunks_vdb=SimpleNamespace(final_namespace="chunks"),
+        text_chunks=None,
+        _publication_binding=("rev", "s"),
+    )
+    pin = dict(
+        batch="b",
+        revision="rev",
+        space="s",
+        schema="sqlite_ledger",
+        collection="rewritten_chunks_v1_sqlite_ledger_1",
+        chunk_id=1,
+        collection_id=2,
+        chunks="chunks",
+    )
+    switch = path.with_suffix(".additive.json")
+    switch.write_text(json.dumps(pin))
+    switch.chmod(0o600)
+    assert data_options(rag, QueryParam())["publication_store"] is store
+    store.path = tmp_path / "other.sqlite3"
+    switch.rename(store.path.with_suffix(".additive.json"))
+    with pytest.raises(ValueError):
+        data_options(rag, QueryParam())
+
+
 def test_activation_fails_closed_on_changed_vector_space(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from lightrag.base import QueryParam
