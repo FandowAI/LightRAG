@@ -36,6 +36,7 @@ rag:
   enable_llm_cache: false
   enable_llm_cache_for_entity_extract: true
   embedding_send_dim: true
+  min_rerank_score: 0.5
   legacy_parser_selector: R
 
 profiles:
@@ -57,6 +58,17 @@ profiles:
     key_name_of_api_key: EMBEDDING_BINDING_API_KEY
     dimensions: 4096
     batch_size: 32
+    max_tokens: 8192
+  full-embedding-forward-v1:
+    binding: openai
+    model_name: Qwen3-VL-Embedding-8B
+    api_url: http://127.0.0.1:19622/v1
+    max_async: 4
+    timeout: 120
+    credential_id: system-model-keys
+    key_name_of_api_key: EMBEDDING_BINDING_API_KEY
+    dimensions: 4096
+    batch_size: 16
     max_tokens: 8192
   windows-embedding-v1:
     binding: openai
@@ -82,15 +94,12 @@ profiles:
     max_async: 1
     max_tokens: 1000
     timeout: 120
-    worker_timeout: 120
   windows-reranker-cpu-v2:
     binding: cohere
     model_name: bce-reranker-base_v1
     api_url: http://10.17.84.16:18082/v1/rerank
     max_async: 1
     timeout: 30
-    worker_max_async: 1
-    worker_timeout: 30
 
 new_batch_embedding_profiles:
   - windows-embedding-v1

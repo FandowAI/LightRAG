@@ -4,6 +4,8 @@ runtime_root: /root/MasterRAG/runtime/source-batch-control/9621/runtime
 workspace_profile_file: /root/MasterRAG/LightRAG/config/runtime/workspace-profile-9621.yaml
 provider_limits:
   endpoints:
+    http://10.10.115.251:29733/v1:
+      max_concurrent: 300
     # Independent credential pools for ingestion and opted-in governance.
     http://127.0.0.1:29733/v1:
       max_concurrent: 128
