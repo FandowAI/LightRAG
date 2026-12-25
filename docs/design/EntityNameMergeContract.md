@@ -60,6 +60,15 @@ inputs separately. A restarted worker starts new counters.
 
 Name resolution batches Neo4j reads and groups Milvus searches by entity type. Each input name keeps its own top-K ranking. The enterprise resolver applies scope, glossary and provisional same-document decisions in source order. The name index and the enterprise alias index share one read of the graph nodes after the graph write.
 
+Candidate and glossary lookups need only the entity ID, type and both
+representations of scope. The ID also distinguishes an untyped node from
+an absent node. Duplicate graph IDs retain the scalar read policy. Graph
+snapshots and post-write alias publication still read full nodes. Within a
+resolution pass an exact-label index tracks provisional targets, replacing
+their observed aliases on each assignment. A replay after a blocked semantic
+match starts with an empty provisional index. Neither this index nor the
+SQLite alias reads survive a resolution pass.
+
 ## Managed batch publication
 
 Set `"batch_graph_merge": true` in the pinned worker settings above to opt in.
@@ -86,9 +95,12 @@ to scalar merging; the storage format and collections are the same.
 * Resolve again and compare the rewritten fragments, graph rows and full
   tracking rows, including absence. A mismatch requires a new preparation
   outside writer locks unless the locked snapshot supports a bounded
-  model-free rebuild (see `PipelineConcurrencyContract.md`). After two
-  conflicts, protect contested endpoints during preparation, expanding to
-  all resolved endpoints before publication. Six unstable attempts fail
+  model-free rebuild (see `PipelineConcurrencyContract.md`). A rolling
+  planner can reject a stale snapshot before doing another name search.
+  After two conflicts, it takes a turn on the last known names before
+  resolving again, replacing the grant if the targets changed. All resolved
+  endpoints must be held before publication. Check the fine-grained
+  reservation's settings revision again before staging. Six unstable attempts fail
   the document before staging.
   No write failure is retried as a snapshot conflict.
 * Only validated decisions stage conflict evidence. Phase 0 flushes both

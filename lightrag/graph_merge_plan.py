@@ -24,6 +24,7 @@ from lightrag.utils import (
     TokenLimitTruncationTally,
     is_truncated_response,
     make_relation_chunk_key,
+    wait_tasks_with_drain,
 )
 
 
@@ -147,23 +148,40 @@ class Snapshot:
     @classmethod
     async def read(cls, names, pairs, stores):
         graph = stores["knowledge_graph_inst"]
-        nodes, edges = {}, {}
-        for batch in _batches(names):
-            nodes.update(await graph.get_nodes_batch(batch))
-        for batch in _batches(pairs):
-            edges.update(
-                await graph.get_edges_batch(
-                    [{"src": src, "tgt": tgt} for src, tgt in batch]
+
+        async def read_nodes():
+            nodes = {}
+            for batch in _batches(names):
+                nodes.update(await graph.get_nodes_batch(batch))
+            return nodes
+
+        async def read_edges():
+            edges = {}
+            for batch in _batches(pairs):
+                edges.update(
+                    await graph.get_edges_batch(
+                        [{"src": src, "tgt": tgt} for src, tgt in batch]
+                    )
                 )
-            )
+            return edges
+
+        # One stream per input, independent of document size. Drain all
+        # readers before releasing the caller's validation locks on failure.
         keys = [make_relation_chunk_key(*pair) for pair in pairs]
-        entities = await stores["entity_chunks_storage"].get_by_ids(names)
-        relations = await stores["relation_chunks_storage"].get_by_ids(keys)
+        entity_store = stores["entity_chunks_storage"]
+        relation_store = stores["relation_chunks_storage"]
+        nodes = asyncio.create_task(read_nodes())
+        edges = asyncio.create_task(read_edges())
+        entities = asyncio.create_task(entity_store.get_by_ids(names))
+        relations = asyncio.create_task(relation_store.get_by_ids(keys))
+        await wait_tasks_with_drain(
+            [nodes, edges, entities, relations], context="merge snapshot"
+        )
         return cls(
-            nodes,
-            edges,
-            dict(zip(names, entities, strict=True)),
-            dict(zip(keys, relations, strict=True)),
+            nodes.result(),
+            edges.result(),
+            dict(zip(names, entities.result(), strict=True)),
+            dict(zip(keys, relations.result(), strict=True)),
         )
 
 
@@ -258,10 +276,11 @@ class _NeedsPreparation(Exception):
 
 
 class _SummaryRequests:
-    """Reuse only completed, non-truncated summaries within one document."""
+    """Share exact in-flight prompts; keep completed results document-local."""
 
-    def __init__(self, timings, *, cache_only=None):
+    def __init__(self, timings, *, pending=None, cache_only=None):
         self.timings = timings
+        self.pending = {} if pending is None else pending
         self.completed = {} if cache_only is None else cache_only
         self.cache_only = cache_only is not None
 
@@ -271,10 +290,24 @@ class _SummaryRequests:
             return self.completed[key]
         if self.cache_only:
             raise _NeedsPreparation
-        result = await request()
-        if not is_truncated_response(result[0]):
-            self.completed[key] = result
-        return result
+        while key in self.pending:
+            # Cancellation belongs to the originator. If it fails, one
+            # survivor takes over; cancelling a follower never cancels it.
+            result = await asyncio.shield(self.pending[key])
+            if result is not None:
+                self.completed[key] = result
+                self.timings["summary_shared"] += 1
+                return result
+        future = asyncio.get_running_loop().create_future()
+        self.pending[key] = future
+        try:
+            result = await request()
+            if not is_truncated_response(result[0]):
+                self.completed[key] = result
+            return result
+        finally:
+            del self.pending[key]
+            future.set_result(self.completed.get(key))
 
 
 class _VectorPrefetch:
@@ -604,6 +637,11 @@ class GraphMergePlan(Overlay):
 
 async def commit_batch(manager, original, options, timings):
     """Discard speculative work on contention; never replay a partially applied plan."""
+    async with AsyncExitStack() as turn:
+        return await _commit_attempts(manager, original, options, timings, turn)
+
+
+async def _commit_attempts(manager, original, options, timings, turn):
     hook = options.pop("on_identity_resolved", None)
     graph_namespace = (
         f"{manager.rag.workspace}:GraphDB" if manager.rag.workspace else "GraphDB"
@@ -626,10 +664,15 @@ async def commit_batch(manager, original, options, timings):
         vector_texts=0,
         validation_read=0.0,
         snapshot_reuse=0,
+        identity_replans=0,
+        turn_replans=0,
         peer_wait=0.0,
         peer_timeouts=0,
         unscheduled=0,
         summary_reused=0,
+        summary_shared=0,
+        deferred_resolves=0,
+        retained_turns=0,
         refreshed_names=0,
         turn_wait=0.0,
         scoped_retries=0,
@@ -641,39 +684,53 @@ async def commit_batch(manager, original, options, timings):
         changed_entity_sources=0,
         changed_relation_sources=0,
     )
-    summaries = _SummaryRequests(timings)
+    summaries = _SummaryRequests(timings, pending=manager._summary_requests)
     timings.update(reused=0, reducers=0, identity_conflicts=0, snapshot_conflicts=0)
+    retain = False
     for attempt in range(6):
         timings["retries"] = attempt
         queued = perf_counter()
-        async with (
-            manager._planning_slots,
-            _planning_names(manager) as reserve,
-            AsyncExitStack() as turn,
-        ):
+        # Keep the planning slot with a retained ticket. Reacquiring the
+        # slot behind a follower blocked on that ticket could deadlock.
+        retained, retain = retain, False
+        if not retained:
+            await turn.aclose()
+            await turn.enter_async_context(manager._planning_slots)
+        async with _planning_names(manager) as reserve:
             timings["admission"] += perf_counter() - queued
             await manager._check_cancel(options)
             started = perf_counter()
-            # Locked validation produced a newer, complete speculative input.
-            # Always re-resolve and re-read again before publication. Protected
-            # retries may lend stable endpoints during slow preparation.
+            epoch = manager._candidate_epoch
+            # A locked identity mismatch gives us provisional rows for the
+            # next plan, never decisions or a snapshot for the old names.
+            # Rebuild domains and re-resolve under the new locks before staging.
             protected = attempt >= 2
-            narrow = protected and attempt < 4 and retry_snapshot is not None
+            narrow = (
+                protected
+                and attempt < 4
+                and retry_snapshot is not None
+                and retry_snapshot[1] is not None
+            )
+            # For rolling retries, join the queue on the last known names.
+            # Resolve after admission so writes ahead of us are visible.
+            resolve_on_turn = (
+                protected and manager.reserve_plans and retry_snapshot is not None
+            )
             if retry_snapshot is not None and not protected:
                 resolved, snapshot = retry_snapshot
-                timings["snapshot_reuse"] += 1
+                if snapshot is None:
+                    timings["identity_replans"] += 1
+                else:
+                    timings["snapshot_reuse"] += 1
+            elif resolve_on_turn:
+                resolved, snapshot = retry_snapshot[0], None
             else:
                 resolved, _ = await manager.resolve(original)
                 snapshot = None
             retry_snapshot = None
             plan = GraphMergePlan(resolved, options, manager)
-            peers = {} if protected else reserve(plan.names)
-            cache = getattr(manager, "vector_cache", None)
-            if cache and (extra := set(plan.names) - raw_names):
-                await cache.prepare(extra, lambda: manager._check_cancel(options))
-            stamp = perf_counter()
-            timings["plan_resolve"] += stamp - started
             if protected:
+                stamp = perf_counter()
                 timings["scoped_retries"] += 1
                 claim_all = await turn.enter_async_context(
                     manager.publication_turn(
@@ -685,7 +742,22 @@ async def commit_batch(manager, original, options, timings):
                 )
                 await manager._check_cancel(options)
                 started += perf_counter() - stamp
-                stamp = perf_counter()
+                if resolve_on_turn:
+                    epoch = manager._candidate_epoch
+                    resolved, _ = await manager.resolve(original)
+                    updated = GraphMergePlan(resolved, options, manager)
+                    if updated.names != plan.names:
+                        stamp = perf_counter()
+                        await claim_all(replacement=updated.names)
+                        started += perf_counter() - stamp
+                    plan = updated
+                    timings["turn_replans"] += 1
+            peers = {} if protected or retained else reserve(plan.names)
+            cache = getattr(manager, "vector_cache", None)
+            if cache and (extra := set(plan.names) - raw_names):
+                await cache.prepare(extra, lambda: manager._check_cancel(options))
+            stamp = perf_counter()
+            timings["plan_resolve"] += stamp - started
             if snapshot is None:
                 snapshot = await Snapshot.read(plan.names, plan.pairs, options)
             timings["snapshot_read"] += perf_counter() - stamp
@@ -717,10 +789,12 @@ async def commit_batch(manager, original, options, timings):
                 reservation = await _reservation(manager, plan, original, names)
             timings["reservation"] += perf_counter() - stamp
             timings["prepare"] += perf_counter() - started
-            if protected:
+            if retained:
+                await claim_all(replacement=plan.names)
+            elif protected:
                 await claim_all()
             else:
-                await turn.enter_async_context(
+                claim_all = await turn.enter_async_context(
                     manager.publication_turn(plan.names, timings, options)
                 )
             waiting = perf_counter()
@@ -738,11 +812,19 @@ async def commit_batch(manager, original, options, timings):
                     ):
                         timings["identity_conflicts"] += 1
                         continue
-                    current, decisions = await manager.resolve(original)
-                    timings["resolve"] += perf_counter() - held
-                    if current != resolved:
-                        timings["identity_conflicts"] += 1
-                        continue
+                    # A peer publication is only a hint to check drift first.
+                    # Never skip locked resolution on the path to staging.
+                    drift_first = (
+                        manager.reserve_plans and epoch != manager._candidate_epoch
+                    )
+                    if not drift_first:
+                        current, decisions = await manager.resolve(original)
+                        timings["resolve"] += perf_counter() - held
+                        if current != resolved:
+                            timings["identity_conflicts"] += 1
+                            if manager.reserve_plans:
+                                retry_snapshot = (current, None)
+                            continue
                     stamp = perf_counter()
                     latest = await Snapshot.read(plan.names, plan.pairs, options)
                     timings["validation_read"] += perf_counter() - stamp
@@ -768,11 +850,36 @@ async def commit_batch(manager, original, options, timings):
                             )
                         ):
                             timings["snapshot_conflicts"] += 1
-                            retry_snapshot = (current, latest)
+                            retry_snapshot = (resolved, latest)
+                            if drift_first:
+                                timings["deferred_resolves"] += 1
+                                if attempt == 0:
+                                    # A new or missing endpoint may redirect
+                                    # other names. Resolve outside the locks
+                                    # before replaying against a new domain.
+                                    if plan.base.nodes.keys() != latest.nodes.keys():
+                                        retry_snapshot = None
+                                    await claim_all(defer=True)
+                                    retain = True
+                                    timings["retained_turns"] += 1
                             continue
                         plan = repaired
                         timings["snapshot_repairs"] += 1
+                    if drift_first:
+                        stamp = perf_counter()
+                        current, decisions = await manager.resolve(original)
+                        timings["resolve"] += perf_counter() - stamp
+                        if current != resolved:
+                            timings["identity_conflicts"] += 1
+                            retry_snapshot = (current, None)
+                            continue
                     await manager._check_cancel(options)
+                    if (
+                        reservation
+                        and manager.snapshot()["revision"] != reservation.revision
+                    ):
+                        timings["identity_conflicts"] += 1
+                        continue
                     if hook:
                         await hook(original, resolved, decisions)
                     with manager.changing_candidates():

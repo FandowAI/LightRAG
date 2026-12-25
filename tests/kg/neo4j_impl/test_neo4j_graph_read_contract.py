@@ -109,6 +109,35 @@ def _make_storage(records):
 
 
 @pytest.mark.asyncio
+async def test_identity_projection_preserves_scope_and_duplicate_policy():
+    from unittest.mock import AsyncMock
+
+    scope = '{"brand":"A"}'
+    storage, calls = _make_storage(
+        [
+            {"entity_id": "x", "n": {"entity_type": "legacy"}},
+            {"entity_id": "x", "n": {"entity_type": "brand"}},
+            {
+                "entity_id": "y",
+                "n": {"entity_id": "y", "entity_resolution_scope": scope},
+            },
+        ]
+    )
+    storage.get_node = AsyncMock(return_value={"entity_type": "brand"})
+    read = getattr(storage, "get_identity_nodes_batch", storage.get_nodes_batch)
+    nodes = await read(["x", "x", "y", "missing"])
+    assert nodes["x"]["entity_type"] == "brand"
+    assert nodes["y"]["entity_resolution_scope"] == scope
+    assert "missing" not in nodes
+    query, params = calls[0]
+    assert params["node_ids"] == ["x", "y", "missing"]
+    assert (
+        "n{.entity_id, .entity_type, .identity_scope, .entity_resolution_scope}"
+        in query
+    )
+
+
+@pytest.mark.asyncio
 async def test_duplicate_graph_ids_reuse_scalar_resolution_policy():
     from unittest.mock import AsyncMock
 

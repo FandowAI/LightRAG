@@ -23,6 +23,7 @@ def manager_for(nodes, hits):
         ),
     )
     manager = EntityMergeManager.__new__(EntityMergeManager)
+    manager.configure_planners(1)
     manager.rag = SimpleNamespace(chunk_entity_relation_graph=graph)
     manager.name_vdb = SimpleNamespace(
         query_many=AsyncMock(

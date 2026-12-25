@@ -88,13 +88,30 @@ resume cleanup, including anchor checks. Neither the payload nor the queue
 asserts graph history. Failure leaves a retryable checkpoint; a crash after
 PROCESSED can leave an inert row. Delete/clear remove checkpoints.
 
-Each optimistic plan still resolves identity again and validates the whole
-snapshot under writer locks. A retry can reuse a reducer only when its
+Each publication still resolves identity again and validates the whole
+snapshot under writer locks. A snapshot overlaps four independent reads
+(nodes, edges and the two tracking stores), draining siblings on failure.
+An intervening writer epoch lets rolling plans check for snapshot drift
+first. If locked repair fails, the planner may defer resolution until the
+next attempt (`deferred_resolves`). This shortcut can only reject a plan.
+After an identity mismatch, the new rows can seed a speculative plan
+(`identity_replans`); discard the old snapshot and decisions.
+A retry can reuse a reducer only when its
 resolved input, graph and tracking rows (including endpoint effects from
 earlier reducers in this plan) match. Replay includes vector tombstones,
 tracking, graph deltas and truncations. Never replay a partially published
-plan. After two conflicts, take the document's publication turn before
-preparation. On attempts three and four following snapshot drift, keep
+plan. A deferred resolution on attempt one retains the ticket and planning
+slot for one retry (`retained_turns`). No writer locks survive. If a node
+appeared or disappeared, resolve again and read a new snapshot outside
+the locks before replay. After five seconds the ticket lends **all** keys,
+retaining queue position only. Reclaim the full, possibly remapped set
+before validation.
+
+After two conflicts, take the document's publication turn before
+preparation. Rolling retries with a previous mapping resolve after admission
+(`turn_replans`). If the target set changes, atomically replace the request
+in place, dropping the old grant before waiting. On attempts three and
+four following snapshot drift with unchanged targets, keep
 the full grant for five seconds from admission to let quick repairs finish.
 Then retain only the endpoints whose graph or tracking inputs changed
 on earlier attempts, including both endpoints of changed relations. Lend
@@ -103,7 +120,7 @@ request in the same queue position, relinquishing the subset before waiting
 so crossed requests cannot deadlock. Revalidate every row after the handoff.
 After identity drift, an empty intersection, or four conflicts, take the
 whole document's turn before preparation, never all planning slots.
-The first two attempts take their turn after preparation. Grant disjoint sets together;
+Grant disjoint sets together;
 a blocked ticket lends its free keys for up to eight overlapping grants.
 Release on every exit, including cancellation. Turns precede identity
 and graph locks and never replace them. `lent_names` counts endpoints
@@ -124,10 +141,15 @@ uses the document's pinned cache and drains before the anchor barrier.
 
 On retry, replay exact deltas before scheduling tasks (`unscheduled`).
 An unresolved edge blocks early replay for both endpoints and their later
-dependents. Only completed, non-truncated responses can be reused within
-the document's retries. The prompt, extract callable, model identity and
-cache must match. In-flight calls belong to their originating document.
-Truncation reporting and evidence writes remain local to each reducer.
+dependents. Only completed, non-truncated responses can be reused. The
+prompt, extract callable, model identity and cache must match. Concurrent
+requests on the same manager can await the originating document's call
+(`summary_shared`). Cancelling a follower leaves the owner running.
+Cancellation, failure or truncation by the owner wakes followers to make
+a fresh request. The shared entry is removed when the call ends. Completed
+results, truncation reporting and evidence writes remain document-local.
+Locked repair only consults the document's completed results; it never
+joins an in-flight call.
 
 Saturated KEEP names skip the advisory wait. Even an append beyond the
 visible cap invalidates the original snapshot. Rolling plans may rebuild

@@ -122,23 +122,29 @@ class EnterpriseResolver:
             return {}, {}, {}
         requests = {}
         alias_keys = {}
+        names = {}
         for (name, kind, _scope), rows in groups.items():
-            if not kind or self.registry.index.get(normalize_name(name)):
+            registered = self.registry.index.get(normalize_name(name))
+            if registered:
+                for entry in registered:
+                    names[entry["canonical_name"]] = None
                 continue
+            if not kind:
+                continue
+            names[name] = None
             requests[name, kind] = None
             alias_keys[normalize_name(name), kind] = None
             for row in rows:
                 for alias in row.get("aliases", []):
                     if isinstance(alias, str):
                         alias_keys[normalize_name(alias), kind] = None
-        if not requests:
+        if not names:
             return {}, {}, {}
         with closing(self.manager._connect()) as db:
             aliases = {key: self._alias_targets(db, *key) for key in alias_keys}
-        names = dict.fromkeys(name for name, _kind in requests)
         for targets in aliases.values():
             names.update(dict.fromkeys(targets))
-        nodes = await self.manager._get_nodes_batch(list(names))
+        nodes = await self.manager._get_nodes_batch(list(names), identity_only=True)
         cached = {name: nodes.get(name) for name in names}
         hits = await self.manager.candidates_many(
             list(requests), settings, graph_nodes=cached
@@ -225,6 +231,9 @@ class EnterpriseResolver:
     ):
         graph = self.rag.chunk_entity_relation_graph
         mapping, provisional, decisions = {}, {}, []
+        # Exact labels only, just like the same-document comparison below.
+        # Replacing a provisional target also replaces its observed aliases.
+        by_label = defaultdict(set)
         semantic = set()
 
         async def get_node(name):
@@ -309,12 +318,12 @@ class EnterpriseResolver:
                             }
                 if exact and self.manager._type(exact.get("entity_type")) == kind:
                     candidates[name] = {"name": name, "node": exact, "score": 1.0}
-                for candidate_name, candidate in provisional.items():
-                    observed = {candidate_name, *candidate.get("aliases", [])}
-                    if (
-                        kind == self.manager._type(candidate.get("entity_type"))
-                        and labels & observed
-                    ):
+                matches = set()
+                for label in labels:
+                    matches.update(by_label.get(label, ()))
+                for candidate_name in matches:
+                    candidate = provisional[candidate_name]
+                    if kind == self.manager._type(candidate.get("entity_type")):
                         candidates[candidate_name] = {
                             "name": candidate_name,
                             "node": candidate,
@@ -357,6 +366,12 @@ class EnterpriseResolver:
                         raise ValueError("Deterministic separate identity collision")
             mapping[key] = (target, target_kind, identity_scope(node))
             previous = provisional.get(target, {})
+            if settings.enabled:
+                for label in previous.get("aliases", ()):
+                    by_label[label].discard(target)
+                by_label[target].add(target)
+                for label in node.get("aliases", ()):
+                    by_label[label].add(target)
             provisional[target] = {
                 **node,
                 "entity_name": target,

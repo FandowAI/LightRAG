@@ -614,7 +614,10 @@ class Neo4JStorage(BaseGraphStorage):
                 )
                 raise
 
-    @READ_RETRY
+    async def get_identity_nodes_batch(self, node_ids: list[str]) -> dict[str, dict]:
+        """Read only type and scope for name resolution, never for graph mutations."""
+        return await self._read_nodes_batch(node_ids, identity_only=True)
+
     async def get_nodes_batch(self, node_ids: list[str]) -> dict[str, dict]:
         """
         Retrieve multiple nodes in one query using UNWIND.
@@ -625,14 +628,26 @@ class Neo4JStorage(BaseGraphStorage):
         Returns:
             A dictionary mapping each node_id to its node data (or None if not found).
         """
+        return await self._read_nodes_batch(node_ids, identity_only=False)
+
+    @READ_RETRY
+    async def _read_nodes_batch(
+        self, node_ids: list[str], *, identity_only: bool
+    ) -> dict[str, dict]:
         workspace_label = self._get_workspace_label()
+        # A legacy node without a type must still count as present.
+        projection = (
+            "n{.entity_id, .entity_type, .identity_scope, .entity_resolution_scope} AS n"
+            if identity_only
+            else "n"
+        )
         async with self._driver.session(
             database=self._DATABASE, default_access_mode="READ"
         ) as session:
             query = f"""
             UNWIND $node_ids AS id
             MATCH (n:`{workspace_label}` {{entity_id: id}})
-            RETURN n.entity_id AS entity_id, n
+            RETURN n.entity_id AS entity_id, {projection}
             """
             result = await session.run(query, node_ids=list(dict.fromkeys(node_ids)))
             nodes = {}

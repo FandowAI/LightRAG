@@ -99,6 +99,7 @@ class EntityMergeManager:
         self._identity_changed = asyncio.Condition()
         self._publishing = {}
         self._preparing = {}
+        self._summary_requests = {}
         self._candidate_limit = asyncio.Semaphore(4)
         self._candidate_view = ContextVar("name_candidates", default=None)
         self._candidate_epoch = 0
@@ -226,7 +227,9 @@ class EntityMergeManager:
         lock. A ticket waiting for A lends B to up to eight later publishers
         before reserving its own keys to guarantee progress. A slow retry
         can lend stable keys during preparation. Await the yielded function
-        before taking writer locks to reclaim the full publication set.
+        before taking writer locks to reclaim the full publication set. Use
+        replacement after a remap, or defer for one speculative retry with
+        the same names. Never wait for a different grant under writer locks.
         """
         ticket = asyncio.Event()
         full = frozenset(names)
@@ -281,9 +284,20 @@ class EntityMergeManager:
             )
             grant_ready()
 
-        async def claim_all():
+        async def claim_all(*, defer=False, replacement=None):
+            nonlocal timer, contested, full
             if timer:
                 timer.cancel()
+            if replacement is not None:
+                full = frozenset(replacement)
+            if defer:
+                # Keep queue position for one speculative retry. A slow
+                # request must yield even the hot keys to other publishers.
+                contested = frozenset()
+                timer = asyncio.get_running_loop().call_later(
+                    _RETRY_GRACE_SECONDS, lend_stable
+                )
+                return
             if turns[ticket][0] != full:
                 await claim()
 
@@ -314,11 +328,15 @@ class EntityMergeManager:
             return None
         return _normalize_and_validate_entity_type(value, "entity merge")
 
-    async def _get_nodes_batch(self, names: list[str]) -> dict[str, dict]:
+    async def _get_nodes_batch(
+        self, names: list[str], *, identity_only: bool = False
+    ) -> dict[str, dict]:
         if not names:
             return {}
         graph = self.rag.chunk_entity_relation_graph
         get_batch = getattr(graph, "get_nodes_batch", None)
+        if identity_only:
+            get_batch = getattr(graph, "get_identity_nodes_batch", get_batch)
         if get_batch is None:
             return await BaseGraphStorage.get_nodes_batch(graph, names)
         nodes = {}
@@ -417,7 +435,7 @@ class EntityMergeManager:
         if graph_nodes is None:
             graph_nodes = {}
         missing = [name for name in graph_names if name not in graph_nodes]
-        fetched = await self._get_nodes_batch(missing)
+        fetched = await self._get_nodes_batch(missing, identity_only=True)
         graph_nodes.update((name, fetched.get(name)) for name in missing)
         node_types = {
             name: self._type(node.get("entity_type"))

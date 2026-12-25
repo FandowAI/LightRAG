@@ -118,6 +118,55 @@ async def test_batch_preserves_relation_only_nodes_and_publishes_after_anchors(w
     assert events.index("edges") < events.index("names.flush")
 
 
+@pytest.mark.parametrize("failure", [False, True])
+async def test_snapshot_overlaps_independent_reads_and_drains_on_error(worker, failure):
+    from lightrag.graph_merge_plan import Snapshot
+
+    _, graph, opts = worker
+    started = set()
+    stopped = set()
+    ready = asyncio.Event()
+    blocked = asyncio.Event()
+
+    def read(key, value):
+        async def run(batch):
+            started.add(key)
+            if len(started) == 4:
+                ready.set()
+            try:
+                await ready.wait()
+                if failure:
+                    if key == "edges":
+                        raise OSError("edge read failed")
+                    await blocked.wait()
+                return value
+            finally:
+                stopped.add(key)
+
+        return run
+
+    graph.get_nodes_batch = read("nodes", {"A": {"entity_id": "A"}})
+    graph.get_edges_batch = read("edges", {("A", "B"): {"weight": 2}})
+    opts["entity_chunks_storage"].get_by_ids = read("entities", [None, {"count": 3}])
+    opts["relation_chunks_storage"].get_by_ids = read("relations", [{"count": 2}])
+    task = asyncio.create_task(Snapshot.read(["A", "B"], [("A", "B")], opts))
+    try:
+        await asyncio.wait_for(ready.wait(), 1)
+        assert started == {"nodes", "edges", "entities", "relations"}
+        if failure:
+            with pytest.raises(OSError, match="edge read failed"):
+                await asyncio.wait_for(task, 1)
+        else:
+            result = await asyncio.wait_for(task, 1)
+            assert result.entities == {"A": None, "B": {"count": 3}}
+            assert list(result.relations.values()) == [{"count": 2}]
+            assert result.edges["A", "B"]["weight"] == 2
+        assert stopped == started
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_enterprise_competing_names_see_the_first_committed_alias(
     worker, monkeypatch, tmp_path
 ):
@@ -311,6 +360,218 @@ async def test_candidate_reuse_ends_at_the_next_publication(worker):
     for key in ("first", "next"):
         await manager.merge(_chunk_results(key), doc_id=key, **opts)
     assert searches == [["other"], ["other"]]
+
+
+async def test_candidate_view_rechecks_graph_epoch_and_top_k(worker):
+    from lightrag.entity_merge import EntityMergeSettings
+
+    manager, graph, _ = worker
+    graph.nodes["A"] = _node_dp("A", "base")
+    searches = []
+
+    async def query(names, top_k, **kwargs):
+        searches.append(top_k)
+        return [[{"entity_name": "A", "entity_type": "person", "distance": 0.95}]]
+
+    manager.name_vdb.query_many = query
+    settings = EntityMergeSettings()
+    with manager.candidate_view():
+        assert await manager.candidates("other", "person", settings)
+        graph.nodes["A"]["entity_type"] = "place"
+        assert not await manager.candidates("other", "person", settings)
+        with manager.changing_candidates():
+            assert not await manager.candidates("other", "person", settings)
+        graph.nodes["A"]["entity_type"] = "person"
+        assert await manager.candidates("other", "person", settings)
+        assert await manager.candidates("other", "person", EntityMergeSettings(top_k=3))
+    assert searches == [20, 20, 20, 3]
+
+
+async def test_rolling_drift_keeps_turn_across_one_unlocked_retry(worker):
+    """A queued follower must not invalidate a quick repair a second time."""
+    manager, graph, opts = worker
+    manager.reserve_plans = True
+    graph.nodes["HOT"] = {**_node_dp("HOT", "base"), "description": "base"}
+    opts["global_config"]["force_llm_summary_on_merge"] = 2
+    order = []
+    follower = None
+    validations = []
+
+    async def follow():
+        async with manager.publication_turn(["HOT"], {"turn_wait": 0.0}):
+            order.append("follower")
+
+    async def resolve(rows):
+        validations.append(True)
+        return rows, []
+
+    async def model(prompt, **kwargs):
+        if '"base"' in prompt:
+            with manager.changing_candidates():
+                graph.nodes["HOT"]["description"] = "peer"
+            return "base|next"
+        else:
+            assert '"peer"' in prompt
+            assert not manager._publishing
+            await asyncio.sleep(0)
+            return "peer|next"
+
+    read = graph.get_nodes_batch
+
+    async def queue_follower(names):
+        nonlocal follower
+        if manager._publication_turns and follower is None:
+            follower = asyncio.create_task(follow())
+            await asyncio.sleep(0)
+        return await read(names)
+
+    async def mark():
+        order.append("published")
+
+    graph.get_nodes_batch = queue_follower
+    manager.resolve = resolve
+    opts["global_config"].update(
+        role_llm_funcs={"extract": model}, summary_length_recommended=100
+    )
+    opts["global_config"]["tokenizer"].truncate_by_token_limit = lambda text, limit: (
+        SimpleNamespace(end=len(text))
+    )
+    row = {**_node_dp("HOT", "next"), "description": "next"}
+    result = await asyncio.wait_for(
+        manager.merge(
+            [({"HOT": [row]}, {})], doc_id="next", on_anchors_durable=mark, **opts
+        ),
+        3,
+    )
+    await asyncio.wait_for(follower, 1)
+    assert order == ["published", "follower"]
+    assert len(validations) == 2
+    assert result["timings_seconds"]["retries"] == 1
+    assert graph.nodes["HOT"]["description"] == "peer|next"
+    assert not manager._publication_turns and not manager._preparing
+
+
+async def test_settings_change_during_validation_restarts_before_staging(worker):
+    from contextlib import nullcontext
+    from lightrag.entity_merge import EntityMergeSettings
+
+    manager, graph, opts = worker
+    manager.fine_identity = True
+    validations = []
+    staged = []
+
+    async def noop(*args):
+        pass
+
+    manager.vector_cache = SimpleNamespace(
+        pin=nullcontext, prepare=noop, directions=noop
+    )
+
+    async def resolve(rows):
+        validations.append(manager.snapshot()["revision"])
+        if len(validations) == 2:
+            manager.save(0, EntityMergeSettings(top_k=3))
+        return rows, []
+
+    async def stage(*args):
+        staged.append(validations[-1])
+
+    manager.resolve = resolve
+    result = await manager.merge(
+        _chunk_results(), doc_id="revision", on_identity_resolved=stage, **opts
+    )
+    assert staged == [1]
+    assert graph.writes == [3]
+    assert result["timings_seconds"]["identity_conflicts"] == 1
+
+
+async def test_slow_first_retry_lends_hot_key_and_cancellation_releases_ticket(
+    worker, monkeypatch
+):
+    manager, graph, opts = worker
+    manager.reserve_plans = True
+    monkeypatch.setattr("lightrag.entity_merge._RETRY_GRACE_SECONDS", 0.01)
+    retrying, release = asyncio.Event(), asyncio.Event()
+    reduce = operate._merge_nodes_then_upsert
+
+    async def node(name, rows, *args, **kwargs):
+        if rows[0]["source_id"] == "early":
+            if name not in graph.nodes:
+                with manager.changing_candidates():
+                    graph.nodes[name] = {**_node_dp(name, "base"), "entity_id": name}
+            else:
+                retrying.set()
+                await release.wait()
+        return await reduce(name, rows, *args, **kwargs)
+
+    monkeypatch.setattr(operate, "_merge_nodes_then_upsert", node)
+
+    async def merge(doc):
+        rows = [({"HOT": [_node_dp("HOT", doc)]}, {})]
+        return await manager.merge(rows, doc_id=doc, **opts)
+
+    first = asyncio.create_task(merge("early"))
+    try:
+        await asyncio.wait_for(retrying.wait(), 2)
+        assert len(manager._publication_turns) == 1
+        await asyncio.wait_for(merge("next"), 2)
+    finally:
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+    assert opts["entity_chunks_storage"].data["HOT"]["chunk_ids"] == ["base", "next"]
+    assert set(opts["full_entities_storage"].data) == {"next"}
+    assert set(opts["full_relations_storage"].data) == {"next"}
+    assert not manager._preparing and not manager._publication_turns
+
+
+async def test_new_target_during_first_retry_rebuilds_endpoint_domain(
+    worker, monkeypatch
+):
+    manager, graph, opts = worker
+    manager.reserve_plans = True
+    reduce = operate._merge_nodes_then_upsert
+    prepared = []
+
+    async def node(name, rows, *args, **kwargs):
+        prepared.append(name)
+        if name == "ALICE" and not graph.nodes:
+            with manager.changing_candidates():
+                graph.nodes["ALICE"] = {
+                    **_node_dp("ALICE", "peer"),
+                    "entity_id": "ALICE",
+                }
+        return await reduce(name, rows, *args, **kwargs)
+
+    async def resolve(rows):
+        if "ALICE" not in graph.nodes:
+            return rows, []
+        nodes, edges = _chunk_results()[0]
+        row = nodes.pop("ALICE")[0]
+        nodes["Alice Jones"] = [{**row, "entity_name": "Alice Jones"}]
+        edge = edges.pop(("ALICE", "BOB"))[0]
+        edges["Alice Jones", "BOB"] = [{**edge, "src_id": "Alice Jones"}]
+        return [(nodes, edges)], []
+
+    async def stage(*args):
+        assert any(
+            ticket.is_set() and "Alice Jones" in keys
+            for ticket, (keys, _) in manager._publication_turns.items()
+        )
+
+    manager.resolve = resolve
+    monkeypatch.setattr(operate, "_merge_nodes_then_upsert", node)
+    result = await manager.merge(
+        _chunk_results(), doc_id="moved", on_identity_resolved=stage, **opts
+    )
+    assert result["timings_seconds"]["retries"] == 1
+    assert prepared.count("ALICE") == prepared.count("ACME") == 1
+    assert graph.nodes["ALICE"]["source_id"] == "peer"
+    assert graph.nodes["Alice Jones"]["source_id"] == "c1"
+    assert set(graph.edges) == {("Alice Jones", "BOB")}
+    assert opts["full_relations_storage"].data["moved"]["relation_pairs"] == [
+        ["Alice Jones", "BOB"]
+    ]
 
 
 async def test_snapshot_retry_reuses_unchanged_reducers_but_keeps_endpoint_deltas(
@@ -656,8 +917,9 @@ async def test_hot_followers_refresh_in_turn_instead_of_racing(worker, monkeypat
     assert not manager._preparing
 
 
+@pytest.mark.parametrize("cancel", [True, False])
 async def test_identical_summary_cancellation_is_local_to_one_document(
-    worker, monkeypatch
+    worker, monkeypatch, cancel
 ):
     manager, graph, opts = worker
     started, release = asyncio.Event(), asyncio.Event()
@@ -691,16 +953,23 @@ async def test_identical_summary_cancellation_is_local_to_one_document(
     await asyncio.wait_for(started.wait(), 2)
     second = asyncio.create_task(merge("kept"))
     await asyncio.wait_for(second_prompt.wait(), 2)
-    first.cancel()
     try:
-        with pytest.raises(asyncio.CancelledError):
-            await first
+        if cancel:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
     finally:
         release.set()
         await asyncio.wait_for(second, 2)
-    assert len(calls) == 2
+    if not cancel:
+        await first
+        assert calls.count(calls[0]) == 1
+    else:
+        assert len(calls) == 2
     assert graph.nodes["A"]["description"] == "combined"
-    assert opts["entity_chunks_storage"].data["A"]["chunk_ids"] == ["original", "kept"]
+    sources = opts["entity_chunks_storage"].data["A"]["chunk_ids"]
+    assert sources[0] == "original"
+    assert sorted(sources[1:]) == (["kept"] if cancel else ["cancelled", "kept"])
 
 
 @pytest.mark.parametrize("changed", [False, True])
@@ -851,14 +1120,18 @@ async def test_vectors_overlap_slow_reducers_and_finish_before_anchors(
     assert graph.edges["ALICE", "BOB"]["weight"] == 1
 
 
-async def test_re_resolves_before_staging_alias_evidence(worker):
+@pytest.mark.parametrize("rolling", [True, False])
+async def test_re_resolves_before_staging_alias_evidence(worker, rolling):
     manager, graph, opts = worker
+    manager.reserve_plans = rolling
     published = []
+    observations = []
     target = "Old"
 
     async def resolve(rows):
         nonlocal target
         name = target
+        observations.append(name)
         target = "Canonical"
         return [({name: [_node_dp(name, "c")]}, {})], [
             {"reason": "merged", "target": name}
@@ -872,6 +1145,7 @@ async def test_re_resolves_before_staging_alias_evidence(worker):
         _chunk_results(), doc_id="d", on_identity_resolved=stage, **opts
     )
     assert published == ["Canonical"]
+    assert observations == ["Old"] + ["Canonical"] * (2 if rolling else 3)
     assert set(graph.nodes) == {"Canonical"}
     assert opts["full_entities_storage"].data["d"]["entity_names"] == ["Canonical"]
 
@@ -906,6 +1180,51 @@ async def test_queued_rebuilds_yield_to_a_document_between_writes(worker):
     await asyncio.wait_for(asyncio.gather(doc, *queued), 3)
     assert order == ["publish", 0, 1, 2]
     assert graph.writes == [3]
+
+
+async def test_protected_retry_replans_after_peer_changes_identity_in_queue(worker):
+    from contextlib import asynccontextmanager
+
+    manager, graph, opts = worker
+    manager.reserve_plans = True
+    original_turn = manager.publication_turn
+    generation = 0
+    staged = []
+
+    @asynccontextmanager
+    async def behind_peer(*args, **kwargs):
+        nonlocal generation
+        # The last publisher ahead of this document changes an alias just
+        # before admission. No further writer can change it during this turn.
+        with manager.changing_candidates():
+            generation += 1
+        async with original_turn(*args, **kwargs) as claim:
+            yield claim
+
+    async def resolve(rows):
+        target = f"canonical-{generation}"
+        return [({target: [_node_dp(target, "c")]}, {})], [
+            {"reason": "merged", "target": target}
+        ]
+
+    async def stage(original, resolved, decisions):
+        target = decisions[0]["target"]
+        assert any(
+            ticket.is_set() and target in keys
+            for ticket, (keys, _) in manager._publication_turns.items()
+        )
+        staged.append(target)
+
+    manager.publication_turn = behind_peer
+    manager.resolve = resolve
+    result = await manager.merge(
+        _chunk_results(), doc_id="moving", on_identity_resolved=stage, **opts
+    )
+    assert result["timings_seconds"]["retries"] == 2
+    assert staged == ["canonical-3"]
+    assert list(graph.nodes) == staged
+    assert opts["full_entities_storage"].data["moving"]["entity_names"] == staged
+    assert not manager._publication_turns
 
 
 async def test_slow_planner_does_not_starve_rebuild_or_lose_its_turn(

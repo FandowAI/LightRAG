@@ -181,6 +181,85 @@ async def test_batched_committed_reads_keep_provisional_order_and_source_edges(m
 
 
 @pytest.mark.asyncio
+async def test_identity_projection_covers_vector_hits_but_never_alias_publication(
+    manager,
+):
+    graph = manager.rag.chunk_entity_relation_graph
+    graph.nodes["运营部"]["entity_resolution_aliases"] = json.dumps(
+        [{"name": "历史别名", "source_id": "old", "entity_type": "组织与部门"}]
+    )
+    reads = []
+
+    async def projected(names):
+        reads.extend(names)
+        return {
+            name: {
+                "entity_type": "组织与部门",
+                "entity_resolution_scope": '{"brand":"甲品牌"}',
+            }
+            for name in names
+            if name in graph.nodes
+        }
+
+    graph.get_identity_nodes_batch = projected
+    _, decisions = await manager.resolve(results(scope={"brand": "乙品牌"}))
+    assert decisions[0]["reason"] == "separate_scope"
+    assert set(reads) == {"运营中心", "运营部"}
+    await manager.enterprise.sync_aliases(["运营部"])
+    assert manager.enterprise.aliases("历史别名", "组织与部门") == ["运营部"]
+
+
+@pytest.mark.asyncio
+async def test_provisional_lookup_does_not_scan_unrelated_identities(
+    manager, monkeypatch
+):
+    manager.name_vdb.hits = []
+    calls = 0
+    original = manager._type
+
+    def counted(kind):
+        nonlocal calls
+        calls += 1
+        return original(kind)
+
+    monkeypatch.setattr(manager, "_type", counted)
+    chunks = [({str(i): [node(str(i))]}, {}) for i in range(80)]
+    chunks.append(({"later": [{**node("later"), "aliases": ["2"]}]}, {}))
+    _, decisions = await manager.resolve(chunks)
+    assert decisions[-1]["target"] == "2"
+    assert calls < 10 * len(chunks)
+
+
+@pytest.mark.asyncio
+async def test_replaced_provisional_alias_does_not_survive_in_label_index(manager):
+    manager.name_vdb.hits = []
+    chunks = [
+        ({"First": [{**node("First"), "aliases": ["old"]}]}, {}),
+        ({"Second": [{**node("Second"), "aliases": ["First", "new"]}]}, {}),
+        ({"old": [node("old")]}, {}),
+        ({"new": [node("new")]}, {}),
+    ]
+    _, decisions = await manager.resolve(chunks)
+    assert [d["target"] for d in decisions] == ["First", "First", "old", "First"]
+
+
+@pytest.mark.asyncio
+async def test_alias_lookup_is_fresh_within_one_candidate_view(manager):
+    manager.name_vdb.query_many = AsyncMock(return_value=[[]])
+    graph = manager.rag.chunk_entity_relation_graph
+    with manager.candidate_view():
+        _, initial = await manager.resolve(results())
+        graph.nodes["运营部"]["entity_resolution_aliases"] = json.dumps(
+            [{"name": "运营中心", "source_id": "old", "entity_type": "组织与部门"}]
+        )
+        await manager.enterprise.sync_aliases(["运营部"])
+        _, updated = await manager.resolve(results())
+    assert initial[0]["target"] == "运营中心"
+    assert updated[0]["target"] == "运营部"
+    assert manager.name_vdb.query_many.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_similarity_merges_without_llm_and_preserves_knowledge(manager):
     data = results()
     data[0][0]["运营中心"][0]["knowledge_records"] = [
@@ -361,6 +440,27 @@ def test_scope_can_disambiguate_a_confirmed_alias(tmp_path):
         )["canonical_name"]
         == "张测试"
     )
+
+
+@pytest.mark.asyncio
+async def test_registry_targets_use_one_batch_without_semantic_fallback(
+    manager, tmp_path
+):
+    manager.enterprise.registry = IdentityRegistry(
+        str(registry_file(tmp_path, [entry(), entry("李测试", ["李经理"])]))
+    )
+    graph = manager.rag.chunk_entity_relation_graph
+    graph.get_identity_nodes_batch = AsyncMock(return_value={})
+    graph.get_node = AsyncMock(return_value=None)
+    manager.name_vdb.query_many = AsyncMock(side_effect=AssertionError("vector search"))
+    nodes = {
+        name: [{**node(name), "entity_type": "人物"}]
+        for name in ("张经理", "李经理", "张测试")
+    }
+    _, decisions = await manager.resolve([(nodes, {})])
+    assert [d["target"] for d in decisions] == ["张测试", "李测试", "张测试"]
+    graph.get_identity_nodes_batch.assert_awaited_once_with(["张测试", "李测试"])
+    graph.get_node.assert_not_awaited()
 
 
 @pytest.mark.asyncio
