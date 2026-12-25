@@ -3,7 +3,7 @@ set -euo pipefail
 
 project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 server="$project_dir/.venv/bin/lightrag-server"
-log_file="$project_dir/lightrag-server.log"
+log_file=${LIGHTRAG_LOG_FILE:-/root/MasterRAG/runtime/source-9621.log}
 port=9621
 
 if [[ ! -x "$server" ]]; then
@@ -37,12 +37,14 @@ fi
 
 cd "$project_dir"
 echo "Starting LightRAG in the background..."
-nohup "$server" --host 0.0.0.0 --port "$port" >> "$log_file" 2>&1 < /dev/null &
-new_pid=$!
+LIGHTRAG_FOREGROUND=false "$project_dir/scripts/start_source_9621.sh"
+new_pid=$(cat "${LIGHTRAG_PID_FILE:-/root/MasterRAG/runtime/source-9621.pid}")
 
 for _ in {1..45}; do
     if curl --noproxy '*' -fsS --max-time 2 \
-        "http://127.0.0.1:$port/health" > /dev/null 2>&1; then
+        "http://127.0.0.1:$port/health" > /dev/null 2>&1 &&
+        [[ "$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 2 \
+          "http://127.0.0.1:${LIGHTRAG_BATCH_MCP_PORT:-9629}/mcp")" == 401 ]]; then
         echo "LightRAG is healthy (PID $new_pid)."
         echo "WebUI: http://10.10.115.253:$port/webui/"
         echo "Logs: $log_file and $project_dir/lightrag.log"
